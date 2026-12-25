@@ -1,0 +1,430 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Vector Brain — Live Cockpit</title>
+<style>
+:root {
+  --bg: #0b0f14; --panel: #131a24; --border: #223042; --text: #e6eef8;
+  --muted: #8aa0b8; --accent: #00e5a8; --warn: #ffb020; --danger: #ff4757; --blue: #38bdf8;
+}
+* { box-sizing: border-box; }
+body { margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); }
+header {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 10px 16px; border-bottom: 1px solid var(--border); background: #0e141c;
+}
+header h1 { font-size: 16px; margin: 0; letter-spacing: .5px; display: flex; align-items: center; gap: 8px; }
+.pill { font-size: 12px; padding: 3px 9px; border-radius: 999px; background: #1c2736; color: var(--muted); border: 1px solid var(--border); }
+.pill.ok { color: var(--accent); border-color: #0f5f4b; background: #0b2b23; }
+.pill.warn { color: var(--warn); border-color: #6b4b10; background: #2c2008; }
+.pill.bad { color: var(--danger); border-color: #6b1d26; background: #2d0d12; }
+main {
+  display: grid; grid-template-columns: 1.2fr 1.2fr 1fr; gap: 12px; padding: 12px; max-width: 1680px; margin: 0 auto;
+}
+@media (max-width: 1100px) { main { grid-template-columns: 1fr; } }
+.card {
+  background: var(--panel); border: 1px solid var(--border); border-radius: 10px;
+  padding: 12px; display: flex; flex-direction: column; gap: 10px;
+}
+.card h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .8px; color: var(--muted); margin: 0; display: flex; justify-content: space-between; align-items: center; }
+.cam-wrap { position: relative; background: #05080c; border-radius: 8px; overflow: hidden; aspect-ratio: 4/3; border: 1px solid #1b2533; }
+#camImg { width: 100%; height: 100%; object-fit: cover; display: block; }
+#camOverlay { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+#mapCanvas { width: 100%; aspect-ratio: 1/1; background: #070b10; border-radius: 8px; border: 1px solid #1b2533; cursor: crosshair; }
+.stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+.stat { background: #0d131b; border: 1px solid #1c2736; border-radius: 7px; padding: 7px 9px; }
+.stat .k { font-size: 11px; color: var(--muted); }
+.stat .v { font-size: 15px; font-weight: 600; margin-top: 2px; font-variant-numeric: tabular-nums; }
+.bar-row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
+.bar { background: #0d131b; border-radius: 5px; padding: 5px; text-align: center; font-size: 11px; border: 1px solid #1c2736; }
+.bar .fill { height: 6px; background: var(--accent); border-radius: 3px; margin-top: 4px; transition: width .15s; }
+.btn-row { display: flex; flex-wrap: wrap; gap: 6px; }
+button, a.btn {
+  background: #1b2636; color: var(--text); border: 1px solid #2a3a50; border-radius: 7px;
+  padding: 7px 11px; font-size: 12px; cursor: pointer; text-decoration: none; display: inline-flex; align-items: center; gap: 5px;
+}
+button:hover, a.btn:hover { background: #243349; border-color: #3a5170; }
+button.primary { background: #0c4d3e; border-color: #13785f; color: #b7ffea; }
+button.danger { background: #5a151f; border-color: #8f2232; color: #ffd0d6; font-weight: 700; }
+button.active { background: #12405e; border-color: var(--blue); color: #d4f1ff; }
+.dpad { display: grid; grid-template-columns: repeat(3, 64px); gap: 6px; justify-content: center; }
+.dpad button { height: 48px; justify-content: center; font-size: 16px; font-weight: 700; }
+.row { display: flex; gap: 8px; align-items: center; }
+input[type="text"] {
+  flex: 1; background: #0c1118; color: var(--text); border: 1px solid #263549;
+  border-radius: 7px; padding: 8px 10px; font-size: 13px;
+}
+input[type="range"] { flex: 1; accent-color: var(--accent); }
+#logBox {
+  height: 185px; overflow-y: auto; background: #080c11; border: 1px solid #1b2533;
+  border-radius: 7px; padding: 8px; font-family: ui-monospace, monospace; font-size: 11px; line-height: 1.45;
+}
+.log-line { margin-bottom: 3px; }
+.log-k { color: var(--blue); margin-right: 6px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>
+    <span>VECTOR BRAIN</span>
+    <span id="connPill" class="pill bad">DISCONNECTED</span>
+    <span id="modePill" class="pill">idle</span>
+  </h1>
+  <div class="btn-row">
+    <a class="btn" href="/api/apriltags.html" target="_blank">Print AprilTags</a>
+    <button onclick="calibrateCliffs()">Calibrate Dark Floor</button>
+    <button id="quietBtn" onclick="toggleQuiet()">Quiet Hours</button>
+    <button class="danger" onclick="estop()">E-STOP</button>
+  </div>
+</header>
+
+<main>
+  <!-- Left Column: Live Vision & Voice/Chat -->
+  <section class="card">
+    <h2><span>Live 2MP Camera</span><span id="visBadge" class="pill">scanning</span></h2>
+    <div class="cam-wrap">
+      <img id="camImg" alt="Vector camera" />
+      <canvas id="camOverlay" width="400" height="300"></canvas>
+    </div>
+
+    <h2><span>Ask / Speak as Vector</span></h2>
+    <div class="row">
+      <input id="promptInput" type="text" placeholder="Ask Vector a question (via Familiar / LLM)..." onkeydown="if(event.key==='Enter')askVector()" />
+      <button class="primary" onclick="askVector()">Ask</button>
+      <button onclick="sayVector()">Say</button>
+    </div>
+
+    <h2><span>Emotions &amp; Chirps</span></h2>
+    <div class="btn-row">
+      <button onclick="emote('happy','happy')">Happy</button>
+      <button onclick="emote('curious','curious')">Curious</button>
+      <button onclick="emote('listening','listening')">Listening</button>
+      <button onclick="emote('thinking','thinking')">Thinking</button>
+      <button onclick="emote('alert','alert')">Alert</button>
+      <button onclick="emote('startled','startled')">Startled</button>
+      <button onclick="emote('sleepy','sleepy')">Sleepy</button>
+      <button onclick="emote('neutral','ack')">Neutral</button>
+    </div>
+  </section>
+
+  <!-- Center Column: 2D Floorplan & Autonomy -->
+  <section class="card">
+    <h2><span>2D Floorplan &amp; AprilTags (click to navigate)</span><span id="dimBadge" class="pill">0.0 × 0.0 m</span></h2>
+    <canvas id="mapCanvas" width="400" height="400"></canvas>
+
+    <h2><span>Autonomy Modes</span></h2>
+    <div class="btn-row">
+      <button class="primary" onclick="setMode('curious_roam')">Curious Roam</button>
+      <button onclick="setMode('returning_home')">Return Home</button>
+      <button onclick="setMode('visual_docking')">Visual Dock</button>
+      <button onclick="setMode('idle')">Idle / Hold</button>
+      <button onclick="setMode('quiet_sleep')">Sleep</button>
+    </div>
+
+    <h2><span>Event &amp; Conversation Log</span></h2>
+    <div id="logBox"></div>
+  </section>
+
+  <!-- Right Column: Telemetry & Manual Drive -->
+  <section class="card">
+    <h2><span>Live Telemetry</span><span id="tripPill" class="pill ok">safe</span></h2>
+    <div class="stats">
+      <div class="stat"><div class="k">Battery</div><div class="v" id="stBatt">--</div></div>
+      <div class="stat"><div class="k">Charger</div><div class="v" id="stChg">--</div></div>
+      <div class="stat"><div class="k">Temp</div><div class="v" id="stTemp">--</div></div>
+      <div class="stat"><div class="k">ToF Prox</div><div class="v" id="stProx">--</div></div>
+      <div class="stat"><div class="k">Touch</div><div class="v" id="stTouch">--</div></div>
+      <div class="stat"><div class="k">Pose (m)</div><div class="v" id="stPose">0, 0</div></div>
+    </div>
+
+    <h2><span>IR Cliff Sensors [FL, FR, BL, BR]</span></h2>
+    <div class="bar-row">
+      <div class="bar">FL <span id="c0">0</span><div class="fill" id="cb0" style="width:0%"></div></div>
+      <div class="bar">FR <span id="c1">0</span><div class="fill" id="cb1" style="width:0%"></div></div>
+      <div class="bar">BL <span id="c2">0</span><div class="fill" id="cb2" style="width:0%"></div></div>
+      <div class="bar">BR <span id="c3">0</span><div class="fill" id="cb3" style="width:0%"></div></div>
+    </div>
+
+    <h2><span>Manual Drive (WASD / Buttons)</span></h2>
+    <div class="dpad">
+      <div></div>
+      <button onpointerdown="driveHold(0.45,0.45)" onpointerup="driveStop()" onpointerleave="driveStop()">▲</button>
+      <div></div>
+      <button onpointerdown="driveHold(-0.4,0.4)" onpointerup="driveStop()" onpointerleave="driveStop()">◄</button>
+      <button class="danger" onclick="estop()">■</button>
+      <button onpointerdown="driveHold(0.4,-0.4)" onpointerup="driveStop()" onpointerleave="driveStop()">►</button>
+      <div></div>
+      <button onpointerdown="driveHold(-0.42,-0.42)" onpointerup="driveStop()" onpointerleave="driveStop()">▼</button>
+      <div></div>
+    </div>
+
+    <div class="row">
+      <span style="width:46px;font-size:12px;color:var(--muted)">Head</span>
+      <button onpointerdown="auxHold(0,-0.45)" onpointerup="driveStop()">Down</button>
+      <button onpointerdown="auxHold(0,0.45)" onpointerup="driveStop()">Up</button>
+      <span style="width:36px;font-size:12px;color:var(--muted);margin-left:8px">Lift</span>
+      <button onpointerdown="auxHold(-0.45,0)" onpointerup="driveStop()">Down</button>
+      <button onpointerdown="auxHold(0.45,0)" onpointerup="driveStop()">Up</button>
+    </div>
+  </section>
+</main>
+
+<script>
+let holdTimer = null;
+let lastMap = null;
+let latestVision = null;
+
+async function postJson(url, body) {
+  const r = await fetch(url, { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body) });
+  return r.json().catch(() => ({}));
+}
+
+function driveSend(left, right, lift=0, head=0, ttl_ms=320) {
+  postJson('/api/command', { type: 'set_motors', left, right, lift, head, ttl_ms });
+}
+function driveHold(l, r) {
+  driveStop();
+  driveSend(l, r, 0, 0, 350);
+  holdTimer = setInterval(() => driveSend(l, r, 0, 0, 350), 180);
+}
+function auxHold(lift, head) {
+  driveStop();
+  driveSend(0, 0, lift, head, 350);
+  holdTimer = setInterval(() => driveSend(0, 0, lift, head, 350), 180);
+}
+function driveStop() {
+  if (holdTimer) { clearInterval(holdTimer); holdTimer = null; }
+  driveSend(0, 0, 0, 0, 100);
+}
+function estop() {
+  if (holdTimer) { clearInterval(holdTimer); holdTimer = null; }
+  postJson('/api/command', { type: 'emergency_stop' });
+  postJson('/api/mode', { mode: 'idle' });
+}
+function emote(emotion, chirp) {
+  postJson('/api/command', { type: 'set_face', emotion, gaze_x: 0, gaze_y: 0 });
+  if (chirp) postJson('/api/command', { type: 'play_chirp', preset: chirp });
+}
+function setMode(mode) { postJson('/api/mode', { mode }); }
+function calibrateCliffs() { postJson('/api/calibrate-cliffs', {}); }
+async function toggleQuiet() {
+  const res = await postJson('/api/quiet', { toggle: true });
+  document.getElementById('quietBtn').classList.toggle('active', !!res.quiet_enabled);
+}
+async function askVector() {
+  const inp = document.getElementById('promptInput');
+  const text = inp.value.trim();
+  if (!text) return;
+  inp.value = '';
+  await postJson('/api/ask', { text });
+}
+async function sayVector() {
+  const inp = document.getElementById('promptInput');
+  const text = inp.value.trim();
+  if (!text) return;
+  inp.value = '';
+  await postJson('/api/say', { text, emotion: 'speaking' });
+}
+
+// WASD keyboard drive
+const keys = new Set();
+window.addEventListener('keydown', (e) => {
+  if (document.activeElement.tagName === 'INPUT') return;
+  if (['w','a','s','d',' '].includes(e.key.toLowerCase())) {
+    e.preventDefault();
+    if (e.key === ' ') { estop(); return; }
+    keys.add(e.key.toLowerCase());
+    updateKeyDrive();
+  }
+});
+window.addEventListener('keyup', (e) => {
+  if (keys.delete(e.key.toLowerCase())) updateKeyDrive();
+});
+function updateKeyDrive() {
+  let l = 0, r = 0;
+  if (keys.has('w')) { l += 0.45; r += 0.45; }
+  if (keys.has('s')) { l -= 0.42; r -= 0.42; }
+  if (keys.has('a')) { l -= 0.35; r += 0.35; }
+  if (keys.has('d')) { l += 0.35; r -= 0.35; }
+  if (l === 0 && r === 0) driveStop();
+  else driveHold(Math.max(-0.7, Math.min(0.7, l)), Math.max(-0.7, Math.min(0.7, r)));
+}
+
+// Click on 2D floorplan -> navigate there!
+document.getElementById('mapCanvas').addEventListener('click', (e) => {
+  if (!lastMap) return;
+  const rect = e.target.getBoundingClientRect();
+  const nx = (e.clientX - rect.left) / rect.width;
+  const ny = (e.clientY - rect.top) / rect.height;
+  const gx = (nx * lastMap.width_cells - lastMap.width_cells / 2) * lastMap.cell_mm;
+  const gy = ((1 - ny) * lastMap.height_cells - lastMap.height_cells / 2) * lastMap.cell_mm;
+  postJson('/api/goto', { x_mm: gx, y_mm: gy });
+});
+
+function appendLog(entry) {
+  const box = document.getElementById('logBox');
+  const d = document.createElement('div');
+  d.className = 'log-line';
+  const t = new Date(entry.ts_ms).toLocaleTimeString();
+  d.innerHTML = `<span style="color:#60748a">${t}</span> <span class="log-k">[${entry.kind}]</span>${entry.message}`;
+  box.appendChild(d);
+  while (box.children.length > 80) box.removeChild(box.firstChild);
+  box.scrollTop = box.scrollHeight;
+}
+
+function drawVisionOverlay() {
+  const c = document.getElementById('camOverlay');
+  const ctx = c.getContext('2d');
+  ctx.clearRect(0, 0, c.width, c.height);
+  if (!latestVision) return;
+  if (latestVision.charger_detected) {
+    const cx = (latestVision.charger_cx_norm * 0.5 + 0.5) * c.width;
+    const sz = Math.max(26, latestVision.charger_size_norm * c.width);
+    ctx.strokeStyle = '#00e5a8';
+    ctx.lineWidth = 2.5;
+    ctx.strokeRect(cx - sz/2, c.height * 0.55 - sz/2, sz, sz);
+    ctx.fillStyle = '#00e5a8';
+    ctx.font = 'bold 12px monospace';
+    ctx.fillText('CHARGER', cx - sz/2, c.height * 0.55 - sz/2 - 5);
+  }
+  for (const t of (latestVision.detected_tags || [])) {
+    const tx = (t.cx_norm * 0.5 + 0.5) * c.width;
+    const ty = (t.cy_norm * 0.5 + 0.5) * c.height;
+    ctx.strokeStyle = '#38bdf8';
+    ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(tx, ty, 16, 0, Math.PI * 2); ctx.stroke();
+    ctx.fillStyle = '#38bdf8';
+    ctx.font = 'bold 11px monospace';
+    ctx.fillText(`TAG ${t.id} (${(t.dist_mm/1000).toFixed(2)}m)`, tx - 28, ty - 20);
+  }
+}
+
+function drawMap(m) {
+  lastMap = m;
+  const c = document.getElementById('mapCanvas');
+  const ctx = c.getContext('2d');
+  const img = ctx.createImageData(m.width_cells, m.height_cells);
+  for (let y = 0; y < m.height_cells; y++) {
+    for (let x = 0; x < m.width_cells; x++) {
+      const v = m.cells[y * m.width_cells + x];
+      const py = m.height_cells - 1 - y;
+      const o = (py * m.width_cells + x) * 4;
+      if (v < -6) { img.data[o]=20; img.data[o+1]=52; img.data[o+2]=68; img.data[o+3]=255; }
+      else if (v > 12) { img.data[o]=230; img.data[o+1]=90; img.data[o+2]=90; img.data[o+3]=255; }
+      else { img.data[o]=9; img.data[o+1]=13; img.data[o+2]=19; img.data[o+3]=255; }
+    }
+  }
+  const off = document.createElement('canvas');
+  off.width = m.width_cells; off.height = m.height_cells;
+  off.getContext('2d').putImageData(img, 0, 0);
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(off, 0, 0, c.width, c.height);
+
+  const sx = c.width / m.width_cells;
+  const sy = c.height / m.height_cells;
+  const toPx = (wx, wy) => [
+    (wx / m.cell_mm + m.width_cells / 2) * sx,
+    (m.height_cells - (wy / m.cell_mm + m.height_cells / 2)) * sy
+  ];
+
+  // Charger origin
+  const [cx, cy] = toPx(m.charger_pose.x_mm, m.charger_pose.y_mm);
+  ctx.fillStyle = '#00e5a8';
+  ctx.fillRect(cx - 5, cy - 5, 10, 10);
+
+  // AprilTag landmarks
+  for (const lm of m.landmarks) {
+    const [lx, ly] = toPx(lm.x_mm, lm.y_mm);
+    ctx.fillStyle = '#38bdf8';
+    ctx.beginPath(); ctx.arc(lx, ly, 5, 0, Math.PI * 2); ctx.fill();
+    ctx.font = '11px monospace';
+    ctx.fillText(`#${lm.id} ${lm.room}`, lx + 7, ly + 4);
+  }
+  // Room labels
+  for (const rm of m.rooms) {
+    const [rx, ry] = toPx(rm.x_mm, rm.y_mm);
+    ctx.fillStyle = '#fde68a';
+    ctx.font = 'bold 11px sans-serif';
+    ctx.fillText(rm.name, rx + 4, ry - 6);
+  }
+  // Vector pose arrow
+  const [vx, vy] = toPx(m.pose.x_mm, m.pose.y_mm);
+  ctx.save();
+  ctx.translate(vx, vy);
+  ctx.rotate(-m.pose.yaw_rad);
+  ctx.fillStyle = '#ffffff';
+  ctx.beginPath(); ctx.moveTo(9, 0); ctx.lineTo(-6, -5); ctx.lineTo(-6, 5); ctx.closePath(); ctx.fill();
+  ctx.restore();
+
+  document.getElementById('dimBadge').textContent =
+    `${m.bounding_width_m.toFixed(1)} × ${m.bounding_height_m.toFixed(1)} m (${m.explored_area_m2.toFixed(1)} m²)`;
+}
+
+async function pollStatus() {
+  try {
+    const r = await fetch('/api/status');
+    const s = await r.json();
+    const cp = document.getElementById('connPill');
+    cp.textContent = s.robot.connected ? `ONLINE (${s.robot.esn})` : 'OFFLINE';
+    cp.className = 'pill ' + (s.robot.connected ? 'ok' : 'bad');
+    document.getElementById('modePill').textContent = s.mode;
+    const t = s.telemetry;
+    document.getElementById('stBatt').textContent = t.battery_volts.toFixed(2) + ' V';
+    document.getElementById('stChg').textContent = t.on_charger ? `CHARGING (${t.charger_volts.toFixed(1)}V)` : 'Off dock';
+    document.getElementById('stTemp').textContent = t.body_temp_c + ' °C';
+    document.getElementById('stProx').textContent = t.prox.raw_range_mm + ' mm';
+    document.getElementById('stTouch').textContent = t.touch_raw + (t.touched ? ' (TOUCH)' : '');
+    document.getElementById('stPose').textContent = `${(s.pose.x_mm/1000).toFixed(2)}, ${(s.pose.y_mm/1000).toFixed(2)}`;
+    const tp = document.getElementById('tripPill');
+    tp.textContent = t.safety_trip;
+    tp.className = 'pill ' + (t.safety_trip === 'none' ? 'ok' : 'warn');
+    for (let i = 0; i < 4; i++) {
+      document.getElementById('c' + i).textContent = t.cliffs[i];
+      document.getElementById('cb' + i).style.width = Math.min(100, t.cliffs[i] / 6) + '%';
+    }
+    latestVision = s.vision;
+    const vb = document.getElementById('visBadge');
+    if (s.vision.charger_detected) { vb.textContent = 'CHARGER LOCKED'; vb.className = 'pill ok'; }
+    else if (s.vision.detected_tags.length) { vb.textContent = `TAGS: ${s.vision.detected_tags.map(x=>x.id).join(',')}`; vb.className = 'pill ok'; }
+    else if (s.vision.last_vlm_caption) { vb.textContent = s.vision.last_vlm_caption.slice(0, 28); vb.className = 'pill'; }
+    else { vb.textContent = 'scanning'; vb.className = 'pill'; }
+    drawVisionOverlay();
+    document.getElementById('quietBtn').classList.toggle('active', !!s.quiet_enabled);
+  } catch (_) {}
+}
+
+async function pollMap() {
+  try {
+    const r = await fetch('/api/map');
+    drawMap(await r.json());
+  } catch (_) {}
+}
+
+function refreshCam() {
+  document.getElementById('camImg').src = '/api/snapshot.jpg?t=' + Date.now();
+}
+
+function connectCockpitWs() {
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  const ws = new WebSocket(`${proto}://${location.host}/ws/cockpit`);
+  ws.onmessage = (ev) => {
+    try {
+      const m = JSON.parse(ev.data);
+      if (m.type === 'log') appendLog(m.entry);
+      if (m.type === 'mode') document.getElementById('modePill').textContent = m.mode;
+    } catch (_) {}
+  };
+  ws.onclose = () => setTimeout(connectCockpitWs, 2000);
+}
+
+fetch('/api/status').then(r => r.json()).then(s => { (s.logs || []).forEach(appendLog); }).catch(()=>{});
+connectCockpitWs();
+setInterval(pollStatus, 250);
+setInterval(refreshCam, 300);
+setInterval(pollMap, 1200);
+pollStatus(); pollMap(); refreshCam();
+</script>
+</body>
+</html>

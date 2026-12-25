@@ -9,7 +9,6 @@ const BMI160_SPI_READ_BIT: u8 = 0x80;
 const BMI160_RA_CHIP_ID: u8 = 0x00;
 const BMI160_RA_PMU_STATUS: u8 = 0x03;
 const BMI160_RA_GYRO_X_L: u8 = 0x0C;
-const BMI160_RA_ACCEL_X_L: u8 = 0x12;
 const BMI160_RA_ACCEL_RANGE: u8 = 0x41;
 const BMI160_RA_GYRO_RANGE: u8 = 0x43;
 const BMI160_RA_CMD: u8 = 0x7E;

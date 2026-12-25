@@ -1,0 +1,270 @@
+use crate::state::{AutonomyMode, BrainState};
+use base64::Engine;
+use serde_json::{json, Value};
+use std::sync::Arc;
+use vector_proto::{BodyCommand, ChirpPreset, Emotion, FaceState};
+
+pub fn tools_list() -> Value {
+    json!({
+        "tools": [
+            {
+                "name": "vector_status",
+                "description": "Get live Vector 2.0 telemetry (battery, charger, cliffs, ToF proximity, IMU, pose, mode, vision overlays).",
+                "inputSchema": { "type": "object", "properties": {} }
+            },
+            {
+                "name": "vector_snapshot",
+                "description": "Capture the latest live JPEG camera frame from Vector's 2MP camera.",
+                "inputSchema": { "type": "object", "properties": {} }
+            },
+            {
+                "name": "vector_emote",
+                "description": "Set Vector's procedural face emotion, optional gaze, LCD overlay text, chirp sound, and backpack LEDs.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "emotion": { "type": "string", "enum": ["neutral","happy","curious","listening","thinking","speaking","sleepy","startled","alert","docking","charging"] },
+                        "chirp": { "type": "string", "enum": ["hello","happy","curious","listening","thinking","startled","sleepy","alert","dock","ack","error"] },
+                        "caption": { "type": "string" },
+                        "gaze_x": { "type": "number" },
+                        "gaze_y": { "type": "number" }
+                    },
+                    "required": ["emotion"]
+                }
+            },
+            {
+                "name": "vector_say",
+                "description": "Speak text aloud on Vector's speaker via Familiar/Kokoro TTS with synchronized expressive eyes.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "text": { "type": "string" },
+                        "emotion": { "type": "string" }
+                    },
+                    "required": ["text"]
+                }
+            },
+            {
+                "name": "vector_drive",
+                "description": "Drive Vector's treads, head, or lift with an automatic safety TTL stop.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "left": { "type": "number", "description": "Left tread [-1.0..1.0]" },
+                        "right": { "type": "number", "description": "Right tread [-1.0..1.0]" },
+                        "lift": { "type": "number", "description": "Lift [-1.0..1.0]" },
+                        "head": { "type": "number", "description": "Head [-1.0..1.0]" },
+                        "ttl_ms": { "type": "integer", "description": "Auto-stop timeout in ms (50..2500)" }
+                    }
+                }
+            },
+            {
+                "name": "vector_set_mode",
+                "description": "Switch Vector's autonomy mode: idle, curious_roam, returning_home, visual_docking, quiet_sleep, or calibrate_cliffs.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "mode": { "type": "string" }
+                    },
+                    "required": ["mode"]
+                }
+            },
+            {
+                "name": "vector_map",
+                "description": "Get Vector's 2D house floorplan dimensions, explored area, discovered AprilTags, rooms, and pose.",
+                "inputSchema": { "type": "object", "properties": {} }
+            },
+            {
+                "name": "vector_goto",
+                "description": "Plan an A* path and navigate Vector to target (x_mm, y_mm) or a named room/AprilTag.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "x_mm": { "type": "number" },
+                        "y_mm": { "type": "number" },
+                        "room": { "type": "string" }
+                    }
+                }
+            },
+            {
+                "name": "vector_notify",
+                "description": "Trigger a physical Vector notification (perk up, chirp, amber LEDs, caption, optional speech; honors quiet hours).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "title": { "type": "string" },
+                        "speak": { "type": "string" }
+                    },
+                    "required": ["title"]
+                }
+            }
+        ]
+    })
+}
+
+pub async fn handle_jsonrpc(state: Arc<BrainState>, req: Value) -> Value {
+    let id = req.get("id").cloned().unwrap_or(Value::Null);
+    let method = req["method"].as_str().unwrap_or("");
+
+    match method {
+        "initialize" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "protocolVersion": "2024-11-05",
+                "serverInfo": { "name": "vector-brain", "version": env!("CARGO_PKG_VERSION") },
+                "capabilities": { "tools": {} }
+            }
+        }),
+        "notifications/initialized" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+        "tools/list" => json!({ "jsonrpc": "2.0", "id": id, "result": tools_list() }),
+        "tools/call" => {
+            let name = req["params"]["name"].as_str().unwrap_or("");
+            let args = req["params"]["arguments"].clone();
+            let result = call_tool(state, name, args).await;
+            json!({ "jsonrpc": "2.0", "id": id, "result": result })
+        }
+        _ => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32601, "message": format!("Method not found: {}", method) }
+        }),
+    }
+}
+
+async fn call_tool(state: Arc<BrainState>, name: &str, args: Value) -> Value {
+    match name {
+        "vector_status" => {
+            let robot = state.robot.read().await.clone();
+            let telem = state.telemetry.read().await.clone();
+            let mode = *state.mode.read().await;
+            let pose = state.map.read().await.pose;
+            let vis = state.vision.read().await.clone();
+            let payload = json!({
+                "robot": robot,
+                "mode": mode,
+                "pose": pose,
+                "telemetry": telem,
+                "vision": vis
+            });
+            json!({ "content": [{ "type": "text", "text": serde_json::to_string_pretty(&payload).unwrap_or_default() }] })
+        }
+        "vector_snapshot" => {
+            let (seq, jpg) = state.latest_jpeg.read().await.clone();
+            if jpg.is_empty() {
+                return json!({ "isError": true, "content": [{ "type": "text", "text": "No camera frame available yet" }] });
+            }
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&jpg);
+            json!({
+                "content": [
+                    { "type": "text", "text": format!("Frame seq={} ({} bytes)", seq, jpg.len()) },
+                    { "type": "image", "data": b64, "mimeType": "image/jpeg" }
+                ]
+            })
+        }
+        "vector_emote" => {
+            let emotion: Emotion = serde_json::from_value(args["emotion"].clone()).unwrap_or(Emotion::Neutral);
+            let gx = args["gaze_x"].as_f64().unwrap_or(0.0) as f32;
+            let gy = args["gaze_y"].as_f64().unwrap_or(0.0) as f32;
+            let caption = args["caption"].as_str().map(|s| s.to_string());
+            state.send_body_cmd(BodyCommand::SetFace(FaceState {
+                emotion,
+                gaze_x: gx,
+                gaze_y: gy,
+                accent_rgb: None,
+                overlay_text: caption,
+                brightness: None,
+            })).await;
+            if let Ok(chirp) = serde_json::from_value::<ChirpPreset>(args["chirp"].clone()) {
+                state.play_chirp(chirp).await;
+            }
+            json!({ "content": [{ "type": "text", "text": format!("Set emotion to {:?}", emotion) }] })
+        }
+        "vector_say" => {
+            let text = args["text"].as_str().unwrap_or("").to_string();
+            let emotion: Emotion = serde_json::from_value(args["emotion"].clone()).unwrap_or(Emotion::Speaking);
+            let st = Arc::clone(&state);
+            let t = text.clone();
+            tokio::spawn(async move { st.speak_text(&t, emotion).await });
+            json!({ "content": [{ "type": "text", "text": format!("Speaking: {}", text) }] })
+        }
+        "vector_drive" => {
+            let left = args["left"].as_f64().unwrap_or(0.0) as f32;
+            let right = args["right"].as_f64().unwrap_or(0.0) as f32;
+            let lift = args["lift"].as_f64().unwrap_or(0.0) as f32;
+            let head = args["head"].as_f64().unwrap_or(0.0) as f32;
+            let ttl_ms = args["ttl_ms"].as_u64().unwrap_or(500).clamp(50, 2500) as u32;
+            state.send_body_cmd(BodyCommand::SetMotors { left, right, lift, head, ttl_ms }).await;
+            json!({ "content": [{ "type": "text", "text": format!("Drive L={:.2} R={:.2} lift={:.2} head={:.2} ttl={}ms", left, right, lift, head, ttl_ms) }] })
+        }
+        "vector_set_mode" => {
+            let m = args["mode"].as_str().unwrap_or("idle");
+            if m == "calibrate_cliffs" {
+                state.send_body_cmd(BodyCommand::CalibrateCliffs).await;
+                return json!({ "content": [{ "type": "text", "text": "Cliff calibration triggered" }] });
+            }
+            let mode = match m {
+                "curious_roam" | "roam" => AutonomyMode::CuriousRoam,
+                "returning_home" | "home" => {
+                    let path = state.map.read().await.plan_path_mm(0.0, 0.0);
+                    *state.nav_waypoints.write().await = path.into();
+                    AutonomyMode::ReturningHome
+                }
+                "visual_docking" | "dock" => AutonomyMode::VisualDocking,
+                "quiet_sleep" | "sleep" => AutonomyMode::QuietSleep,
+                _ => {
+                    state.send_body_cmd(BodyCommand::EmergencyStop).await;
+                    AutonomyMode::Idle
+                }
+            };
+            state.set_mode(mode).await;
+            json!({ "content": [{ "type": "text", "text": format!("Mode set to {:?}", mode) }] })
+        }
+        "vector_map" => {
+            let mut summary = state.map.read().await.summary();
+            // Omit full 40k cell array in MCP text summary to keep tokens tiny
+            summary.cells.clear();
+            json!({ "content": [{ "type": "text", "text": serde_json::to_string_pretty(&summary).unwrap_or_default() }] })
+        }
+        "vector_goto" => {
+            let mut target = None;
+            if let (Some(x), Some(y)) = (args["x_mm"].as_f64(), args["y_mm"].as_f64()) {
+                target = Some((x as f32, y as f32));
+            } else if let Some(room) = args["room"].as_str() {
+                let map = state.map.read().await;
+                if let Some(r) = map.rooms.iter().find(|r| r.name.eq_ignore_ascii_case(room)) {
+                    target = Some((r.x_mm, r.y_mm));
+                } else if let Some(l) = map.landmarks.values().find(|l| l.room.eq_ignore_ascii_case(room)) {
+                    target = Some((l.x_mm, l.y_mm));
+                }
+            }
+            if let Some((gx, gy)) = target {
+                let path = state.map.read().await.plan_path_mm(gx, gy);
+                let n = path.len();
+                *state.nav_waypoints.write().await = path.into();
+                state.set_mode(AutonomyMode::Navigating).await;
+                json!({ "content": [{ "type": "text", "text": format!("Navigating to ({:.0}, {:.0}) mm via {} waypoints", gx, gy, n) }] })
+            } else {
+                json!({ "isError": true, "content": [{ "type": "text", "text": "Specify (x_mm, y_mm) or a known room name" }] })
+            }
+        }
+        "vector_notify" => {
+            let title = args["title"].as_str().unwrap_or("Alert").to_string();
+            let speak = args["speak"].as_str().map(|s| s.to_string());
+            state.log("notify", title.clone()).await;
+            state.set_face(Emotion::Alert, Some(title.chars().take(20).collect()), (0.0, -0.15)).await;
+            state.play_chirp(ChirpPreset::Alert).await;
+            state.send_body_cmd(BodyCommand::SetLeds {
+                front: [255, 160, 0],
+                middle: [255, 110, 0],
+                back: [180, 60, 0],
+            }).await;
+            if let Some(text) = speak {
+                let st = Arc::clone(&state);
+                tokio::spawn(async move { st.speak_text(&text, Emotion::Alert).await });
+            }
+            json!({ "content": [{ "type": "text", "text": format!("Notification sent: {}", title) }] })
+        }
+        _ => json!({ "isError": true, "content": [{ "type": "text", "text": format!("Unknown tool: {}", name) }] }),
+    }
+}

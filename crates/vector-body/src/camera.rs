@@ -85,6 +85,7 @@ struct AnkiCameraFrameHeader {
 const FRAME_DATA_OFFSET: usize = 60;
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub struct CameraFrameMeta {
     pub frame_id: u32,
     pub raw_width: u32,

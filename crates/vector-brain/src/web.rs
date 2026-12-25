@@ -1,0 +1,382 @@
+use crate::mcp;
+use crate::state::{now_ms, AutonomyMode, BrainState};
+use crate::vision;
+use crate::voice::process_user_prompt;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::State;
+use axum::http::{header, StatusCode};
+use axum::response::{Html, IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Value};
+use std::sync::Arc;
+use tokio::sync::mpsc;
+use vector_proto::{frame_tag, BodyCommand, BodyEvent, ChirpPreset, Emotion};
+
+const COCKPIT_HTML: &str = include_str!("cockpit.html");
+
+pub fn router(state: Arc<BrainState>) -> Router {
+    Router::new()
+        .route("/", get(index_cockpit))
+        .route("/ws/body", get(ws_body_handler))
+        .route("/ws/cockpit", get(ws_cockpit_handler))
+        .route("/api/status", get(api_status))
+        .route("/api/snapshot.jpg", get(api_snapshot))
+        .route("/api/map", get(api_map))
+        .route("/api/command", post(api_command))
+        .route("/api/mode", post(api_mode))
+        .route("/api/goto", post(api_goto))
+        .route("/api/ask", post(api_ask))
+        .route("/api/say", post(api_say))
+        .route("/api/notify", post(api_notify))
+        .route("/api/calibrate-cliffs", post(api_calibrate_cliffs))
+        .route("/api/quiet", post(api_quiet))
+        .route("/api/apriltags.html", get(api_apriltags_html))
+        .route("/mcp", post(api_mcp))
+        .with_state(state)
+}
+
+async fn index_cockpit() -> Html<&'static str> {
+    Html(COCKPIT_HTML)
+}
+
+async fn api_apriltags_html() -> Html<String> {
+    Html(vision::render_printable_apriltags_html())
+}
+
+async fn api_status(State(state): State<Arc<BrainState>>) -> Json<Value> {
+    let robot = state.robot.read().await.clone();
+    let telemetry = state.telemetry.read().await.clone();
+    let mode = *state.mode.read().await;
+    let pose = state.map.read().await.pose;
+    let vision = state.vision.read().await.clone();
+    let logs: Vec<_> = state.logs.read().await.iter().cloned().collect();
+    let cfg = state.cfg.read().await.clone();
+    Json(json!({
+        "robot": robot,
+        "mode": mode,
+        "pose": pose,
+        "telemetry": telemetry,
+        "vision": vision,
+        "quiet_enabled": cfg.quiet_enabled,
+        "quiet_now": cfg.is_quiet_hours_now(),
+        "logs": logs
+    }))
+}
+
+async fn api_snapshot(State(state): State<Arc<BrainState>>) -> Response {
+    let jpg = state.latest_jpeg.read().await.1.clone();
+    if jpg.is_empty() {
+        return (StatusCode::SERVICE_UNAVAILABLE, "No camera frame yet").into_response();
+    }
+    (
+        [
+            (header::CONTENT_TYPE, "image/jpeg"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        jpg,
+    )
+        .into_response()
+}
+
+async fn api_map(State(state): State<Arc<BrainState>>) -> Json<Value> {
+    let summary = state.map.read().await.summary();
+    Json(serde_json::to_value(summary).unwrap_or_default())
+}
+
+async fn api_command(
+    State(state): State<Arc<BrainState>>,
+    Json(cmd): Json<BodyCommand>,
+) -> Json<Value> {
+    let ok = state.send_body_cmd(cmd).await;
+    Json(json!({ "ok": ok }))
+}
+
+async fn api_mode(
+    State(state): State<Arc<BrainState>>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    let m = body["mode"].as_str().unwrap_or("idle");
+    let mode = match m {
+        "curious_roam" | "roam" => AutonomyMode::CuriousRoam,
+        "returning_home" | "home" => {
+            let path = state.map.read().await.plan_path_mm(0.0, 0.0);
+            *state.nav_waypoints.write().await = path.into();
+            AutonomyMode::ReturningHome
+        }
+        "visual_docking" | "dock" => AutonomyMode::VisualDocking,
+        "quiet_sleep" | "sleep" => AutonomyMode::QuietSleep,
+        _ => {
+            state.send_body_cmd(BodyCommand::EmergencyStop).await;
+            AutonomyMode::Idle
+        }
+    };
+    state.set_mode(mode).await;
+    state.log("mode", format!("Switched mode -> {:?}", mode)).await;
+    Json(json!({ "ok": true, "mode": mode }))
+}
+
+async fn api_goto(
+    State(state): State<Arc<BrainState>>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    let x = body["x_mm"].as_f64().unwrap_or(0.0) as f32;
+    let y = body["y_mm"].as_f64().unwrap_or(0.0) as f32;
+    let path = state.map.read().await.plan_path_mm(x, y);
+    let len = path.len();
+    *state.nav_waypoints.write().await = path.into();
+    state.set_mode(AutonomyMode::Navigating).await;
+    state
+        .log(
+            "nav",
+            format!("Goto ({:.0}, {:.0}) mm ({} waypoints)", x, y, len),
+        )
+        .await;
+    Json(json!({ "ok": true, "waypoints": len }))
+}
+
+async fn api_ask(
+    State(state): State<Arc<BrainState>>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    let text = body["text"].as_str().unwrap_or("").trim().to_string();
+    if text.is_empty() {
+        return Json(json!({ "ok": false, "error": "empty text" }));
+    }
+    let reply = process_user_prompt(state, &text).await;
+    Json(json!({ "ok": true, "reply": reply }))
+}
+
+async fn api_say(
+    State(state): State<Arc<BrainState>>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    let text = body["text"].as_str().unwrap_or("").trim().to_string();
+    let emotion: Emotion =
+        serde_json::from_value(body["emotion"].clone()).unwrap_or(Emotion::Speaking);
+    let st = Arc::clone(&state);
+    let t = text.clone();
+    tokio::spawn(async move { st.speak_text(&t, emotion).await });
+    Json(json!({ "ok": true, "text": text }))
+}
+
+async fn api_notify(
+    State(state): State<Arc<BrainState>>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    let title = body["title"].as_str().unwrap_or("Alert").to_string();
+    let speak = body["speak"].as_str().map(|s| s.to_string());
+    state.log("notify", title.clone()).await;
+    state
+        .set_face(Emotion::Alert, Some(title.chars().take(20).collect()), (0.0, -0.15))
+        .await;
+    state.play_chirp(ChirpPreset::Alert).await;
+    state
+        .send_body_cmd(BodyCommand::SetLeds {
+            front: [255, 160, 0],
+            middle: [255, 110, 0],
+            back: [180, 60, 0],
+        })
+        .await;
+    if let Some(s) = speak {
+        let st = Arc::clone(&state);
+        tokio::spawn(async move { st.speak_text(&s, Emotion::Alert).await });
+    }
+    Json(json!({ "ok": true }))
+}
+
+async fn api_calibrate_cliffs(State(state): State<Arc<BrainState>>) -> Json<Value> {
+    let ok = state.send_body_cmd(BodyCommand::CalibrateCliffs).await;
+    state.log("safety", "Requested dark-floor cliff calibration").await;
+    Json(json!({ "ok": ok }))
+}
+
+async fn api_quiet(
+    State(state): State<Arc<BrainState>>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    let mut cfg = state.cfg.write().await;
+    if body["toggle"].as_bool().unwrap_or(false) {
+        cfg.quiet_enabled = !cfg.quiet_enabled;
+    } else if let Some(en) = body["enabled"].as_bool() {
+        cfg.quiet_enabled = en;
+    }
+    let enabled = cfg.quiet_enabled;
+    let now = cfg.is_quiet_hours_now();
+    drop(cfg);
+    state
+        .send_body_cmd(BodyCommand::SetSafetyConfig {
+            cliff_thresholds: None,
+            quiet_mode: Some(now),
+            low_battery_volts: None,
+        })
+        .await;
+    Json(json!({ "ok": true, "quiet_enabled": enabled, "quiet_now": now }))
+}
+
+async fn api_mcp(
+    State(state): State<Arc<BrainState>>,
+    Json(req): Json<Value>,
+) -> Json<Value> {
+    Json(mcp::handle_jsonrpc(state, req).await)
+}
+
+async fn ws_cockpit_handler(
+    ws: WebSocketUpgrade,
+    State(state): State<Arc<BrainState>>,
+) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_cockpit_socket(socket, state))
+}
+
+async fn handle_cockpit_socket(mut socket: WebSocket, state: Arc<BrainState>) {
+    let mut rx = state.cockpit_tx.subscribe();
+    while let Ok(msg) = rx.recv().await {
+        if socket.send(Message::Text(msg.into())).await.is_err() {
+            break;
+        }
+    }
+}
+
+async fn ws_body_handler(
+    ws: WebSocketUpgrade,
+    State(state): State<Arc<BrainState>>,
+) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_body_socket(socket, state))
+}
+
+async fn handle_body_socket(socket: WebSocket, state: Arc<BrainState>) {
+    let (mut ws_tx, mut ws_rx) = socket.split();
+    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(128);
+
+    *state.body_tx.write().await = Some(tx);
+    state.robot.write().await.connected = true;
+    state.log("body", "Vector body WebSocket connected!").await;
+
+    let writer = tokio::spawn(async move {
+        while let Some(frame) = rx.recv().await {
+            if ws_tx.send(Message::Binary(frame.into())).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    while let Some(Ok(msg)) = ws_rx.next().await {
+        match msg {
+            Message::Binary(data) => {
+                if data.is_empty() {
+                    continue;
+                }
+                match data[0] {
+                    frame_tag::BODY_EVENT_JSON => {
+                        if let Ok(ev) = serde_json::from_slice::<BodyEvent>(&data[1..]) {
+                            handle_body_event(&state, ev).await;
+                        }
+                    }
+                    frame_tag::MIC_PCM_16K => {
+                        let payload = &data[1..];
+                        let mut pcm = Vec::with_capacity(payload.len() / 2);
+                        for ch in payload.chunks_exact(2) {
+                            pcm.push(i16::from_le_bytes([ch[0], ch[1]]));
+                        }
+                        let _ = state.mic_tx.try_send(pcm);
+                    }
+                    frame_tag::CAMERA_JPEG => {
+                        let mut g = state.latest_jpeg.write().await;
+                        g.0 += 1;
+                        g.1.clear();
+                        g.1.extend_from_slice(&data[1..]);
+                    }
+                    _ => {}
+                }
+            }
+            Message::Close(_) => break,
+            _ => {}
+        }
+    }
+
+    writer.abort();
+    *state.body_tx.write().await = None;
+    state.robot.write().await.connected = false;
+    state.log("body", "Vector body disconnected").await;
+}
+
+async fn handle_body_event(state: &Arc<BrainState>, ev: BodyEvent) {
+    match ev {
+        BodyEvent::Hello {
+            esn,
+            hw_version,
+            lcd_width,
+            lcd_height,
+            os_version,
+        } => {
+            let mut r = state.robot.write().await;
+            r.connected = true;
+            r.esn = esn.clone();
+            r.hw_version = hw_version;
+            r.lcd_width = lcd_width;
+            r.lcd_height = lcd_height;
+            r.os_version = os_version.clone();
+            drop(r);
+            state
+                .log(
+                    "body",
+                    format!(
+                        "Hello from Vector ESN={} HW=0x{:x} LCD={}x{} OS={}",
+                        esn, hw_version, lcd_width, lcd_height, os_version
+                    ),
+                )
+                .await;
+            let cfg = state.cfg.read().await;
+            state
+                .send_body_cmd(BodyCommand::SetSafetyConfig {
+                    cliff_thresholds: None,
+                    quiet_mode: Some(cfg.is_quiet_hours_now()),
+                    low_battery_volts: Some(cfg.low_battery_volts),
+                })
+                .await;
+        }
+        BodyEvent::Telemetry(t) => {
+            state.map.write().await.update_from_telemetry(&t);
+            *state.telemetry.write().await = t;
+        }
+        BodyEvent::TouchTap { .. } => {
+            let _ = state.touch_listen_tx.try_send(());
+        }
+        BodyEvent::ButtonPress { long_press, .. } => {
+            state
+                .log("body", format!("Back button pressed (long={})", long_press))
+                .await;
+            if !long_press {
+                let mode = *state.mode.read().await;
+                if mode == AutonomyMode::Idle {
+                    state.set_mode(AutonomyMode::CuriousRoam).await;
+                    state.play_chirp(ChirpPreset::Happy).await;
+                } else {
+                    state.send_body_cmd(BodyCommand::EmergencyStop).await;
+                    state.set_mode(AutonomyMode::Idle).await;
+                    state.play_chirp(ChirpPreset::Ack).await;
+                }
+            }
+        }
+        BodyEvent::CliffCalibrated {
+            thresholds,
+            baseline,
+        } => {
+            state
+                .log(
+                    "safety",
+                    format!(
+                        "Cliff calibration saved! baseline={:?} thresholds={:?}",
+                        baseline, thresholds
+                    ),
+                )
+                .await;
+        }
+        BodyEvent::SafetyEvent { trip, detail } => {
+            state
+                .log("safety", format!("Safety trip {:?}: {} ({})", trip, detail, now_ms()))
+                .await;
+        }
+    }
+}

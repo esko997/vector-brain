@@ -3,6 +3,7 @@ mod camera;
 mod face;
 mod imu;
 mod lcd;
+mod net;
 mod safety;
 mod spine;
 
@@ -12,12 +13,39 @@ use camera::VectorCamera;
 use face::FaceRenderer;
 use imu::Bmi160Imu;
 use lcd::{read_esn, read_hw_version, VectorLcd};
-use safety::SafetyGuardian;
+use net::{BrainLink, InboundFrame, OutboundFrame};
+use safety::{MotorRequest, SafetyGuardian};
 use spine::SpineBus;
-use std::time::{Duration, Instant};
-use vector_proto::{ChirpPreset, Emotion, FaceState};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use vector_proto::{BodyCommand, BodyEvent, ChirpPreset, Emotion, FaceState, SafetyTrip, TelemetryFrame};
+
+static RUNNING: AtomicBool = AtomicBool::new(true);
+
+extern "C" fn handle_signal(_sig: libc::c_int) {
+    RUNNING.store(false, Ordering::SeqCst);
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn read_os_version() -> String {
+    std::fs::read_to_string("/etc/os-version")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "unknown".to_string())
+}
 
 fn main() -> Result<()> {
+    unsafe {
+        libc::signal(libc::SIGINT, handle_signal as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGTERM, handle_signal as *const () as libc::sighandler_t);
+    }
+
     let args: Vec<String> = std::env::args().collect();
     let esn = read_esn();
     let hw = read_hw_version();
@@ -30,9 +58,323 @@ fn main() -> Result<()> {
         return run_probe(&esn);
     }
 
+    let mut brain_url = std::env::var("VECTOR_BRAIN_URL").ok();
+    let mut cam_fps: u8 = 5;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--brain" if i + 1 < args.len() => {
+                brain_url = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--fps" if i + 1 < args.len() => {
+                cam_fps = args[i + 1].parse().unwrap_or(5).clamp(1, 15);
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+
+    if let Some(url) = brain_url {
+        return run_daemon(&esn, hw, &url, cam_fps);
+    }
+
     eprintln!("Usage:");
-    eprintln!("  vector-body --demo    Run M1 expressive face & chirp demo");
-    eprintln!("  vector-body --probe   Verify M2 Spine, IMU, Camera, Safety, LCD & Audio");
+    eprintln!("  vector-body --brain ws://<host>:8765/ws/body [--fps 5]");
+    eprintln!("  vector-body --probe   Verify Spine, IMU, Camera, Safety, LCD & Audio");
+    eprintln!("  vector-body --demo    Run expressive face & chirp demo");
+    Ok(())
+}
+
+fn run_daemon(esn: &str, hw: u32, brain_url: &str, cam_fps: u8) -> Result<()> {
+    let mut lcd = VectorLcd::init()?;
+    let w = lcd.kind.width();
+    let h = lcd.kind.height();
+    eprintln!("[body] LCD OK: {:?} ({}x{})", lcd.kind, w, h);
+
+    let audio = AudioEngine::start();
+    let mut face = FaceRenderer::new(w, h);
+    audio.play_chirp(ChirpPreset::Hello);
+
+    let spine = SpineBus::start()?;
+    spine.set_leds([0, 120, 180], [0, 80, 140], [0, 40, 80]);
+    eprintln!("[body] Spine UART OK");
+
+    let mut imu_dev = Bmi160Imu::open()?;
+    imu_dev.calibrate_gyro_bias();
+    eprintln!("[body] BMI160 IMU OK (chip_id=0x{:02x})", imu_dev.chip_id);
+
+    let cam = VectorCamera::start(cam_fps)?;
+    eprintln!("[body] Camera IPC started ({} FPS)", cam_fps);
+
+    let hello = BodyEvent::Hello {
+        esn: esn.to_string(),
+        hw_version: hw,
+        lcd_width: w as u16,
+        lcd_height: h as u16,
+        os_version: read_os_version(),
+    };
+    let link = BrainLink::start(brain_url.to_string(), hello)?;
+    let mut guardian = SafetyGuardian::new();
+
+    let mut face_state = FaceState {
+        emotion: Emotion::Neutral,
+        gaze_x: 0.0,
+        gaze_y: 0.0,
+        accent_rgb: None,
+        overlay_text: Some("CONNECTING...".to_string()),
+        brightness: None,
+    };
+
+    let frame_period = Duration::from_micros(16_667); // 60 Hz LCD + local safety loop
+    let mut last_tick = Instant::now();
+    let mut last_telem = Instant::now();
+    let mut last_mic = Instant::now();
+    let mut last_cam_seq = 0u64;
+    let mut last_trip = SafetyTrip::None;
+    let mut was_connected = false;
+
+    let mut prev_touched = false;
+    let mut touch_start = Instant::now();
+    let mut prev_btn = false;
+    let mut btn_start = Instant::now();
+    let mut mic_buf = Vec::<i16>::with_capacity(1024);
+
+    let running_guard = Arc::new(AtomicBool::new(true));
+    let _ = running_guard;
+
+    while RUNNING.load(Ordering::SeqCst) {
+        let tick_start = Instant::now();
+        let dt = tick_start.duration_since(last_tick).as_secs_f32().min(0.1);
+        last_tick = tick_start;
+
+        let connected = link.is_connected();
+        if connected {
+            guardian.mark_brain_activity();
+            if !was_connected {
+                was_connected = true;
+                face_state.overlay_text = None;
+                face_state.emotion = Emotion::Happy;
+                audio.play_chirp(ChirpPreset::Ack);
+                spine.set_leds([0, 200, 120], [0, 150, 90], [0, 80, 50]);
+            }
+        } else if was_connected {
+            was_connected = false;
+            guardian.emergency_stop();
+            spine.stop_motors();
+            face_state.emotion = Emotion::Sleepy;
+            face_state.overlay_text = Some("OFFLINE".to_string());
+            spine.set_leds([120, 60, 0], [60, 30, 0], [30, 15, 0]);
+        }
+
+        // 1. Process all inbound commands & speaker PCM from brain
+        while let Some(msg) = link.try_recv() {
+            match msg {
+                InboundFrame::SpeakerPcm32k(pcm) => {
+                    audio.push_pcm_32k(&pcm);
+                }
+                InboundFrame::Command(cmd) => match cmd {
+                    BodyCommand::SetMotors {
+                        left,
+                        right,
+                        lift,
+                        head,
+                        ttl_ms,
+                    } => {
+                        guardian.set_motor_request(
+                            MotorRequest {
+                                left,
+                                right,
+                                lift,
+                                head,
+                            },
+                            ttl_ms,
+                        );
+                    }
+                    BodyCommand::SetLeds {
+                        front,
+                        middle,
+                        back,
+                    } => {
+                        spine.set_leds(front, middle, back);
+                    }
+                    BodyCommand::SetFace(fs) => {
+                        if let Some(b) = fs.brightness {
+                            lcd.set_brightness(b);
+                        }
+                        if fs.emotion != face_state.emotion {
+                            face.trigger_blink();
+                        }
+                        face_state = fs;
+                    }
+                    BodyCommand::PlayChirp { preset } => {
+                        if !guardian.config.quiet_mode {
+                            audio.play_chirp(preset);
+                        }
+                    }
+                    BodyCommand::ClearAudio => {
+                        audio.clear();
+                    }
+                    BodyCommand::CalibrateCliffs => {
+                        let snap = spine.snapshot();
+                        let (thresholds, baseline) = guardian.calibrate_cliffs(snap.cliffs);
+                        eprintln!(
+                            "[body] Cliffs calibrated: baseline={:?} thresholds={:?}",
+                            baseline, thresholds
+                        );
+                        link.send(OutboundFrame::Event(BodyEvent::CliffCalibrated {
+                            thresholds,
+                            baseline,
+                        }));
+                    }
+                    BodyCommand::SetSafetyConfig {
+                        cliff_thresholds,
+                        quiet_mode,
+                        low_battery_volts,
+                    } => {
+                        if let Some(t) = cliff_thresholds {
+                            guardian.config.cliff_thresholds = t;
+                        }
+                        if let Some(q) = quiet_mode {
+                            guardian.config.quiet_mode = q;
+                        }
+                        if let Some(v) = low_battery_volts {
+                            guardian.config.low_battery_volts = v;
+                        }
+                        guardian.config.save();
+                    }
+                    BodyCommand::SetCamera { enabled, fps } => {
+                        cam.set_stream(enabled, fps);
+                    }
+                    BodyCommand::EmergencyStop => {
+                        guardian.emergency_stop();
+                        spine.stop_motors();
+                        audio.clear();
+                    }
+                },
+            }
+        }
+
+        // 2. Read Spine + IMU & evaluate <20ms local safety reflexes
+        let snap = spine.snapshot();
+        let imu_sample = imu_dev.read_sample().unwrap_or_default();
+        let touched = guardian.is_touched(snap.touch_raw);
+        let (safe_m, trip) = guardian.evaluate(&snap, &imu_sample, tick_start);
+
+        spine.set_motors_normalized(safe_m.left, safe_m.right, safe_m.lift, safe_m.head);
+
+        if trip != last_trip {
+            if trip != SafetyTrip::None {
+                eprintln!("[safety] TRIP {:?}: {}", trip, guardian.last_trip_detail);
+                if trip == SafetyTrip::Cliff || trip == SafetyTrip::PickedUp {
+                    face_state.emotion = Emotion::Startled;
+                    if !guardian.config.quiet_mode {
+                        audio.play_chirp(ChirpPreset::Startled);
+                    }
+                }
+                link.send(OutboundFrame::Event(BodyEvent::SafetyEvent {
+                    trip,
+                    detail: guardian.last_trip_detail.clone(),
+                }));
+            }
+            last_trip = trip;
+        }
+
+        // 3. Local touch tap & button press detection
+        if touched && !prev_touched {
+            touch_start = tick_start;
+        } else if !touched && prev_touched {
+            let held = tick_start.duration_since(touch_start);
+            if held >= Duration::from_millis(40) && held <= Duration::from_millis(900) {
+                eprintln!("[body] Back touch tap -> Listening");
+                face_state.emotion = Emotion::Listening;
+                if !guardian.config.quiet_mode {
+                    audio.play_chirp(ChirpPreset::Listening);
+                }
+                link.send(OutboundFrame::Event(BodyEvent::TouchTap {
+                    timestamp_ms: now_ms(),
+                }));
+            }
+        }
+        prev_touched = touched;
+
+        if snap.button_pressed && !prev_btn {
+            btn_start = tick_start;
+        } else if !snap.button_pressed && prev_btn {
+            let held = tick_start.duration_since(btn_start);
+            let long_press = held >= Duration::from_secs(2);
+            link.send(OutboundFrame::Event(BodyEvent::ButtonPress {
+                timestamp_ms: now_ms(),
+                long_press,
+            }));
+            if long_press {
+                eprintln!("[body] Back button long-press -> exiting cleanly");
+                break;
+            }
+        }
+        prev_btn = snap.button_pressed;
+
+        // 4. Stream telemetry @ 20 Hz, mic PCM @ 25 Hz (640 samples/40ms), camera JPEG @ configured FPS
+        if connected {
+            if last_telem.elapsed() >= Duration::from_millis(50) {
+                let telem = TelemetryFrame {
+                    seq: snap.seq,
+                    timestamp_ms: now_ms(),
+                    encoders: snap.encoders,
+                    cliffs: snap.cliffs,
+                    battery_volts: snap.battery_volts,
+                    charger_volts: snap.charger_volts,
+                    on_charger: snap.charger_volts > 4.0,
+                    body_temp_c: snap.body_temp_c,
+                    touch_raw: snap.touch_raw,
+                    touched,
+                    button_pressed: snap.button_pressed,
+                    prox: snap.prox,
+                    imu: imu_sample,
+                    safety_trip: trip,
+                    emotion: face_state.emotion,
+                };
+                link.send(OutboundFrame::Event(BodyEvent::Telemetry(telem)));
+                last_telem = tick_start;
+            }
+
+            if last_mic.elapsed() >= Duration::from_millis(40) {
+                mic_buf.clear();
+                spine.drain_mic_pcm(&mut mic_buf, 1280);
+                if !mic_buf.is_empty() {
+                    link.send(OutboundFrame::MicPcm16k(mic_buf.clone()));
+                }
+                last_mic = tick_start;
+            }
+
+            if let Some((seq, jpeg, _meta)) = cam.take_newer_jpeg(last_cam_seq) {
+                last_cam_seq = seq;
+                link.send(OutboundFrame::CameraJpeg(jpeg));
+            }
+        } else {
+            // Drain mic queue when disconnected so memory stays flat
+            mic_buf.clear();
+            spine.drain_mic_pcm(&mut mic_buf, 2048);
+        }
+
+        // 5. Render procedural eyes @ 60 Hz (auto-switch to Speaking pulse while audio plays)
+        let mut render_state = face_state.clone();
+        if audio.is_playing() && render_state.emotion == Emotion::Neutral {
+            render_state.emotion = Emotion::Speaking;
+        }
+        let pixels = face.render(&render_state, dt, audio.current_rms());
+        lcd.draw_rgb565(pixels);
+
+        let spent = tick_start.elapsed();
+        if spent < frame_period {
+            std::thread::sleep(frame_period - spent);
+        }
+    }
+
+    eprintln!("[body] Shutting down cleanly...");
+    spine.stop_motors();
+    spine.set_leds([0, 0, 0], [0, 0, 0], [0, 0, 0]);
+    lcd.shutdown();
     Ok(())
 }
 
@@ -87,7 +429,6 @@ fn run_probe(esn: &str) -> Result<()> {
         let snap = spine.snapshot();
         let imu_sample = imu_dev.read_sample().unwrap_or_default();
         let (_safe_motors, trip) = guardian.evaluate(&snap, &imu_sample, now);
-        // Never move motors during --probe
         spine.stop_motors();
 
         mic_scratch.clear();
@@ -178,7 +519,7 @@ fn run_demo(esn: &str) -> Result<()> {
         (Emotion::Sleepy, ChirpPreset::Sleepy, 0.0, 0.20, esn, 1.5),
     ];
 
-    let frame_period = Duration::from_micros(16_667); // 60 Hz
+    let frame_period = Duration::from_micros(16_667);
     let mut total_frames = 0u64;
     let demo_start = Instant::now();
 
