@@ -44,14 +44,14 @@ impl PanelKind {
     }
 }
 
-struct SysfsGpio {
+pub struct SysfsGpio {
     pin: u32,
     open_drain: bool,
     val_file: File,
 }
 
 impl SysfsGpio {
-    fn base_offset() -> u32 {
+    pub fn base_offset() -> u32 {
         for p in [
             "/sys/devices/platform/soc/1000000.pinctrl/gpio/gpiochip0/base",
             "/sys/devices/soc/1000000.pinctrl/gpio/gpiochip0/base",
@@ -88,7 +88,7 @@ impl SysfsGpio {
         anyhow::bail!("failed to export GPIO {}", pin_num);
     }
 
-    fn open(gpio_num: u32, open_drain: bool, initial_high: bool) -> Result<Self> {
+    pub fn open(gpio_num: u32, open_drain: bool, initial_high: bool) -> Result<Self> {
         let pin = gpio_num + Self::base_offset();
         Self::export_if_needed(pin)?;
 
@@ -115,7 +115,7 @@ impl SysfsGpio {
         })
     }
 
-    fn set(&mut self, high: bool) {
+    pub fn set(&mut self, high: bool) {
         if self.open_drain {
             let dir_path = format!("/sys/class/gpio/gpio{}/direction", self.pin);
             let _ = fs::write(&dir_path, if high { "in" } else { "out" });

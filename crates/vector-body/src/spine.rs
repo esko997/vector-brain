@@ -1,0 +1,505 @@
+use anyhow::{bail, Context, Result};
+use std::collections::VecDeque;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::os::unix::io::AsRawFd;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+use vector_proto::{MotorEncoder, ProxSample};
+
+const SPINE_TX_HEADER: u32 = 0x4232_48AA;
+const SPINE_RX_HEADER: u32 = 0x4832_42AA;
+
+const FRAME_DATA: u16 = 0x6466; // "df" - 64B TX ctrl, 768B RX dataframe
+const FRAME_VERSION: u16 = 0x7276; // "vr" - 0B TX, 40B RX
+const FRAME_MODE_CHANGE: u16 = 0x6D64; // "dm" - 0B TX
+const FRAME_KEEP_ALIVE: u16 = 0x6B61; // "ak" - 4B RX
+
+const VOLT_SCALE: f32 = 0.00136719;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct SpineMotorStatus {
+    pos: i32,
+    dlt: i32,
+    tm: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SpineDataFrame {
+    seq: u32,
+    status: u16,
+    i2c_device_fault: u8,
+    i2c_fault_item: u8,
+    motors: [SpineMotorStatus; 4],
+    cliff_sensor: [u16; 4],
+    battery_voltage: i16,
+    charger_voltage: i16,
+    body_temp: i16,
+    battery_flags: u16,
+    _reserved1: u16,
+    prox_sigma_mm: u8,
+    prox_raw_range_mm: u16,
+    prox_signal_rate_mcps: u16,
+    prox_ambient: u16,
+    prox_spad_count: u16,
+    prox_sample_count: u16,
+    prox_calibration_result: u32,
+    touch_sensor: u16,
+    button_state: u16,
+    mic_indices: u32,
+    button_inputs: u16,
+    _reserved2: [u8; 26],
+    mic_data: [i16; 320],
+}
+
+const _: () = assert!(std::mem::size_of::<SpineDataFrame>() == 768);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SpineCtrlFrame {
+    seq: u32,
+    flags: u32,
+    motors: [i16; 4],
+    leds: [u8; 12],
+    _reserved: [u8; 36],
+}
+
+const _: () = assert!(std::mem::size_of::<SpineCtrlFrame>() == 64);
+
+/// Exact Anki Spine CRC32 (IEEE poly 0xEDB88320, init 0xFFFFFFFF, NO final XOR).
+fn anki_crc32(data: &[u8]) -> u32 {
+    static TABLE: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        let mut t = [0u32; 256];
+        for i in 0..256u32 {
+            let mut c = i;
+            for _ in 0..8 {
+                if (c & 1) != 0 {
+                    c = 0xEDB8_8320 ^ (c >> 1);
+                } else {
+                    c >>= 1;
+                }
+            }
+            t[i as usize] = c;
+        }
+        t
+    });
+
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc = table[((crc as u8) ^ b) as usize] ^ (crc >> 8);
+    }
+    crc
+}
+
+fn expected_rx_size(frame_type: u16) -> Option<usize> {
+    match frame_type {
+        FRAME_DATA => Some(768),
+        FRAME_VERSION => Some(40),
+        FRAME_KEEP_ALIVE => Some(4),
+        0x6364 => Some(32),
+        0x6662 => Some(4),
+        0x6675 => Some(1028),
+        0x736C => Some(16),
+        0x6473 | FRAME_MODE_CHANGE | 0x7374 | 0x7878 => Some(0),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SpineSnapshot {
+    pub valid: bool,
+    pub seq: u32,
+    pub rx_frames: u64,
+    pub crc_errors: u64,
+    /// [right_wheel, left_wheel, lift, head]
+    pub encoders: [MotorEncoder; 4],
+    /// [FL, FR, BL, BR]
+    pub cliffs: [u16; 4],
+    pub battery_volts: f32,
+    pub charger_volts: f32,
+    pub body_temp_c: i16,
+    pub battery_flags: u16,
+    pub touch_raw: u16,
+    pub button_pressed: bool,
+    pub prox: ProxSample,
+    pub mic_rms: f32,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct ControlState {
+    /// Raw Spine PWM values [right_wheel, left_wheel, lift, head]
+    motors: [i16; 4],
+    /// [back_r,g,b, mid_r,g,b, front_r,g,b, front_r,g,b]
+    leds: [u8; 12],
+}
+
+pub struct SpineBus {
+    snapshot: Arc<Mutex<SpineSnapshot>>,
+    ctrl: Arc<Mutex<ControlState>>,
+    mic_queue: Arc<Mutex<VecDeque<i16>>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl SpineBus {
+    pub fn start() -> Result<Self> {
+        let fd = open_spine_uart()?;
+        let snapshot = Arc::new(Mutex::new(SpineSnapshot::default()));
+        let ctrl = Arc::new(Mutex::new(ControlState::default()));
+        let mic_queue = Arc::new(Mutex::new(VecDeque::with_capacity(16000)));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let snap_t = Arc::clone(&snapshot);
+        let ctrl_t = Arc::clone(&ctrl);
+        let mic_t = Arc::clone(&mic_queue);
+        let stop_t = Arc::clone(&stop);
+
+        let handle = thread::Builder::new()
+            .name("spine-uart".to_string())
+            .spawn(move || spine_thread(fd, snap_t, ctrl_t, mic_t, stop_t))?;
+
+        // Wait up to 1.2s for initial valid frame (body responds at 200 Hz)
+        let deadline = Instant::now() + Duration::from_millis(1200);
+        let mut got_valid = false;
+        while Instant::now() < deadline {
+            if snapshot.lock().unwrap().valid {
+                got_valid = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        if !got_valid {
+            stop.store(true, Ordering::Relaxed);
+            let _ = handle.join();
+            bail!("No valid Spine frames received on /dev/ttyHS0 (is vic-robot still running?)");
+        }
+
+        Ok(Self {
+            snapshot,
+            ctrl,
+            mic_queue,
+            stop,
+            handle: Some(handle),
+        })
+    }
+
+    pub fn snapshot(&self) -> SpineSnapshot {
+        self.snapshot.lock().unwrap().clone()
+    }
+
+    /// Set normalized motors: left/right wheels [-1..1], lift [-1..1], head [-1..1].
+    /// Handles Vector's left wheel sign inversion and safe PWM scaling.
+    pub fn set_motors_normalized(&self, left: f32, right: f32, lift: f32, head: f32) {
+        // Max safe PWM magnitude: 16000 (out of 32767) keeps speed controlled & smooth
+        let clamp_pwm = |v: f32, scale: f32| -> i16 {
+            (v.clamp(-1.0, 1.0) * scale).round().clamp(-30000.0, 30000.0) as i16
+        };
+        let rw = clamp_pwm(right, 16000.0);
+        let lw = clamp_pwm(-left, 16000.0); // left wheel is inverted on Spine
+        let lf = clamp_pwm(lift, 14000.0);
+        let hd = clamp_pwm(head, 12000.0);
+        let mut c = self.ctrl.lock().unwrap();
+        c.motors = [rw, lw, lf, hd];
+    }
+
+    pub fn stop_motors(&self) {
+        self.ctrl.lock().unwrap().motors = [0; 4];
+    }
+
+    /// Set backpack RGB LEDs [front, middle, back].
+    pub fn set_leds(&self, front: [u8; 3], middle: [u8; 3], back: [u8; 3]) {
+        let mut c = self.ctrl.lock().unwrap();
+        c.leds = [
+            back[0], back[1], back[2],
+            middle[0], middle[1], middle[2],
+            front[0], front[1], front[2],
+            front[0], front[1], front[2],
+        ];
+    }
+
+    /// Drain up to `max_samples` of 16 kHz mono beamformed PCM audio.
+    pub fn drain_mic_pcm(&self, out: &mut Vec<i16>, max_samples: usize) {
+        let mut q = self.mic_queue.lock().unwrap();
+        let n = q.len().min(max_samples);
+        out.reserve(n);
+        for _ in 0..n {
+            if let Some(s) = q.pop_front() {
+                out.push(s);
+            }
+        }
+    }
+}
+
+impl Drop for SpineBus {
+    fn drop(&mut self) {
+        self.stop_motors();
+        self.set_leds([0, 0, 0], [0, 0, 0], [0, 0, 0]);
+        thread::sleep(Duration::from_millis(35));
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+fn open_spine_uart() -> Result<i32> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/ttyHS0")
+        .context("open /dev/ttyHS0")?;
+    let fd = file.as_raw_fd();
+    std::mem::forget(file);
+
+    unsafe {
+        let mut tio: libc::termios = std::mem::zeroed();
+        if libc::tcgetattr(fd, &mut tio) != 0 {
+            libc::close(fd);
+            bail!("tcgetattr failed on /dev/ttyHS0");
+        }
+        libc::cfmakeraw(&mut tio);
+        libc::cfsetispeed(&mut tio, libc::B3000000);
+        libc::cfsetospeed(&mut tio, libc::B3000000);
+        tio.c_cflag |= 0x70;
+        tio.c_cc[libc::VMIN] = 0;
+        tio.c_cc[libc::VTIME] = 0;
+        if libc::tcsetattr(fd, libc::TCSANOW, &tio) != 0 {
+            libc::close(fd);
+            bail!("tcsetattr failed on /dev/ttyHS0");
+        }
+        libc::tcflush(fd, libc::TCIOFLUSH);
+    }
+
+    Ok(fd)
+}
+
+fn send_spine_frame(fd: i32, frame_type: u16, payload: &[u8]) {
+    let mut buf = Vec::with_capacity(12 + payload.len());
+    buf.extend_from_slice(&SPINE_TX_HEADER.to_le_bytes());
+    buf.extend_from_slice(&frame_type.to_le_bytes());
+    buf.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+    buf.extend_from_slice(payload);
+    let crc = anki_crc32(payload);
+    buf.extend_from_slice(&crc.to_le_bytes());
+
+    let mut off = 0;
+    while off < buf.len() {
+        let n = unsafe {
+            libc::write(
+                fd,
+                buf[off..].as_ptr() as *const libc::c_void,
+                buf.len() - off,
+            )
+        };
+        if n <= 0 {
+            break;
+        }
+        off += n as usize;
+    }
+}
+
+fn send_ctrl(fd: i32, seq: u32, state: ControlState) {
+    let ctrl = SpineCtrlFrame {
+        seq,
+        flags: 0,
+        motors: state.motors,
+        leds: state.leds,
+        _reserved: [0; 36],
+    };
+    let bytes = unsafe {
+        std::slice::from_raw_parts(
+            (&ctrl as *const SpineCtrlFrame) as *const u8,
+            std::mem::size_of::<SpineCtrlFrame>(),
+        )
+    };
+    send_spine_frame(fd, FRAME_DATA, bytes);
+}
+
+fn spine_thread(
+    fd: i32,
+    snapshot: Arc<Mutex<SpineSnapshot>>,
+    ctrl: Arc<Mutex<ControlState>>,
+    mic_queue: Arc<Mutex<VecDeque<i16>>>,
+    stop: Arc<AtomicBool>,
+) {
+    let mut rx_buf = Vec::<u8>::with_capacity(8192);
+    let mut tmp = [0u8; 4096];
+    let mut tx_seq: u32 = 1;
+    let mut last_tx = Instant::now();
+    let start_t = Instant::now();
+    let mut sent_mode_change = false;
+    let mut rx_count = 0u64;
+    let mut crc_errors = 0u64;
+
+    // 1-pole DC blocker state for 16 kHz mono mic signal
+    let mut dc_prev_x = 0.0f32;
+    let mut dc_prev_y = 0.0f32;
+
+    // Kick off with a version request + zero control packet
+    send_spine_frame(fd, FRAME_VERSION, &[]);
+    send_ctrl(fd, tx_seq, ControlState::default());
+    tx_seq = tx_seq.wrapping_add(1);
+
+    let header_bytes = SPINE_RX_HEADER.to_le_bytes();
+
+    while !stop.load(Ordering::Relaxed) {
+        // 100 Hz TX control frame
+        if last_tx.elapsed() >= Duration::from_millis(10) {
+            let state = *ctrl.lock().unwrap();
+            send_ctrl(fd, tx_seq, state);
+            tx_seq = tx_seq.wrapping_add(1);
+            last_tx = Instant::now();
+
+            // If no dataframes arrived after 350ms, try sending mode change once
+            if rx_count == 0 && !sent_mode_change && start_t.elapsed() > Duration::from_millis(350) {
+                send_spine_frame(fd, FRAME_MODE_CHANGE, &[]);
+                sent_mode_change = true;
+            }
+        }
+
+        // Poll RX with 4 ms timeout so we drain 200 Hz frames promptly without busy-spinning
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let prc = unsafe { libc::poll(&mut pfd, 1, 4) };
+        if prc > 0 && (pfd.revents & libc::POLLIN) != 0 {
+            let n = unsafe { libc::read(fd, tmp.as_mut_ptr() as *mut libc::c_void, tmp.len()) };
+            if n > 0 {
+                if rx_buf.len() + (n as usize) > 16384 {
+                    rx_buf.clear();
+                }
+                rx_buf.extend_from_slice(&tmp[..n as usize]);
+            }
+        }
+
+        // Parse all complete frames in rx_buf
+        loop {
+            let Some(pos) = rx_buf.windows(4).position(|w| w == header_bytes) else {
+                if rx_buf.len() > 3 {
+                    let keep = rx_buf.len() - 3;
+                    rx_buf.drain(..keep);
+                }
+                break;
+            };
+            if pos > 0 {
+                rx_buf.drain(..pos);
+            }
+            if rx_buf.len() < 8 {
+                break;
+            }
+            let frame_type = u16::from_le_bytes([rx_buf[4], rx_buf[5]]);
+            let frame_size = u16::from_le_bytes([rx_buf[6], rx_buf[7]]) as usize;
+            let Some(exp_size) = expected_rx_size(frame_type) else {
+                rx_buf.drain(..4);
+                continue;
+            };
+            if frame_size != exp_size {
+                rx_buf.drain(..4);
+                continue;
+            }
+            let total_len = 8 + frame_size + 4;
+            if rx_buf.len() < total_len {
+                break;
+            }
+
+            let payload = &rx_buf[8..8 + frame_size];
+            let got_crc = u32::from_le_bytes([
+                rx_buf[8 + frame_size],
+                rx_buf[8 + frame_size + 1],
+                rx_buf[8 + frame_size + 2],
+                rx_buf[8 + frame_size + 3],
+            ]);
+            let calc_crc = anki_crc32(payload);
+            if calc_crc != got_crc {
+                crc_errors += 1;
+                rx_buf.drain(..4);
+                continue;
+            }
+
+            if frame_type == FRAME_DATA && frame_size == 768 {
+                let df: SpineDataFrame = unsafe {
+                    std::ptr::read_unaligned(payload.as_ptr() as *const SpineDataFrame)
+                };
+                rx_count += 1;
+
+                // Beamform 4 interleaved MEMS mics -> 80 samples @ 16 kHz mono + DC block
+                let mut mono = [0i16; 80];
+                let mut sum_sq = 0.0f32;
+                for i in 0..80 {
+                    let base = i * 4;
+                    let avg = (df.mic_data[base] as i32
+                        + df.mic_data[base + 1] as i32
+                        + df.mic_data[base + 2] as i32
+                        + df.mic_data[base + 3] as i32) as f32
+                        * 0.25;
+                    let y = avg - dc_prev_x + 0.995 * dc_prev_y;
+                    dc_prev_x = avg;
+                    dc_prev_y = y;
+                    let clamped = y.clamp(-32768.0, 32767.0);
+                    mono[i] = clamped as i16;
+                    let nf = clamped / 32768.0;
+                    sum_sq += nf * nf;
+                }
+                let rms = (sum_sq / 80.0).sqrt();
+
+                {
+                    let mut mq = mic_queue.lock().unwrap();
+                    if mq.len() > 16000 * 2 {
+                        let cur = mq.len();
+                        mq.drain(..cur.saturating_sub(16000));
+                    }
+                    mq.extend(mono);
+                }
+
+                let mut s = snapshot.lock().unwrap();
+                s.valid = true;
+                s.seq = df.seq;
+                s.rx_frames = rx_count;
+                s.crc_errors = crc_errors;
+                for m in 0..4 {
+                    s.encoders[m] = MotorEncoder {
+                        pos: df.motors[m].pos,
+                        delta: df.motors[m].dlt,
+                        timestamp: df.motors[m].tm,
+                    };
+                }
+                s.cliffs = df.cliff_sensor;
+                s.battery_volts = (df.battery_voltage as f32) * VOLT_SCALE;
+                s.charger_volts = (df.charger_voltage as f32) * VOLT_SCALE;
+                s.body_temp_c = df.body_temp;
+                s.battery_flags = df.battery_flags;
+                s.touch_raw = df.touch_sensor;
+                s.button_pressed = df.button_state > 0;
+                s.prox = ProxSample {
+                    raw_range_mm: df.prox_raw_range_mm,
+                    sigma_mm: df.prox_sigma_mm,
+                    signal_rate_mcps: df.prox_signal_rate_mcps,
+                    ambient: df.prox_ambient,
+                    spad_count: df.prox_spad_count,
+                };
+                s.mic_rms = rms;
+            }
+
+            rx_buf.drain(..total_len);
+        }
+    }
+
+    // Safety stop: send 3 zero-motor frames before closing UART
+    for _ in 0..3 {
+        send_ctrl(fd, tx_seq, ControlState::default());
+        tx_seq = tx_seq.wrapping_add(1);
+        thread::sleep(Duration::from_millis(5));
+    }
+    let _ = std::io::stderr().flush();
+    unsafe {
+        libc::close(fd);
+    }
+}

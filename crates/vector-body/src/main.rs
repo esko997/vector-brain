@@ -1,11 +1,19 @@
 mod audio;
+mod camera;
 mod face;
+mod imu;
 mod lcd;
+mod safety;
+mod spine;
 
 use anyhow::Result;
 use audio::AudioEngine;
+use camera::VectorCamera;
 use face::FaceRenderer;
+use imu::Bmi160Imu;
 use lcd::{read_esn, read_hw_version, VectorLcd};
+use safety::SafetyGuardian;
+use spine::SpineBus;
 use std::time::{Duration, Instant};
 use vector_proto::{ChirpPreset, Emotion, FaceState};
 
@@ -18,8 +26,136 @@ fn main() -> Result<()> {
     if args.iter().any(|a| a == "--demo") {
         return run_demo(&esn);
     }
+    if args.iter().any(|a| a == "--probe") {
+        return run_probe(&esn);
+    }
 
-    eprintln!("Usage: vector-body --demo");
+    eprintln!("Usage:");
+    eprintln!("  vector-body --demo    Run M1 expressive face & chirp demo");
+    eprintln!("  vector-body --probe   Verify M2 Spine, IMU, Camera, Safety, LCD & Audio");
+    Ok(())
+}
+
+fn run_probe(esn: &str) -> Result<()> {
+    let mut lcd = VectorLcd::init()?;
+    let w = lcd.kind.width();
+    let h = lcd.kind.height();
+    eprintln!("[probe] LCD OK: {:?} ({}x{})", lcd.kind, w, h);
+
+    let audio = AudioEngine::start();
+    let mut face = FaceRenderer::new(w, h);
+    audio.play_chirp(ChirpPreset::Ack);
+
+    let spine = SpineBus::start()?;
+    spine.set_leds([0, 180, 140], [0, 100, 180], [0, 40, 120]);
+    eprintln!("[probe] Spine UART OK");
+
+    let mut imu_dev = Bmi160Imu::open()?;
+    eprintln!("[probe] BMI160 IMU OK: chip_id=0x{:02x}", imu_dev.chip_id);
+    imu_dev.calibrate_gyro_bias();
+    eprintln!(
+        "[probe] IMU gyro bias: [{:.2}, {:.2}, {:.2}] deg/s",
+        imu_dev.gyro_bias_dps[0], imu_dev.gyro_bias_dps[1], imu_dev.gyro_bias_dps[2]
+    );
+
+    let cam = VectorCamera::start(5)?;
+    eprintln!("[probe] Camera IPC started, waiting for frames...");
+
+    let mut guardian = SafetyGuardian::new();
+    let start = Instant::now();
+    let mut last_tick = Instant::now();
+    let mut last_print = Instant::now() - Duration::from_secs(1);
+    let mut last_cam_seq = 0u64;
+    let mut saved_jpg = false;
+    let mut total_mic_samples = 0usize;
+    let mut mic_scratch = Vec::new();
+
+    let state = FaceState {
+        emotion: Emotion::Curious,
+        gaze_x: 0.0,
+        gaze_y: 0.0,
+        accent_rgb: None,
+        overlay_text: Some(format!("PROBE {}", esn)),
+        brightness: None,
+    };
+
+    while start.elapsed() < Duration::from_secs(4) {
+        let now = Instant::now();
+        let dt = now.duration_since(last_tick).as_secs_f32();
+        last_tick = now;
+
+        let snap = spine.snapshot();
+        let imu_sample = imu_dev.read_sample().unwrap_or_default();
+        let (_safe_motors, trip) = guardian.evaluate(&snap, &imu_sample, now);
+        // Never move motors during --probe
+        spine.stop_motors();
+
+        mic_scratch.clear();
+        spine.drain_mic_pcm(&mut mic_scratch, 2048);
+        total_mic_samples += mic_scratch.len();
+
+        if let Some((seq, jpeg, meta)) = cam.take_newer_jpeg(last_cam_seq) {
+            last_cam_seq = seq;
+            if !saved_jpg && seq >= 7 {
+                if std::fs::write("/data/dev/probe.jpg", &jpeg).is_ok() {
+                    saved_jpg = true;
+                    eprintln!(
+                        "[probe] Saved /data/dev/probe.jpg ({} bytes, raw {}x{} bpr={} fmt={}, out {}x{}, luma={:.1}, exp={}ms gain={:.2})",
+                        jpeg.len(),
+                        meta.raw_width,
+                        meta.raw_height,
+                        meta.bytes_per_row,
+                        meta.format,
+                        meta.out_width,
+                        meta.out_height,
+                        meta.mean_luma,
+                        meta.exposure_ms,
+                        meta.gain
+                    );
+                }
+            }
+        }
+
+        if last_print.elapsed() >= Duration::from_millis(750) {
+            eprintln!(
+                "[probe] rx={} crc_err={} batt={:.2}V chg={:.2}V temp={}C cliffs={:?} prox={}mm(sig={}) touch={} btn={} imu_a=[{:.2},{:.2},{:.2}]g imu_g=[{:.1},{:.1},{:.1}]dps mic_rms={:.4} trip={:?}",
+                snap.rx_frames,
+                snap.crc_errors,
+                snap.battery_volts,
+                snap.charger_volts,
+                snap.body_temp_c,
+                snap.cliffs,
+                snap.prox.raw_range_mm,
+                snap.prox.signal_rate_mcps,
+                snap.touch_raw,
+                snap.button_pressed,
+                imu_sample.accel_g[0],
+                imu_sample.accel_g[1],
+                imu_sample.accel_g[2],
+                imu_sample.gyro_dps[0],
+                imu_sample.gyro_dps[1],
+                imu_sample.gyro_dps[2],
+                snap.mic_rms,
+                trip
+            );
+            last_print = Instant::now();
+        }
+
+        let pixels = face.render(&state, dt, audio.current_rms());
+        lcd.draw_rgb565(pixels);
+        std::thread::sleep(Duration::from_millis(16));
+    }
+
+    eprintln!(
+        "[probe] Done: cam_frames={} saved_jpg={} mic_samples={} (~{:.0} Hz)",
+        last_cam_seq,
+        saved_jpg,
+        total_mic_samples,
+        (total_mic_samples as f32) / 4.0
+    );
+    audio.play_chirp(ChirpPreset::Happy);
+    std::thread::sleep(Duration::from_millis(350));
+    lcd.clear();
     Ok(())
 }
 
