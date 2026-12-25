@@ -14,6 +14,8 @@ pub struct BrainConfig {
     pub familiar_token: Option<String>,
     /// Optional custom PEM CA cert path for self-signed Familiar HTTPS
     pub familiar_ca_cert: Option<PathBuf>,
+    /// Optional IP override for Familiar URL hostname (useful inside rootless Podman containers while keeping strict TLS SNI/SAN verification)
+    pub familiar_resolve_ip: Option<String>,
 
     /// Optional standalone OpenAI-compatible LLM chat URL (e.g. "http://host:8080/v1")
     pub llm_url: Option<String>,
@@ -65,6 +67,7 @@ impl Default for BrainConfig {
             familiar_url: None,
             familiar_token: None,
             familiar_ca_cert: None,
+            familiar_resolve_ip: None,
             llm_url: None,
             llm_model: "default".to_string(),
             llm_api_key: None,
@@ -141,6 +144,11 @@ impl BrainConfig {
         if let Ok(v) = std::env::var("VECTOR_FAMILIAR_CA_CERT") {
             if !v.is_empty() {
                 cfg.familiar_ca_cert = Some(PathBuf::from(v));
+            }
+        }
+        if let Ok(v) = std::env::var("VECTOR_FAMILIAR_RESOLVE_IP") {
+            if !v.is_empty() {
+                cfg.familiar_resolve_ip = Some(v);
             }
         }
         if let Ok(v) = std::env::var("VECTOR_LLM_URL") {

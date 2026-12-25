@@ -37,13 +37,21 @@ impl AiBridge {
             .timeout(std::time::Duration::from_secs(60))
             .build()?;
 
-        let familiar_http = if cfg.familiar_url.is_some() {
+        let familiar_http = if let Some(ref base) = cfg.familiar_url {
             let mut builder = reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(90));
             if let Some(ref ca_path) = cfg.familiar_ca_cert {
                 if let Ok(pem) = std::fs::read(ca_path) {
                     if let Ok(cert) = reqwest::Certificate::from_pem(&pem) {
                         builder = builder.add_root_certificate(cert);
+                    }
+                }
+            }
+            if let Some(ref resolve_ip) = cfg.familiar_resolve_ip {
+                if let Ok(parsed) = reqwest::Url::parse(base) {
+                    if let (Some(host), Ok(ip)) = (parsed.host_str(), resolve_ip.parse::<std::net::IpAddr>()) {
+                        let port = parsed.port_or_known_default().unwrap_or(443);
+                        builder = builder.resolve(host, std::net::SocketAddr::new(ip, port));
                     }
                 }
             }
