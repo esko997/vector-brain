@@ -1,0 +1,188 @@
+use serde::{Deserialize, Serialize};
+
+/// Binary WebSocket framing tags (1-byte prefix).
+pub mod frame_tag {
+    /// Body -> Brain: UTF-8 JSON `BodyEvent`
+    pub const BODY_EVENT_JSON: u8 = 0x01;
+    /// Body -> Brain: 16 kHz mono signed 16-bit LE beamformed mic PCM
+    pub const MIC_PCM_16K: u8 = 0x02;
+    /// Body -> Brain: JPEG camera frame
+    pub const CAMERA_JPEG: u8 = 0x03;
+    /// Brain -> Body: UTF-8 JSON `BodyCommand`
+    pub const BODY_CMD_JSON: u8 = 0x10;
+    /// Brain -> Body: 32 kHz mono signed 16-bit LE TTS audio chunk
+    pub const SPEAKER_PCM_32K: u8 = 0x11;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Emotion {
+    #[default]
+    Neutral,
+    Happy,
+    Curious,
+    Listening,
+    Thinking,
+    Speaking,
+    Sleepy,
+    Startled,
+    Alert,
+    Docking,
+    Charging,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChirpPreset {
+    Hello,
+    Happy,
+    Curious,
+    Listening,
+    Thinking,
+    Startled,
+    Sleepy,
+    Alert,
+    Dock,
+    Ack,
+    Error,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct FaceState {
+    pub emotion: Emotion,
+    /// Horizontal gaze in [-1.0, 1.0]
+    pub gaze_x: f32,
+    /// Vertical gaze in [-1.0, 1.0]
+    pub gaze_y: f32,
+    /// Optional accent RGB override [r, g, b]
+    pub accent_rgb: Option<[u8; 3]>,
+    /// Optional short status/caption line drawn at bottom of LCD
+    pub overlay_text: Option<String>,
+    /// Backlight brightness 0..=20
+    pub brightness: Option<u8>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default)]
+pub struct MotorEncoder {
+    pub pos: i32,
+    pub delta: i32,
+    pub timestamp: u32,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default)]
+pub struct ImuSample {
+    /// Gyroscope deg/s (x, y, z)
+    pub gyro_dps: [f32; 3],
+    /// Accelerometer g (x, y, z)
+    pub accel_g: [f32; 3],
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default)]
+pub struct ProxSample {
+    pub raw_range_mm: u16,
+    pub sigma_mm: u8,
+    pub signal_rate_mcps: u16,
+    pub ambient: u16,
+    pub spad_count: u16,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SafetyTrip {
+    #[default]
+    None,
+    Cliff,
+    PickedUp,
+    Stall,
+    LowBattery,
+    LinkTimeout,
+    Thermal,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct TelemetryFrame {
+    pub seq: u32,
+    pub timestamp_ms: u64,
+    /// [right_wheel, left_wheel, lift, head]
+    pub encoders: [MotorEncoder; 4],
+    /// 4 IR cliff sensors [FL, FR, BL, BR]
+    pub cliffs: [u16; 4],
+    pub battery_volts: f32,
+    pub charger_volts: f32,
+    pub on_charger: bool,
+    pub body_temp_c: i16,
+    pub touch_raw: u16,
+    pub touched: bool,
+    pub button_pressed: bool,
+    pub prox: ProxSample,
+    pub imu: ImuSample,
+    pub safety_trip: SafetyTrip,
+    pub emotion: Emotion,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum BodyEvent {
+    Hello {
+        esn: String,
+        hw_version: u32,
+        lcd_width: u16,
+        lcd_height: u16,
+        os_version: String,
+    },
+    Telemetry(TelemetryFrame),
+    TouchTap {
+        timestamp_ms: u64,
+    },
+    ButtonPress {
+        timestamp_ms: u64,
+        long_press: bool,
+    },
+    CliffCalibrated {
+        thresholds: [u16; 4],
+        baseline: [u16; 4],
+    },
+    SafetyEvent {
+        trip: SafetyTrip,
+        detail: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum BodyCommand {
+    /// Direct normalized motor command: wheels [-1.0..1.0], lift [-1.0..1.0], head [-1.0..1.0], ttl_ms auto-stops
+    SetMotors {
+        left: f32,
+        right: f32,
+        lift: f32,
+        head: f32,
+        ttl_ms: u32,
+    },
+    /// Backpack RGB LEDs [front, middle, back] as [r, g, b]
+    SetLeds {
+        front: [u8; 3],
+        middle: [u8; 3],
+        back: [u8; 3],
+    },
+    SetFace(FaceState),
+    PlayChirp {
+        preset: ChirpPreset,
+    },
+    /// Cancel any queued/playing TTS audio
+    ClearAudio,
+    /// Calibrate cliff thresholds from current floor readings
+    CalibrateCliffs,
+    /// Configure local safety thresholds / quiet hours
+    SetSafetyConfig {
+        cliff_thresholds: Option<[u16; 4]>,
+        quiet_mode: Option<bool>,
+        low_battery_volts: Option<f32>,
+    },
+    /// Enable/disable camera streaming and target FPS
+    SetCamera {
+        enabled: bool,
+        fps: u8,
+    },
+    EmergencyStop,
+}

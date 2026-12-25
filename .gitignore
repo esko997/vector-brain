@@ -1,0 +1,12 @@
+/target
+**/*.rs.bk
+*.env
+.env*
+config.local.*
+*.pem
+*.key
+*.crt
+*.token
+*.db
+*.sqlite*
+.DS_Store
