@@ -2,7 +2,7 @@
   "apiVersion": "switchyard/v1alpha3",
   "kind": "Application",
   "id": "vector-brain",
-  "revision": 1,
+  "revision": 2,
   "role": "template",
   "name": "Vector Brain",
   "purpose": "Rust LAN spatial/voice/autonomy brain, live web cockpit, tag36h11 SLAM mapper, visual docking controller, and MCP server for unlocked Vector 2.0 robots. Supply a read-only release directory containing the SHA-256-verified static binary and a private data directory holding spatial_map.json and optional Familiar token/CA cert.",
@@ -18,6 +18,7 @@
     {"id": "timezone", "format": "text", "default": "UTC", "description": "IANA timezone (TZ) for quiet hours."}
   ],
   "config_files": [
+    {"id": "release-sha", "component": "server", "path": "release-sha", "on_change": "restart", "content": "{{release-sha}}"},
     {"id": "familiar-url", "component": "server", "path": "familiar-url", "on_change": "restart", "content": "{{familiar-url}}"},
     {"id": "familiar-resolve-ip", "component": "server", "path": "familiar-resolve-ip", "on_change": "restart", "content": "{{familiar-resolve-ip}}"},
     {"id": "vlm-url", "component": "server", "path": "vlm-url", "on_change": "restart", "content": "{{vlm-url}}"},
@@ -45,10 +46,9 @@
             "image": "docker.io/library/debian:bookworm-slim@sha256:311f7a192fd9a92b165a86b32fa3aae9005b11849bfb1db2d4fd784559ee464f",
             "command": ["/bin/sh", "-ec"],
             "args": [
-              "umask 077; cd /opt/vector-brain; exe=\"vector-brain-$VECTOR_SHA256\"; test \"$(sha256sum \"$exe\")\" = \"$VECTOR_SHA256  $exe\"; TZ=$(cat /etc/vector-brain/timezone); export TZ; furl=$(cat /etc/vector-brain/familiar-url); if test \"$furl\" != off; then export VECTOR_FAMILIAR_URL=\"$furl\"; fi; fip=$(cat /etc/vector-brain/familiar-resolve-ip); if test \"$fip\" != off; then export VECTOR_FAMILIAR_RESOLVE_IP=\"$fip\"; fi; if test -f /data/familiar.token; then export VECTOR_FAMILIAR_TOKEN_FILE=/data/familiar.token; fi; if test -f /data/familiar-ca.crt; then export VECTOR_FAMILIAR_CA_CERT=/data/familiar-ca.crt; fi; vurl=$(cat /etc/vector-brain/vlm-url); if test \"$vurl\" != off; then export VECTOR_VLM_URL=\"$vurl\"; fi; VECTOR_VLM_MODEL=$(cat /etc/vector-brain/vlm-model); VECTOR_TTS_VOICE=$(cat /etc/vector-brain/tts-voice); VECTOR_QUIET_START=$(cat /etc/vector-brain/quiet-start); VECTOR_QUIET_END=$(cat /etc/vector-brain/quiet-end); export VECTOR_VLM_MODEL VECTOR_TTS_VOICE VECTOR_QUIET_START VECTOR_QUIET_END; exec \"./$exe\""
+              "umask 077; cd /opt/vector-brain; VECTOR_SHA256=$(cat /etc/vector-brain/release-sha); exe=\"vector-brain-$VECTOR_SHA256\"; test \"$(sha256sum \"$exe\")\" = \"$VECTOR_SHA256  $exe\"; TZ=$(cat /etc/vector-brain/timezone); export TZ; furl=$(cat /etc/vector-brain/familiar-url); if test \"$furl\" != off; then export VECTOR_FAMILIAR_URL=\"$furl\"; fi; fip=$(cat /etc/vector-brain/familiar-resolve-ip); if test \"$fip\" != off; then export VECTOR_FAMILIAR_RESOLVE_IP=\"$fip\"; fi; if test -f /data/familiar.token; then export VECTOR_FAMILIAR_TOKEN_FILE=/data/familiar.token; fi; if test -f /data/familiar-ca.crt; then export VECTOR_FAMILIAR_CA_CERT=/data/familiar-ca.crt; fi; vurl=$(cat /etc/vector-brain/vlm-url); if test \"$vurl\" != off; then export VECTOR_VLM_URL=\"$vurl\"; fi; VECTOR_VLM_MODEL=$(cat /etc/vector-brain/vlm-model); VECTOR_TTS_VOICE=$(cat /etc/vector-brain/tts-voice); VECTOR_QUIET_START=$(cat /etc/vector-brain/quiet-start); VECTOR_QUIET_END=$(cat /etc/vector-brain/quiet-end); export VECTOR_VLM_MODEL VECTOR_TTS_VOICE VECTOR_QUIET_START VECTOR_QUIET_END; exec \"./$exe\""
             ],
             "env": [
-              {"name": "VECTOR_SHA256", "value": "{{release-sha}}"},
               {"name": "VECTOR_BIND", "value": "0.0.0.0:8765"},
               {"name": "VECTOR_DATA_DIR", "value": "/data"}
             ],
