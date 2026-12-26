@@ -623,11 +623,11 @@ impl DockingController {
                     // - For large |cx| >= 0.36: two-wheel blur-free pulse (~16-20 deg/pulse).
                     if (now_ms % 400) < 110 {
                         if cx.abs() < 0.36 {
-                            let (ml, mr) = if cx > 0.0 { (0.0, -0.31) } else { (-0.31, 0.0) };
+                            let (ml, mr) = if cx > 0.0 { (0.0, -0.42) } else { (-0.42, 0.0) };
                             act.motors = Some((ml, mr, 0.0, head_level_cmd, 110));
                         } else {
                             let s = cx.signum();
-                            act.motors = Some((0.38 * s, -0.38 * s, 0.0, head_level_cmd, 130));
+                            act.motors = Some((0.40 * s, -0.40 * s, 0.0, head_level_cmd, 130));
                         }
                     } else {
                         act.motors = Some((0.0, 0.0, 0.0, head_level_cmd, 200));
@@ -663,13 +663,22 @@ impl DockingController {
             }
             DockStage::Spinning180 => {
                 let err = normalize_angle(self.spin_target_yaw - pose.yaw_rad);
-                if err.abs() < 0.06 || now_ms.saturating_sub(self.stage_since_ms) > 3500 {
+                let timed_out = now_ms.saturating_sub(self.stage_since_ms) > 4200;
+                if err.abs() < 0.06 || (timed_out && err.abs() < 0.30) {
                     self.stage = DockStage::BackingOntoDock;
                     self.stage_since_ms = now_ms;
                     self.rev_anchor_enc = Some([telem.encoders[0].pos, telem.encoders[1].pos]);
                     self.rev_progress_at_ms = now_ms;
                     act.dock_stage = Some(self.stage.as_str());
                     act.face = Some((Emotion::Docking, Some("REVERSING IN".to_string()), (0.0, 0.0)));
+                } else if timed_out {
+                    // Snagged against alcove furniture mid-spin: pull forward instead of reversing
+                    // blindly at the wrong angle!
+                    self.retry_anchor_yaw = pose.yaw_rad;
+                    self.stage = DockStage::RetryPullout;
+                    self.stage_since_ms = now_ms;
+                    act.dock_stage = Some(self.stage.as_str());
+                    act.log = Some(("dock", "180° spin obstructed -> pulling clear to re-align".to_string()));
                 } else if err.abs() < 0.26 {
                     // Fine pulsed trim above stiction so we land within 3.4° without overshooting or stalling!
                     let s = err.signum();
