@@ -345,6 +345,7 @@ pub struct DockingController {
     last_seen_cx: f32,
     last_seen_dist: f32,
     last_pose_3d: Option<(crate::charger_pose::ChargerPose3D, u64)>,
+    prev_pose_3d_lat: Option<(f32, u64)>,
     align_goal_xy: (f32, f32),
     align_charger_xy: (f32, f32),
     align_turning_to_charger: bool,
@@ -376,6 +377,7 @@ impl Default for DockingController {
             last_seen_cx: 0.0,
             last_seen_dist: 400.0,
             last_pose_3d: None,
+            prev_pose_3d_lat: None,
             align_goal_xy: (0.0, 0.0),
             align_charger_xy: (0.0, 0.0),
             align_turning_to_charger: false,
@@ -401,6 +403,7 @@ impl DockingController {
         self.rev_anchor_enc = None;
         self.approach_lost_since_ms = None;
         self.last_pose_3d = None;
+        self.prev_pose_3d_lat = None;
         self.align_turning_to_charger = false;
         self.align_maneuvers = 0;
         self.search_relocates = 0;
@@ -490,10 +493,26 @@ impl DockingController {
             1.0
         };
 
-        // Hold recent valid 4-corner 3D pose briefly (up to 700ms) across single motion-blurred frames
+        // Hold recent valid 4-corner 3D pose briefly (up to 700ms) across single motion-blurred
+        // frames, and track 2-frame lateral-offset consensus to reject planar-PnP +-phi mirror flips!
+        let mut p3_lat_consensus = false;
         if charger_seen {
             if let Some(p3) = vis.charger_pose_3d {
+                let prev = self.last_pose_3d.filter(|&(_, ts)| now_ms.saturating_sub(ts) <= 900);
+                if let Some((prev_p3, prev_ts)) = prev {
+                    if prev_ts < now_ms
+                        && (p3.lateral_mm - prev_p3.lateral_mm).abs() <= 28.0
+                        && p3.lateral_mm.signum() == prev_p3.lateral_mm.signum()
+                    {
+                        self.prev_pose_3d_lat = Some((0.5 * (p3.lateral_mm + prev_p3.lateral_mm), now_ms));
+                    }
+                }
                 self.last_pose_3d = Some((p3, now_ms));
+            }
+        }
+        if let Some((_, ts)) = self.prev_pose_3d_lat {
+            if now_ms.saturating_sub(ts) <= 900 {
+                p3_lat_consensus = true;
             }
         }
         let fresh_pose_3d = self
@@ -662,52 +681,22 @@ impl DockingController {
                 self.last_seen_cx = cx;
                 self.last_seen_dist = est_dist;
 
-                // TRUE CENTERLINE INTERCEPT (fuses 4-corner 3D PnP + BMI160 gyro dock-axis error):
-                // 1) If 3D PnP reports `|lateral_mm| > 34mm` (<= 460mm), drive onto `(fwd=220, lat=0)`.
-                // 2) If wide-angle barrel distortion attenuated 3D `phi` (or 3D is None) while
-                //    `retries == 0` and fresh BMI160 gyro shows Vector approaching at 11..44 deg
-                //    off the charger's normal (`|axis_err| in 0.19..0.78`), compute the position-drift-
-                //    immune centerline staging point `220mm` out along `charger_pose.yaw_rad` from
-                //    the live visual charger ray and slide squarely onto the dock axis BEFORE 180°!
+                // TRUE CENTERLINE INTERCEPT (mirror-flip-safe!):
+                // 1) Primary (zero +-phi ambiguity at ALL distances!): when `retries == 0` and
+                //    BMI160 gyro shows Vector approaching at 11..44 deg off the charger's normal
+                //    (`|ray_axis_err| in 0.19..0.78`), compute the position-drift-immune staging
+                //    point `210mm` out along `charger_pose.yaw_rad` from the live visual charger ray!
+                // 2) Secondary (for kidnapped/high-drift retries): only trust 4-corner planar-PnP
+                //    `lateral_mm` when close (`forward_mm <= 235mm` where foreshortening SNR > 1.5px),
+                //    centered (`|cx| <= 0.20`, low barrel distortion), tight fit (`err <= 1.3px`),
+                //    AND 2 consecutive frames agree on `lateral_mm` within 28mm (kills +-phi flips!).
                 let dock_in_yaw = normalize_angle(charger_pose.yaw_rad + std::f32::consts::PI);
                 let axis_err = normalize_angle(pose.yaw_rad - dock_in_yaw);
                 let ray_yaw = pose.yaw_rad - cx * (crate::charger_pose::POSE_HFOV_RAD * 0.5);
                 let ray_axis_err = normalize_angle(ray_yaw - dock_in_yaw);
 
-                if self.align_maneuvers < 3 && est_dist < 460.0 && cx.abs() <= 0.26 {
-                    if let Some(p3) = fresh_pose_3d.filter(|p| p.lateral_mm.abs() > 34.0 && p.reproj_err_px < 4.5) {
-                        let (fwd_mm, right_mm) = p3.stage_point_robot_frame(220.0);
-                        let c = pose.yaw_rad.cos();
-                        let s = pose.yaw_rad.sin();
-                        self.align_goal_xy = (
-                            pose.x_mm + fwd_mm * c + right_mm * s,
-                            pose.y_mm + fwd_mm * s - right_mm * c,
-                        );
-                        self.align_charger_xy = (
-                            pose.x_mm + p3.tz_mm * c + p3.tx_mm * s,
-                            pose.y_mm + p3.tz_mm * s - p3.tx_mm * c,
-                        );
-                        self.align_turning_to_charger = false;
-                        self.align_maneuvers += 1;
-                        self.stage = DockStage::AlignCenterline;
-                        self.stage_since_ms = now_ms;
-                        self.last_pose_3d = None;
-                        act.dock_stage = Some(self.stage.as_str());
-                        act.face = Some((Emotion::Docking, Some("CENTERLINE".to_string()), (0.0, 0.0)));
-                        act.log = Some((
-                            "dock",
-                            format!(
-                                "3D pose off-axis (fwd={:.0}mm lat={:+.0}mm phi={:+.1}deg) -> steering to centerline ({:+.0}mm fwd, {:+.0}mm right)",
-                                p3.forward_mm,
-                                p3.lateral_mm,
-                                p3.normal_yaw_rad.to_degrees(),
-                                fwd_mm,
-                                right_mm
-                            ),
-                        ));
-                        return act;
-                    } else if self.retries == 0
-                        && cx.abs() < 0.28
+                if self.align_maneuvers < 3 && est_dist < 420.0 && cx.abs() <= 0.24 {
+                    if self.retries == 0
                         && est_dist < 320.0
                         && ray_axis_err.abs() > 0.19
                         && ray_axis_err.abs() <= 0.78
@@ -716,8 +705,8 @@ impl DockingController {
                         let d = est_dist.clamp(120.0, 320.0);
                         let chg_x = pose.x_mm + d * ray_yaw.cos();
                         let chg_y = pose.y_mm + d * ray_yaw.sin();
-                        let goal_x = chg_x + 220.0 * charger_pose.yaw_rad.cos();
-                        let goal_y = chg_y + 220.0 * charger_pose.yaw_rad.sin();
+                        let goal_x = chg_x + 210.0 * charger_pose.yaw_rad.cos();
+                        let goal_y = chg_y + 210.0 * charger_pose.yaw_rad.sin();
                         self.align_goal_xy = (goal_x, goal_y);
                         self.align_charger_xy = (chg_x, chg_y);
                         self.align_turning_to_charger = false;
@@ -725,6 +714,7 @@ impl DockingController {
                         self.stage = DockStage::AlignCenterline;
                         self.stage_since_ms = now_ms;
                         self.last_pose_3d = None;
+                        self.prev_pose_3d_lat = None;
                         act.dock_stage = Some(self.stage.as_str());
                         act.face = Some((Emotion::Docking, Some("CENTERLINE".to_string()), (0.0, 0.0)));
                         act.log = Some((
@@ -736,6 +726,44 @@ impl DockingController {
                             ),
                         ));
                         return act;
+                    } else if p3_lat_consensus && cx.abs() <= 0.20 {
+                        if let Some(p3) = fresh_pose_3d.filter(|p| {
+                            p.forward_mm <= 235.0
+                                && p.lateral_mm.abs() > 38.0
+                                && p.reproj_err_px <= 1.35
+                        }) {
+                            let (fwd_mm, right_mm) = p3.stage_point_robot_frame(210.0);
+                            let c = pose.yaw_rad.cos();
+                            let s = pose.yaw_rad.sin();
+                            self.align_goal_xy = (
+                                pose.x_mm + fwd_mm * c + right_mm * s,
+                                pose.y_mm + fwd_mm * s - right_mm * c,
+                            );
+                            self.align_charger_xy = (
+                                pose.x_mm + p3.tz_mm * c + p3.tx_mm * s,
+                                pose.y_mm + p3.tz_mm * s - p3.tx_mm * c,
+                            );
+                            self.align_turning_to_charger = false;
+                            self.align_maneuvers += 1;
+                            self.stage = DockStage::AlignCenterline;
+                            self.stage_since_ms = now_ms;
+                            self.last_pose_3d = None;
+                            self.prev_pose_3d_lat = None;
+                            act.dock_stage = Some(self.stage.as_str());
+                            act.face = Some((Emotion::Docking, Some("CENTERLINE".to_string()), (0.0, 0.0)));
+                            act.log = Some((
+                                "dock",
+                                format!(
+                                    "3D consensus off-axis (fwd={:.0}mm lat={:+.0}mm phi={:+.1}deg) -> steering to centerline ({:+.0}mm fwd, {:+.0}mm right)",
+                                    p3.forward_mm,
+                                    p3.lateral_mm,
+                                    p3.normal_yaw_rad.to_degrees(),
+                                    fwd_mm,
+                                    right_mm
+                                ),
+                            ));
+                            return act;
+                        }
                     }
                 }
 
