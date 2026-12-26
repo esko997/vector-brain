@@ -124,11 +124,22 @@ data class DockStats(
 )
 
 @Serializable
+data class BatteryStatus(
+    val volts: Float = 0f,
+    val percent: Int = 0,
+    val state: String = "healthy",
+    @SerialName("est_runtime_mins") val estRuntimeMins: Int = 0,
+    @SerialName("on_charger") val onCharger: Boolean = false,
+    @SerialName("return_volts") val returnVolts: Float = 3.65f,
+)
+
+@Serializable
 data class StatusResponse(
     val robot: RobotInfo = RobotInfo(),
     val mode: String = "idle",
     val pose: Pose2D = Pose2D(),
     val telemetry: TelemetryFrame = TelemetryFrame(),
+    val battery: BatteryStatus? = null,
     val vision: VisionOverlay = VisionOverlay(),
     @SerialName("flashlight_policy") val flashlightPolicy: String = "auto",
     @SerialName("quiet_enabled") val quietEnabled: Boolean = false,
@@ -167,6 +178,8 @@ data class FeatureFlags(
     @SerialName("quiet_hours") val quietHours: Boolean = true,
     @SerialName("scheduled_mapping") val scheduledMapping: Boolean = true,
     @SerialName("dock_stats") val dockStats: Boolean = true,
+    @SerialName("battery_gauge") val batteryGauge: Boolean = true,
+    @SerialName("map_reset") val mapReset: Boolean = true,
     val ask: Boolean = true,
     val say: Boolean = true,
 )

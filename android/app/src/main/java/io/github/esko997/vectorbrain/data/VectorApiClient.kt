@@ -169,6 +169,12 @@ class VectorApiClient(
     suspend fun clearKeepouts(baseUrl: String): Result<OkResponse> =
         postJson(baseUrl, "/api/keepouts/clear", buildJsonObject {})
 
+    suspend fun resetMap(baseUrl: String, scope: String = "full"): Result<OkResponse> = postJson(
+        baseUrl,
+        "/api/map/reset",
+        buildJsonObject { put("scope", JsonPrimitive(scope)) },
+    )
+
     suspend fun cycleFlashlight(baseUrl: String): Result<OkResponse> = postJson(
         baseUrl,
         "/api/flashlight",

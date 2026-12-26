@@ -18,8 +18,10 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -62,9 +64,11 @@ fun WorldMapCard(
     onAddKeepout: (x1Mm: Float, y1Mm: Float, x2Mm: Float, y2Mm: Float) -> Unit,
     onClearKeepouts: () -> Unit,
     onClearHazards: () -> Unit,
+    onResetMap: (scope: String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     var drawWallMode by remember { mutableStateOf(false) }
+    var showRelocateDialog by remember { mutableStateOf(false) }
     var zoom by remember { mutableFloatStateOf(1f) }
     var pan by remember { mutableStateOf(Offset.Zero) }
     var dragStartWorld by remember { mutableStateOf<Pair<Float, Float>?>(null) }
@@ -411,6 +415,10 @@ fun WorldMapCard(
                     text = "Clear Hazards",
                     onClick = onClearHazards,
                 )
+                CockpitActionButton(
+                    text = "Relocate Dock",
+                    onClick = { showRelocateDialog = true },
+                )
                 if (zoom > 1.05f) {
                     CockpitActionButton(
                         text = "Reset Zoom (${"%.1f".format(zoom)}x)",
@@ -422,6 +430,52 @@ fun WorldMapCard(
                 }
             }
         }
+    }
+
+    if (showRelocateDialog) {
+        AlertDialog(
+            onDismissRequest = { showRelocateDialog = false },
+            containerColor = CockpitColors.Panel,
+            title = {
+                Text(
+                    text = "Relocate Charger Dock",
+                    color = CockpitColors.Text,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Place Vector on the charger in its new location first. Resetting the 2D floorplan clears the map, keyframes, hazards, and No-Go walls and anchors (0,0) here. Cliff calibration and mapping schedule are preserved.",
+                        color = CockpitColors.Muted,
+                        fontSize = 12.sp,
+                    )
+                    CockpitActionButton(
+                        text = "Re-learn Dock Visuals Only (Keep Map)",
+                        onClick = {
+                            showRelocateDialog = false
+                            onResetMap("dock_templates")
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            },
+            confirmButton = {
+                CockpitActionButton(
+                    text = "Reset Map & Relocate",
+                    danger = true,
+                    onClick = {
+                        showRelocateDialog = false
+                        onResetMap("full")
+                    },
+                )
+            },
+            dismissButton = {
+                TextButton(onClick = { showRelocateDialog = false }) {
+                    Text("Cancel", color = CockpitColors.Muted)
+                }
+            },
+        )
     }
 }
 

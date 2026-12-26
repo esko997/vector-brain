@@ -249,6 +249,24 @@ private fun CockpitHeader(
                     text = state.status.mode,
                     tone = if (state.status.mode == "idle") PillTone.Neutral else PillTone.Ok,
                 )
+                state.status.battery?.let { batt ->
+                    val battTone = when (batt.state) {
+                        "critical" -> PillTone.Bad
+                        "low" -> PillTone.Warn
+                        else -> PillTone.Ok
+                    }
+                    val suffix = when {
+                        batt.onCharger && batt.state == "full" -> " FULL"
+                        batt.onCharger -> " CHG"
+                        else -> ""
+                    }
+                    if (isExpanded) {
+                        StatusPill(
+                            text = "${batt.percent}%$suffix",
+                            tone = battTone,
+                        )
+                    }
+                }
 
                 Spacer(modifier = Modifier.weight(1f))
 
@@ -414,6 +432,7 @@ private fun ExpandedFoldCockpit(
                 onAddKeepout = viewModel::addKeepoutLine,
                 onClearKeepouts = viewModel::clearKeepouts,
                 onClearHazards = viewModel::clearHazards,
+                onResetMap = viewModel::resetMap,
             )
 
             // Segmented Switcher for Controls / Telemetry / Logs
@@ -508,6 +527,7 @@ private fun CompactCoverCockpit(
                     onAddKeepout = viewModel::addKeepoutLine,
                     onClearKeepouts = viewModel::clearKeepouts,
                     onClearHazards = viewModel::clearHazards,
+                    onResetMap = viewModel::resetMap,
                 )
                 AutonomyAndVoiceCard(
                     currentMode = state.status.mode,

@@ -527,6 +527,24 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    fun resetMap(scope: String = "full") {
+        val url = _ui.value.serverUrl.ifBlank { return }
+        viewModelScope.launch {
+            api.resetMap(url, scope).onSuccess {
+                if (scope == "full") {
+                    _ui.update { it.copy(lastGotoTargetMm = null) }
+                }
+                refreshMapOnce(url)
+                val msg = if (scope == "dock_templates") {
+                    "Cleared dock templates (will re-learn)"
+                } else {
+                    "Relocated dock — map reset to (0,0)"
+                }
+                showToast(msg)
+            }
+        }
+    }
+
     fun gotoWorldPoint(xMm: Float, yMm: Float) {
         val url = _ui.value.serverUrl.ifBlank { return }
         _ui.update { it.copy(lastGotoTargetMm = xMm to yMm) }

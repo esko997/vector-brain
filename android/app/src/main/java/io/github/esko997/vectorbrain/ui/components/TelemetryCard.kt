@@ -22,6 +22,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import io.github.esko997.vectorbrain.protocol.BatteryStatus
 import io.github.esko997.vectorbrain.protocol.CapabilitiesResponse
 import io.github.esko997.vectorbrain.protocol.StatusResponse
 import io.github.esko997.vectorbrain.ui.theme.CockpitColors
@@ -69,7 +70,11 @@ fun TelemetryCard(
 
             // 2 rows x 3 stats matching cockpit.html
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                StatTile("Battery", "${"%.2f".format(t.batteryVolts)} V", Modifier.weight(1f))
+                BatteryStatTile(
+                    battery = status.battery,
+                    fallbackVolts = t.batteryVolts,
+                    modifier = Modifier.weight(1f),
+                )
                 StatTile(
                     "Charger",
                     if (t.onCharger) "CHG ${"%.1f".format(t.chargerVolts)}V" else "Off dock",
@@ -157,6 +162,85 @@ fun TelemetryCard(
                         text = pol.label,
                         active = status.flashlightPolicy == pol.id,
                         onClick = { onSelectFlashlight(pol.id) },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BatteryStatTile(
+    battery: BatteryStatus?,
+    fallbackVolts: Float,
+    modifier: Modifier = Modifier,
+) {
+    val etaLabel = when {
+        battery == null -> "--"
+        battery.onCharger -> if (battery.state == "full") "FULL" else "CHG"
+        else -> "~${battery.estRuntimeMins}m"
+    }
+    val valueText = if (battery != null) {
+        "${battery.percent}% (${"%.2f".format(battery.volts)}V)"
+    } else {
+        "${"%.2f".format(fallbackVolts)} V"
+    }
+    val barColor = when {
+        battery == null -> CockpitColors.Accent
+        battery.state == "critical" -> CockpitColors.Danger
+        battery.state == "low" -> CockpitColors.Warn
+        battery.onCharger -> CockpitColors.Blue
+        else -> CockpitColors.Accent
+    }
+    val fillFraction = ((battery?.percent ?: 0) / 100f).coerceIn(0f, 1f)
+
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(7.dp),
+        color = CockpitColors.PanelInner,
+        border = BorderStroke(
+            1.dp,
+            if (battery?.state == "critical") CockpitColors.DangerBorder else CockpitColors.BorderSubtle,
+        ),
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(text = "Battery", fontSize = 10.sp, color = CockpitColors.Muted)
+                Text(
+                    text = etaLabel,
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Medium,
+                    color = barColor,
+                )
+            }
+            Text(
+                text = valueText,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                fontFamily = FontFamily.Monospace,
+                color = CockpitColors.Text,
+                maxLines = 1,
+            )
+            Box(
+                modifier = Modifier
+                    .padding(top = 4.dp)
+                    .fillMaxWidth()
+                    .height(6.dp)
+                    .clip(RoundedCornerShape(3.dp))
+                    .background(CockpitColors.BorderSubtle),
+            ) {
+                if (fillFraction > 0f) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(fillFraction)
+                            .height(6.dp)
+                            .clip(RoundedCornerShape(3.dp))
+                            .background(barColor),
                     )
                 }
             }

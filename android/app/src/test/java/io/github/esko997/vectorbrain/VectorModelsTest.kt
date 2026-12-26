@@ -24,6 +24,7 @@ class VectorModelsTest {
                 "safety_trip": "none", "cam_luma": 62.5, "flashlight": "off",
                 "cliff_mask": 0, "cliff_gray_mask": 2
               },
+              "battery": {"volts": 3.89, "percent": 50, "state": "charging", "est_runtime_mins": 20, "on_charger": true, "return_volts": 3.65},
               "vision": {"charger_detected": true, "charger_cx_norm": 0.1, "charger_size_norm": 0.25, "charger_dist_mm": 420.0, "charger_source": "visual"},
               "flashlight_policy": "visor",
               "quiet_enabled": true,
@@ -42,6 +43,10 @@ class VectorModelsTest {
         assertEquals(7L, parsed.mapRevision)
         assertEquals(2, parsed.telemetry.cliffGrayMask)
         assertEquals(420f, parsed.vision.chargerDistMm, 1e-3f)
+        assertEquals(50, parsed.battery?.percent)
+        assertEquals("charging", parsed.battery?.state)
+        assertEquals(20, parsed.battery?.estRuntimeMins)
+        assertTrue(parsed.battery?.onCharger == true)
         assertTrue(parsed.schedule.enabled)
         assertTrue(parsed.schedule.isPaused)
         assertEquals(5, parsed.schedule.completedRuns)

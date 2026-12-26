@@ -75,5 +75,16 @@ class VectorApiClientTest {
         val schedBody = schedReq.body.readUtf8()
         assertTrue(schedBody.contains("\"interval_mins\":90"))
         assertTrue(schedBody.contains("\"reset_failures\":true"))
+
+        server.enqueue(
+            MockResponse()
+                .setHeader("Content-Type", "application/json")
+                .setBody("""{"ok":true,"scope":"full"}"""),
+        )
+        val resetRes = client.resetMap(base, "full").getOrThrow()
+        assertTrue(resetRes.ok)
+        val resetReq = server.takeRequest()
+        assertEquals("/api/map/reset", resetReq.path)
+        assertTrue(resetReq.body.readUtf8().contains("\"scope\":\"full\""))
     }
 }
