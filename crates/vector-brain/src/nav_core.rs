@@ -568,11 +568,13 @@ impl DockingController {
                 self.last_seen_dist = est_dist;
                 let is_cnn = vis.charger_source == "charger_cnn";
                 // When ChargerCnn is active, never let flanking furniture (basket/table leg) hitting
-                // ToF < 195mm trigger an early 180° spin while CNN still reports > 230mm standoff!
-                let prox_close = telem.prox.filtered_range_mm().map_or(false, |d| d < 195)
-                    && (!is_cnn || vis.charger_dist_mm < 230.0);
+                // ToF < 185mm trigger an early 180° spin while CNN still reports > 175mm standoff!
+                // Calibrated on real Vector 2.0: ChargerCnn d=194mm corresponds to ~255-263mm real
+                // ToF range, so target d < 150mm (~165-195mm true standoff) before Spinning180!
+                let prox_close = telem.prox.filtered_range_mm().map_or(false, |d| d < 185)
+                    && (!is_cnn || vis.charger_dist_mm < 175.0);
                 let vision_close = if is_cnn {
-                    vis.charger_dist_mm > 20.0 && vis.charger_dist_mm < 205.0
+                    vis.charger_dist_mm > 20.0 && vis.charger_dist_mm < 150.0
                 } else {
                     vis.charger_size_norm >= 0.21
                         || (vis.charger_dist_mm > 20.0 && vis.charger_dist_mm < 215.0)
@@ -603,7 +605,7 @@ impl DockingController {
                         ),
                     ));
                     act.face = Some((Emotion::Docking, Some("ALIGNING 180".to_string()), (0.0, 0.0)));
-                } else if close_enough && est_dist < 130.0 {
+                } else if close_enough && est_dist < 100.0 {
                     // Already too close to the charger backplate to pivot cleanly: back up gently
                     // while nudging cx toward center so we re-enter the 160-200mm sweet spot.
                     if (now_ms % 400) < 160 {
@@ -710,7 +712,7 @@ impl DockingController {
                     && now_ms.saturating_sub(self.stage_since_ms) > 650
                     && (now_ms.saturating_sub(self.rev_progress_at_ms) > 950
                         || telem.safety_trip == SafetyTrip::Stall);
-                let timed_out = now_ms.saturating_sub(self.stage_since_ms) > 5600;
+                let timed_out = now_ms.saturating_sub(self.stage_since_ms) > 7500;
 
                 if rail_snag || timed_out {
                     self.retries += 1;
