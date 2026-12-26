@@ -191,6 +191,7 @@ pub struct SafetyGuardian {
     last_brain_rx: Instant,
     stall_since: Option<Instant>,
     stall_anchor_enc: [i32; 2],
+    stall_cmd_dir: (i8, i8),
     pub last_trip: SafetyTrip,
     pub last_trip_detail: String,
     pub cliff_mask: u8,
@@ -228,6 +229,7 @@ impl SafetyGuardian {
             last_brain_rx: now,
             stall_since: None,
             stall_anchor_enc: [0; 2],
+            stall_cmd_dir: (0, 0),
             last_trip: SafetyTrip::None,
             last_trip_detail: String::new(),
             cliff_mask: 0,
@@ -469,11 +471,11 @@ impl SafetyGuardian {
                         pitch_drop_deg = (-delta_rad).to_degrees();
                         let net_fwd = out.left + out.right;
                         // Require an actual low front IR reading (near mid-air threshold, NEVER a
-                        // wood-plank / rug drop from 700 -> 480!) to corroborate a 5° pitch tilt.
+                        // wood-plank / black charger ramp reading of 120-140!) to corroborate a 5° pitch tilt.
                         let front_low = spine.cliffs[0]
-                            < self.config.cliff_thresholds[0].saturating_add(75)
+                            < self.config.cliff_thresholds[0].saturating_add(25)
                             || spine.cliffs[1]
-                                < self.config.cliff_thresholds[1].saturating_add(75);
+                                < self.config.cliff_thresholds[1].saturating_add(25);
                         if net_fwd > 0.10 && pitch_drop_deg > 28.0 {
                             self.nose_drop_frames = self.nose_drop_frames.saturating_add(1).min(20);
                         } else {
@@ -549,14 +551,26 @@ impl SafetyGuardian {
 
         // 5. Wheel stall protection: anchor encoder position when wheel motion begins,
         //    only trip if wheels fail to advance >= 8 ticks over 1100 ms.
+        //    Crucially, changing wheel command direction (e.g. reversing or pivoting to escape
+        //    an obstacle) immediately clears the stall latch so recovery can never deadlock!
         let wheels_cmd = out.left.abs().max(out.right.abs()) > 0.30;
         let cur_enc = [spine.encoders[0].pos, spine.encoders[1].pos];
+        let cmd_dir = (
+            if out.left > 0.15 { 1 } else if out.left < -0.15 { -1 } else { 0 },
+            if out.right > 0.15 { 1 } else if out.right < -0.15 { -1 } else { 0 },
+        );
 
         if wheels_cmd {
+            if cmd_dir != self.stall_cmd_dir {
+                self.stall_since = Some(now);
+                self.stall_anchor_enc = cur_enc;
+                self.stall_cmd_dir = cmd_dir;
+            }
             match self.stall_since {
                 None => {
                     self.stall_since = Some(now);
                     self.stall_anchor_enc = cur_enc;
+                    self.stall_cmd_dir = cmd_dir;
                 }
                 Some(since) => {
                     let moved = (cur_enc[0] - self.stall_anchor_enc[0]).abs() >= 8
@@ -577,6 +591,7 @@ impl SafetyGuardian {
             }
         } else {
             self.stall_since = None;
+            self.stall_cmd_dir = (0, 0);
         }
 
         // 6. Low-battery advisory (still allows controlled docking!)
@@ -902,11 +917,44 @@ mod tests {
         assert_eq!(trip_plank, SafetyTrip::None, "solid dark plank/rug must NOT trigger IMU cliff veto");
         assert!(m_plank.left > 0.4);
 
-        // Real 8-degree nose-down pitch corroborated by low front IR -> instant cliff veto!
-        snap.cliffs = [110, 820, 660, 700];
+        // Rolling down the black charger ramp (cliffs ~125-135, 8 deg nose tilt) MUST NOT false-trip!
+        snap.cliffs = [125, 135, 175, 190];
         let pitched = ImuSample { gyro_dps: [0.0; 3], accel_g: [-0.990, 0.0, -0.140] };
+        let (m_ramp, trip_ramp) = g.evaluate(&snap, Some(&pitched), now);
+        assert_eq!(trip_ramp, SafetyTrip::None, "black charger ramp must NOT trigger IMU cliff veto");
+        assert!(m_ramp.left > 0.4);
+
+        // Real 8-degree nose-down pitch corroborated by near-air front IR (< thresh + 25) -> instant cliff veto!
+        snap.cliffs = [78, 820, 660, 700];
         let (m, trip) = g.evaluate(&snap, Some(&pitched), now);
         assert_eq!(trip, SafetyTrip::Cliff);
         assert_eq!(m.left, 0.0);
+    }
+
+    #[test]
+    fn stall_unlatches_when_direction_reverses() {
+        let mut g = SafetyGuardian::with_config(SafetyConfig::default());
+        let t0 = Instant::now();
+        let imu = ImuSample { gyro_dps: [0.0; 3], accel_g: [-1.0, 0.0, 0.0] };
+
+        // Command forward against an obstacle until stall trips (> 1100 ms)
+        g.set_motor_request(MotorRequest { left: 0.5, right: 0.5, lift: 0.0, head: 0.0 }, 2000);
+        let snap0 = good_snapshot(t0);
+        let (_, tr0) = g.evaluate(&snap0, Some(&imu), t0);
+        assert_eq!(tr0, SafetyTrip::None);
+
+        let t1 = t0 + Duration::from_millis(1250);
+        let snap1 = good_snapshot(t1);
+        let (m1, tr1) = g.evaluate(&snap1, Some(&imu), t1);
+        assert_eq!(tr1, SafetyTrip::Stall);
+        assert_eq!(m1.left, 0.0);
+
+        // Reversing away from the obstacle MUST immediately clear the stall latch!
+        g.set_motor_request(MotorRequest { left: -0.45, right: -0.45, lift: 0.0, head: 0.0 }, 2000);
+        let t2 = t1 + Duration::from_millis(50);
+        let snap2 = good_snapshot(t2);
+        let (m2, tr2) = g.evaluate(&snap2, Some(&imu), t2);
+        assert_eq!(tr2, SafetyTrip::None);
+        assert!(m2.left < -0.4 && m2.right < -0.4);
     }
 }

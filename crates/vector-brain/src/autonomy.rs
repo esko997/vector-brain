@@ -122,6 +122,7 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
     let mut roam_turn_dir = 1.0f32;
     let mut roam_state_until = Instant::now();
     let mut sweep_anchor_yaw = 0.0f32;
+    let mut corridor_yaw: Option<f32> = None;
     let mut next_sweep_at = Instant::now() + Duration::from_secs(14);
     let mut last_hazard_trip_at = Instant::now() - Duration::from_secs(10);
     let mut charger_rollout_start: Option<Instant> = None;
@@ -789,7 +790,8 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                             state.set_face(Emotion::Curious, Some("LEARNING DOCK".to_string()), (0.0, 0.0)).await;
                         } else {
                             roam_sub = RoamSubState::Explore;
-                            next_sweep_at = now + Duration::from_secs(16);
+                            corridor_yaw = Some(state.map.read().await.charger_pose.yaw_rad);
+                            next_sweep_at = now + Duration::from_secs(18);
                             state.log("map", format!("Cleared dock alcove ({:.0}mm) -> straight-corridor explore", dock_dist)).await;
                         }
                     } else {
@@ -809,9 +811,28 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                 }
 
                 if (too_close || cliff_or_stall || near_keepout) && roam_sub == RoamSubState::Explore {
+                    // Explicit 0,0 stop pulse unlatches any wheel-stall timer before reversing/pivoting
+                    if telem.safety_trip == SafetyTrip::Stall {
+                        stop_motors(&state).await;
+                    }
+                    corridor_yaw = None;
                     roam_sub = RoamSubState::BackAway;
                     roam_state_until = now + Duration::from_millis(550);
-                    roam_turn_dir = if (now_ms() / 1000) % 2 == 0 { 1.0 } else { -1.0 };
+                    // Prefer turning away from the charger/origin (or rightward off a left-side rug)
+                    // rather than reversing straight back into the dock alcove!
+                    let to_dock = {
+                        let cp = state.map.read().await.charger_pose;
+                        (cp.y_mm - pose.y_mm).atan2(cp.x_mm - pose.x_mm)
+                    };
+                    let dock_rel = normalize_angle(to_dock - pose.yaw_rad);
+                    roam_turn_dir = if dock_rel.abs() > 0.25 {
+                        // Turn away from the dock bearing (positive roam_turn_dir turns right/CW)
+                        if dock_rel > 0.0 { 1.0 } else { -1.0 }
+                    } else if (now_ms() / 1000) % 2 == 0 {
+                        1.0
+                    } else {
+                        -1.0
+                    };
                     // If ONLY a rear cliff tripped (not front), pull forward away from the rear edge instead of reversing!
                     let rear_only = (telem.cliff_mask & 0b1100) != 0
                         && (telem.cliff_mask & 0b0011) == 0
@@ -896,6 +917,7 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
 
                         // Periodic ±42° active laser fan sweep to paint sharp walls & doorways
                         if now >= next_sweep_at {
+                            corridor_yaw = None;
                             sweep_anchor_yaw = pose.yaw_rad;
                             roam_sub = RoamSubState::LaserFanLeft;
                             roam_state_until = now + Duration::from_millis(1100);
@@ -905,15 +927,21 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
 
                         if open_unexplored_ahead && roam_phase == crate::map::ExplorePhase::Macro {
                             no_frontier_since = None;
+                            // Closed-loop IMU yaw-hold keeps Vector driving dead-straight down
+                            // open hallways instead of curving into rugs/furniture from tread asymmetry!
+                            let anchor = *corridor_yaw.get_or_insert(pose.yaw_rad);
+                            let yaw_err = normalize_angle(anchor - pose.yaw_rad);
+                            let corr = (yaw_err * 0.55).clamp(-0.14, 0.14);
                             state.send_body_cmd(BodyCommand::SetMotors {
-                                left: 0.50,
-                                right: 0.50,
+                                left: (0.50 - corr).clamp(0.34, 0.64),
+                                right: (0.50 + corr).clamp(0.34, 0.64),
                                 lift: 0.0,
                                 head: 0.0,
                                 ttl_ms: 280,
                             }).await;
                             continue;
                         }
+                        corridor_yaw = None;
 
                         // Frontier-driven A* planning: two-phase Breadth-First Macro -> Fill-In!
                         let mut next_wp = state.nav_waypoints.read().await.front().copied();
