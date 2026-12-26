@@ -414,10 +414,14 @@ impl SpatialMap {
                     let gx = t.imu.gyro_dps[0];
                     let gy = t.imu.gyro_dps[1];
                     let gz = t.imu.gyro_dps[2];
-                    let yaw_dps = (gx * (-ax) + gy * (-ay) + gz * (-az)) / amag;
+                    // Verified on Vector 2.0 BMI160: +X points downward (accel ≈ -1g along -X),
+                    // so CCW (+yaw, left back / right fwd) produces negative gyro along -X ->
+                    // POSITIVE dot product `(gyro · accel) / |accel|`!
+                    // Weight IMU 92% vs wheel 8% because rubber tank treads skid laterally on pivots.
+                    let yaw_dps = (gx * ax + gy * ay + gz * az) / amag;
                     let dyaw_imu = yaw_dps.to_radians() * dt;
                     if ds.abs() > 0.2 || dyaw_wheel.abs() > 0.002 {
-                        0.80 * dyaw_imu + 0.20 * dyaw_wheel
+                        0.92 * dyaw_imu + 0.08 * dyaw_wheel
                     } else if yaw_dps.abs() > 2.0 {
                         dyaw_imu
                     } else {
@@ -2200,5 +2204,34 @@ mod tests {
         // Auto-learned cliff barriers must never be stamped over the charger dock
         map.pose = Pose2D { x_mm: -50.0, y_mm: 0.0, yaw_rad: 0.0 };
         assert!(map.stamp_cliff_barrier_ahead(50.0, 120.0).is_none());
+    }
+
+    #[test]
+    fn bmi160_ccw_pivot_increases_yaw() {
+        // Real captured Vector 2.0 CCW pivot (left=-0.50, right=+0.50):
+        // left encoder decreases, right encoder decreases (inverted HAL -> right moves forward),
+        // and BMI160 gyro points along accel (-X/-Z) -> yaw_rad MUST increase (+CCW)!
+        let mut map = SpatialMap::default();
+        let mut t0 = TelemetryFrame::default();
+        t0.timestamp_ms = 1000;
+        t0.encoders[0].pos = -295551;
+        t0.encoders[1].pos = 263317;
+        t0.imu.accel_g = [-0.91, -0.03, -0.37];
+        map.update_from_telemetry(&t0);
+
+        let mut t1 = t0.clone();
+        t1.timestamp_ms = 1180;
+        t1.encoders[0].pos = -295678;
+        t1.encoders[1].pos = 263199;
+        t1.imu.gyro_dps = [-97.4, 13.8, -46.8];
+        t1.imu.accel_g = [-0.86, -0.04, -0.42];
+        map.update_from_telemetry(&t1);
+
+        let yaw_deg = map.pose.yaw_rad.to_degrees();
+        assert!(
+            yaw_deg > 12.0 && yaw_deg < 35.0,
+            "CCW pivot must produce positive yaw (+15..25 deg in 180ms), got {:.2} deg",
+            yaw_deg
+        );
     }
 }

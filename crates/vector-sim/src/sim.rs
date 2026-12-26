@@ -277,8 +277,9 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
                 spad_count: 1280,
             },
             imu: ImuSample {
-                // Gravity along -X when level; pitch tilts Z; yaw rate along -X (so gyro*(-ax) = +yaw_dps)
-                gyro_dps: [last_yaw_dps, 0.0, 0.0],
+                // Real Vector 2.0 BMI160: accel along -X when level; CCW (+yaw) produces -gyro along -X
+                // so `(gyro · accel) / |accel| = +last_yaw_dps`!
+                gyro_dps: [-last_yaw_dps, 0.0, 0.0],
                 accel_g: [-head_pitch.cos(), 0.0, head_pitch.sin()],
             },
             safety_trip: if cliff_this_tick {
