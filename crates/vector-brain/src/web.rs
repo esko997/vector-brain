@@ -24,6 +24,7 @@ pub fn router(state: Arc<BrainState>) -> Router {
         .route("/api/status", get(api_status))
         .route("/api/snapshot.jpg", get(api_snapshot))
         .route("/api/map", get(api_map))
+        .route("/api/world", get(api_world))
         .route("/api/command", post(api_command))
         .route("/api/mode", post(api_mode))
         .route("/api/goto", post(api_goto))
@@ -85,6 +86,11 @@ async fn api_map(State(state): State<Arc<BrainState>>) -> Json<Value> {
     Json(serde_json::to_value(summary).unwrap_or_default())
 }
 
+async fn api_world(State(state): State<Arc<BrainState>>) -> Json<Value> {
+    let text = state.map.read().await.world_context_prompt();
+    Json(json!({ "summary": text }))
+}
+
 async fn api_command(
     State(state): State<Arc<BrainState>>,
     Json(cmd): Json<BodyCommand>,
@@ -100,6 +106,7 @@ async fn api_mode(
     let m = body["mode"].as_str().unwrap_or("idle");
     let mode = match m {
         "curious_roam" | "roam" => AutonomyMode::CuriousRoam,
+        "scan_360" | "scan" => AutonomyMode::Scan360,
         "returning_home" | "home" => {
             let path = state.map.read().await.plan_path_mm(0.0, 0.0);
             *state.nav_waypoints.write().await = path.into();
@@ -121,8 +128,19 @@ async fn api_goto(
     State(state): State<Arc<BrainState>>,
     Json(body): Json<Value>,
 ) -> Json<Value> {
-    let x = body["x_mm"].as_f64().unwrap_or(0.0) as f32;
-    let y = body["y_mm"].as_f64().unwrap_or(0.0) as f32;
+    let (x, y, label) = if let Some(place) = body["place"].as_str() {
+        if let Some((lbl, gx, gy)) = state.map.read().await.lookup_place(place) {
+            (gx, gy, lbl)
+        } else {
+            return Json(json!({ "ok": false, "error": "unknown place" }));
+        }
+    } else {
+        (
+            body["x_mm"].as_f64().unwrap_or(0.0) as f32,
+            body["y_mm"].as_f64().unwrap_or(0.0) as f32,
+            "point".to_string(),
+        )
+    };
     let path = state.map.read().await.plan_path_mm(x, y);
     let len = path.len();
     *state.nav_waypoints.write().await = path.into();
@@ -130,10 +148,10 @@ async fn api_goto(
     state
         .log(
             "nav",
-            format!("Goto ({:.0}, {:.0}) mm ({} waypoints)", x, y, len),
+            format!("Goto {} ({:.0}, {:.0}) mm ({} waypoints)", label, x, y, len),
         )
         .await;
-    Json(json!({ "ok": true, "waypoints": len }))
+    Json(json!({ "ok": true, "waypoints": len, "label": label }))
 }
 
 async fn api_ask(

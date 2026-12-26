@@ -205,6 +205,7 @@ async fn call_tool(state: Arc<BrainState>, name: &str, args: Value) -> Value {
             }
             let mode = match m {
                 "curious_roam" | "roam" => AutonomyMode::CuriousRoam,
+                "scan_360" | "scan" => AutonomyMode::Scan360,
                 "returning_home" | "home" => {
                     let path = state.map.read().await.plan_path_mm(0.0, 0.0);
                     *state.nav_waypoints.write().await = path.into();
@@ -231,11 +232,8 @@ async fn call_tool(state: Arc<BrainState>, name: &str, args: Value) -> Value {
             if let (Some(x), Some(y)) = (args["x_mm"].as_f64(), args["y_mm"].as_f64()) {
                 target = Some((x as f32, y as f32));
             } else if let Some(room) = args["room"].as_str() {
-                let map = state.map.read().await;
-                if let Some(r) = map.rooms.iter().find(|r| r.name.eq_ignore_ascii_case(room)) {
-                    target = Some((r.x_mm, r.y_mm));
-                } else if let Some(l) = map.landmarks.values().find(|l| l.room.eq_ignore_ascii_case(room)) {
-                    target = Some((l.x_mm, l.y_mm));
+                if let Some((_, gx, gy)) = state.map.read().await.lookup_place(room) {
+                    target = Some((gx, gy));
                 }
             }
             if let Some((gx, gy)) = target {

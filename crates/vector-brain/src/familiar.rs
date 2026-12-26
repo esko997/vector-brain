@@ -23,6 +23,14 @@ pub struct AttentionItem {
     pub detail: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct SceneObservation {
+    pub caption: String,
+    pub emotion: Emotion,
+    pub room: Option<String>,
+    pub objects: Vec<String>,
+}
+
 #[derive(Clone)]
 pub struct AiBridge {
     cfg: BrainConfig,
@@ -277,8 +285,8 @@ impl AiBridge {
         bail!("No TTS backend configured (set VECTOR_FAMILIAR_URL or VECTOR_TTS_URL)")
     }
 
-    /// Analyze a live JPEG frame with a local VLM for room/object curiosity.
-    pub async fn describe_scene(&self, jpeg: &[u8]) -> Result<(String, Emotion, Option<String>)> {
+    /// Analyze a live JPEG frame with a local VLM for room & object semantic world modeling.
+    pub async fn describe_scene(&self, jpeg: &[u8]) -> Result<SceneObservation> {
         let base = self
             .cfg
             .vlm_url
@@ -300,19 +308,20 @@ impl AiBridge {
                 {
                     "role": "system",
                     "content": "You are a tiny floor robot looking through your low-angle camera. \
-Return ONLY compact JSON: {\"room\": \"short room guess like kitchen/dining/living/office/hallway or null\", \
+Return ONLY compact JSON: {\"room\": \"kitchen|dining|living|office|hallway|bedroom or null\", \
+\"objects\": [\"1 to 3 concrete visible objects like dining chair, table, rug, shoes, plushie\"], \
 \"caption\": \"short 5-10 word observation\", \"emotion\": \"curious|happy|neutral|startled\"}"
                 },
                 {
                     "role": "user",
                     "content": [
-                        {"type": "text", "text": "What do you see right now?"},
+                        {"type": "text", "text": "What room and objects do you see right now?"},
                         {"type": "image_url", "image_url": {"url": data_uri}}
                     ]
                 }
             ],
-            "max_tokens": 90,
-            "temperature": 0.3
+            "max_tokens": 120,
+            "temperature": 0.25
         }));
         if let Some(ref key) = self.cfg.llm_api_key {
             req = req.bearer_auth(key);
@@ -328,7 +337,6 @@ Return ONLY compact JSON: {\"room\": \"short room guess like kitchen/dining/livi
             .unwrap_or("")
             .trim();
 
-        // Parse JSON if model wrapped it cleanly, otherwise treat as raw caption
         if let Some(start) = raw.find('{') {
             if let Some(end) = raw.rfind('}') {
                 if let Ok(parsed) = serde_json::from_str::<Value>(&raw[start..=end]) {
@@ -337,17 +345,37 @@ Return ONLY compact JSON: {\"room\": \"short room guess like kitchen/dining/livi
                         .as_str()
                         .filter(|s| !s.is_empty() && *s != "null")
                         .map(|s| s.to_string());
+                    let objects: Vec<String> = parsed["objects"]
+                        .as_array()
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                                .filter(|s| !s.is_empty())
+                                .take(4)
+                                .collect()
+                        })
+                        .unwrap_or_default();
                     let emotion = match parsed["emotion"].as_str().unwrap_or("curious") {
                         "happy" => Emotion::Happy,
                         "startled" => Emotion::Startled,
                         "neutral" => Emotion::Neutral,
                         _ => Emotion::Curious,
                     };
-                    return Ok((caption, emotion, room));
+                    return Ok(SceneObservation {
+                        caption,
+                        emotion,
+                        room,
+                        objects,
+                    });
                 }
             }
         }
-        Ok((raw.chars().take(80).collect(), Emotion::Curious, None))
+        Ok(SceneObservation {
+            caption: raw.chars().take(80).collect(),
+            emotion: Emotion::Curious,
+            room: None,
+            objects: Vec::new(),
+        })
     }
 
     /// Poll Familiar's SIDE2 attention endpoint if configured.

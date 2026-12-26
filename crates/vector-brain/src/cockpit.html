@@ -111,12 +111,19 @@ input[type="range"] { flex: 1; accent-color: var(--accent); }
 
   <!-- Center Column: 2D Floorplan & Autonomy -->
   <section class="card">
-    <h2><span>2D Floorplan &amp; AprilTags (click to navigate)</span><span id="dimBadge" class="pill">0.0 × 0.0 m</span></h2>
+    <h2><span>2D World Model (click to navigate)</span><span id="dimBadge" class="pill">0.0 × 0.0 m</span></h2>
     <canvas id="mapCanvas" width="400" height="400"></canvas>
+    <div id="worldBadge" style="font-size:11px;color:var(--muted);display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap">
+      <span>Keyframes: <b id="wfKf">0</b></span>
+      <span>Objects: <b id="wfObj">0</b></span>
+      <span>Hazards: <b id="wfHaz">0</b></span>
+      <span>Dock Mem: <b id="wfDock">0</b></span>
+    </div>
 
     <h2><span>Autonomy Modes</span></h2>
     <div class="btn-row">
-      <button class="primary" onclick="setMode('curious_roam')">Curious Roam</button>
+      <button class="primary" onclick="setMode('curious_roam')">Frontier Roam</button>
+      <button onclick="setMode('scan_360')">Scan 360°</button>
       <button onclick="setMode('returning_home')">Return Home</button>
       <button onclick="setMode('visual_docking')">Visual Dock</button>
       <button onclick="setMode('idle')">Idle / Hold</button>
@@ -334,7 +341,43 @@ function drawMap(m) {
   ctx.fillStyle = '#00e5a8';
   ctx.fillRect(cx - 5, cy - 5, 10, 10);
 
-  // AprilTag landmarks
+  // Tag-free visual keyframes (subtle cyan dots)
+  ctx.fillStyle = 'rgba(56, 189, 248, 0.45)';
+  for (const kf of (m.keyframes || [])) {
+    const [kx, ky] = toPx(kf.x_mm, kf.y_mm);
+    ctx.beginPath(); ctx.arc(kx, ky, 2.5, 0, Math.PI * 2); ctx.fill();
+  }
+
+  // Hazard keep-out zones (purple ring + X)
+  for (const h of (m.hazards || [])) {
+    const [hx, hy] = toPx(h.x_mm, h.y_mm);
+    const rPx = Math.max(5, (h.radius_mm / m.cell_mm) * sx);
+    ctx.strokeStyle = 'rgba(192, 132, 252, 0.75)';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.arc(hx, hy, rPx, 0, Math.PI * 2); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(hx-3, hy-3); ctx.lineTo(hx+3, hy+3); ctx.moveTo(hx+3, hy-3); ctx.lineTo(hx-3, hy+3); ctx.stroke();
+  }
+
+  // Remembered semantic objects (amber dots + labels)
+  for (const o of (m.objects || [])) {
+    const [ox, oy] = toPx(o.x_mm, o.y_mm);
+    ctx.fillStyle = '#fb923c';
+    ctx.beginPath(); ctx.arc(ox, oy, 3.5, 0, Math.PI * 2); ctx.fill();
+    ctx.font = '10px sans-serif';
+    ctx.fillText(o.name, ox + 5, oy + 3);
+  }
+
+  // Active frontier exploration target (green diamond)
+  if (m.active_frontier) {
+    const [fx, fy] = toPx(m.active_frontier[0], m.active_frontier[1]);
+    ctx.strokeStyle = '#00e5a8';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(fx, fy - 6); ctx.lineTo(fx + 6, fy); ctx.lineTo(fx, fy + 6); ctx.lineTo(fx - 6, fy);
+    ctx.closePath(); ctx.stroke();
+  }
+
+  // Optional AprilTag landmarks
   for (const lm of m.landmarks) {
     const [lx, ly] = toPx(lm.x_mm, lm.y_mm);
     ctx.fillStyle = '#38bdf8';
@@ -360,6 +403,10 @@ function drawMap(m) {
 
   document.getElementById('dimBadge').textContent =
     `${m.bounding_width_m.toFixed(1)} × ${m.bounding_height_m.toFixed(1)} m (${m.explored_area_m2.toFixed(1)} m²)`;
+  document.getElementById('wfKf').textContent = (m.keyframes || []).length;
+  document.getElementById('wfObj').textContent = (m.objects || []).length;
+  document.getElementById('wfHaz').textContent = (m.hazards || []).length;
+  document.getElementById('wfDock').textContent = m.charger_templates || 0;
 }
 
 async function pollStatus() {
@@ -386,8 +433,9 @@ async function pollStatus() {
     }
     latestVision = s.vision;
     const vb = document.getElementById('visBadge');
-    if (s.vision.charger_detected) { vb.textContent = 'CHARGER LOCKED'; vb.className = 'pill ok'; }
+    if (s.vision.charger_detected) { vb.textContent = `CHARGER (${s.vision.charger_source})`; vb.className = 'pill ok'; }
     else if (s.vision.detected_tags.length) { vb.textContent = `TAGS: ${s.vision.detected_tags.map(x=>x.id).join(',')}`; vb.className = 'pill ok'; }
+    else if (s.vision.visual_reloc_kf) { vb.textContent = `RELOC KF#${s.vision.visual_reloc_kf} (${Math.round(s.vision.visual_reloc_score*100)}%)`; vb.className = 'pill ok'; }
     else if (s.vision.last_vlm_caption) { vb.textContent = s.vision.last_vlm_caption.slice(0, 28); vb.className = 'pill'; }
     else { vb.textContent = 'scanning'; vb.className = 'pill'; }
     drawVisionOverlay();

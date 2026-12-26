@@ -15,6 +15,7 @@ pub enum AutonomyMode {
     QuietSleep,
     Charging,
     CuriousRoam,
+    Scan360,
     ReturningHome,
     VisualDocking,
     Navigating,
@@ -36,9 +37,13 @@ pub struct VisionOverlay {
     pub charger_detected: bool,
     pub charger_cx_norm: f32,
     pub charger_size_norm: f32,
+    pub charger_source: String,
     pub detected_tags: Vec<DetectedTagUi>,
+    pub visual_reloc_kf: Option<u32>,
+    pub visual_reloc_score: f32,
     pub last_vlm_caption: Option<String>,
     pub last_vlm_room: Option<String>,
+    pub last_vlm_objects: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

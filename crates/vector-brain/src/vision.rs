@@ -1,8 +1,8 @@
 use crate::state::DetectedTagUi;
 use image::DynamicImage;
+use serde::{Deserialize, Serialize};
 
-/// Official AprilTag `tag36h11` 36-bit codes for IDs 0..=15 (from AprilRobotics/apriltag tag36h11.c).
-/// ID 0 = Charger Dock anchor, IDs 1..15 = Baseboard room/hallway landmarks.
+/// Official AprilTag `tag36h11` 36-bit codes for IDs 0..=15 (optional bonus relocalization).
 pub const TAG36H11_CODES: [u64; 16] = [
     0x0000_000d_7e00_984b, // 0
     0x0000_000d_da66_4ca7, // 1
@@ -22,17 +22,175 @@ pub const TAG36H11_CODES: [u64; 16] = [
     0x0000_0005_1801_db96, // 15
 ];
 
-/// Approximate horizontal FOV of Vector 2.0 camera (wide ~115 deg).
-const CAM_HFOV_RAD: f32 = 1.95;
-/// Physical printed outer black border width of a standard baseboard AprilTag (mm).
+/// Approximate horizontal & vertical FOV of Vector 2.0 2MP camera.
+pub const CAM_HFOV_RAD: f32 = 1.95; // ~112 deg
+pub const CAM_VFOV_RAD: f32 = 1.46; // ~84 deg
+/// Camera height above floor (mm) when head is roughly level.
+const CAM_HEIGHT_MM: f32 = 38.0;
+/// Physical printed outer black border width of optional baseboard AprilTag (mm).
 const TAG_PHYSICAL_MM: f32 = 48.0;
+
+pub const FP_W: usize = 16;
+pub const FP_H: usize = 12;
+
+/// Compact, illumination-normalized tag-free visual place descriptor (~208 bytes).
+/// Zero stickers required: matches natural room scenery (chair legs, cabinets, rugs, doorways)
+/// and estimates yaw offset via horizontal column shifts!
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VisualFingerprint {
+    /// 16x12 zero-mean unit-variance normalized grayscale cells, quantized to i8 (-127..127)
+    pub patch: Vec<i8>,
+    /// 12-bin normalized RGB chroma signature (4 bins per R, G, B)
+    pub color_hist: [u8; 12],
+}
+
+impl VisualFingerprint {
+    pub fn extract(rgb: &[u8], w: usize, h: usize, gray: &[u8]) -> Self {
+        // Compute 16x12 area-averaged cells (ignoring very bottom 12% treads/floor glare)
+        let eff_h = (h * 88) / 100;
+        let mut raw = [0.0f32; FP_W * FP_H];
+        let mut sum = 0.0f32;
+
+        for gy in 0..FP_H {
+            let y0 = (gy * eff_h) / FP_H;
+            let y1 = (((gy + 1) * eff_h) / FP_H).max(y0 + 1).min(h);
+            for gx in 0..FP_W {
+                let x0 = (gx * w) / FP_W;
+                let x1 = (((gx + 1) * w) / FP_W).max(x0 + 1).min(w);
+                let mut acc = 0u32;
+                let mut cnt = 0u32;
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        acc += gray[y * w + x] as u32;
+                        cnt += 1;
+                    }
+                }
+                let m = acc as f32 / cnt.max(1) as f32;
+                raw[gy * FP_W + gx] = m;
+                sum += m;
+            }
+        }
+
+        let mean = sum / (FP_W * FP_H) as f32;
+        let mut var = 0.0f32;
+        for v in &mut raw {
+            *v -= mean;
+            var += *v * *v;
+        }
+        let inv_std = if var > 1e-3 {
+            1.0 / (var / (FP_W * FP_H) as f32).sqrt()
+        } else {
+            0.0
+        };
+
+        let mut patch = Vec::with_capacity(FP_W * FP_H);
+        for &v in &raw {
+            patch.push((v * inv_std * 42.0).clamp(-127.0, 127.0).round() as i8);
+        }
+
+        // Coarse 12-bin RGB histogram (subsampled 4x4 for speed)
+        let mut bins = [0u32; 12];
+        let mut total = 0u32;
+        for y in (0..eff_h).step_by(4) {
+            for x in (0..w).step_by(4) {
+                let i = (y * w + x) * 3;
+                if i + 2 < rgb.len() {
+                    bins[(rgb[i] as usize) >> 6] += 1;
+                    bins[4 + ((rgb[i + 1] as usize) >> 6)] += 1;
+                    bins[8 + ((rgb[i + 2] as usize) >> 6)] += 1;
+                    total += 1;
+                }
+            }
+        }
+        let mut color_hist = [0u8; 12];
+        let denom = total.max(1) as f32;
+        for k in 0..12 {
+            color_hist[k] = ((bins[k] as f32 / denom) * 255.0).clamp(0.0, 255.0) as u8;
+        }
+
+        Self { patch, color_hist }
+    }
+
+    /// Compare two fingerprints across horizontal shifts `shift ∈ -4..=4` columns (~±28° FOV).
+    /// Returns `(best_similarity [0..1], yaw_offset_rad)` where positive `yaw_offset_rad` means
+    /// `self` is turned slightly CCW (left) relative to `other`.
+    pub fn similarity_with_yaw(&self, other: &Self) -> (f32, f32) {
+        if self.patch.len() != FP_W * FP_H || other.patch.len() != FP_W * FP_H {
+            return (0.0, 0.0);
+        }
+
+        // Color histogram similarity (Bhattacharyya-like overlap, guards against false structural matches)
+        let mut col_dot = 0.0f32;
+        let mut col_na = 0.0f32;
+        let mut col_nb = 0.0f32;
+        for k in 0..12 {
+            let a = self.color_hist[k] as f32;
+            let b = other.color_hist[k] as f32;
+            col_dot += a * b;
+            col_na += a * a;
+            col_nb += b * b;
+        }
+        let col_sim = if col_na > 1.0 && col_nb > 1.0 {
+            col_dot / (col_na.sqrt() * col_nb.sqrt())
+        } else {
+            0.5
+        };
+
+        let mut best_sim = -1.0f32;
+        let mut best_shift = 0isize;
+
+        for shift in -4isize..=4isize {
+            let mut dot = 0.0f32;
+            let mut na = 0.0f32;
+            let mut nb = 0.0f32;
+            for r in 0..FP_H {
+                for c in 0..FP_W {
+                    let oc = c as isize + shift;
+                    if oc < 0 || oc >= FP_W as isize {
+                        continue;
+                    }
+                    let a = self.patch[r * FP_W + c] as f32;
+                    let b = other.patch[r * FP_W + oc as usize] as f32;
+                    dot += a * b;
+                    na += a * a;
+                    nb += b * b;
+                }
+            }
+            if na > 100.0 && nb > 100.0 {
+                let patch_sim = dot / (na.sqrt() * nb.sqrt());
+                // Blend 82% spatial structure + 18% color consistency
+                let combined = 0.82 * patch_sim + 0.18 * col_sim;
+                if combined > best_sim {
+                    best_sim = combined;
+                    best_shift = shift;
+                }
+            }
+        }
+
+        // Each column shift is CAM_HFOV_RAD / FP_W radians
+        let yaw_offset = -(best_shift as f32) * (CAM_HFOV_RAD / FP_W as f32);
+        (best_sim.clamp(0.0, 1.0), yaw_offset)
+    }
+
+    /// Approximate horizontal centering offset `cx_norm` (-1 left .. +1 right) when matching a target
+    /// template (e.g. a saved charger snapshot).
+    pub fn match_target_cx(&self, template: &Self) -> (f32, f32) {
+        let (sim, yaw_off) = self.similarity_with_yaw(template);
+        let cx_norm = (yaw_off / (CAM_HFOV_RAD * 0.5)).clamp(-1.0, 1.0);
+        (sim, cx_norm)
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct VisionResult {
     pub charger_detected: bool,
     pub charger_cx_norm: f32,
     pub charger_size_norm: f32,
+    pub charger_source: &'static str,
     pub tags: Vec<DetectedTag>,
+    pub fingerprint: VisualFingerprint,
+    /// 16-column wide-FOV monocular floor-obstacle distance estimates (mm) across [-HFOV/2..+HFOV/2]
+    pub obstacle_rays_mm: [Option<f32>; 16],
 }
 
 #[derive(Debug, Clone)]
@@ -56,58 +214,201 @@ impl DetectedTag {
     }
 }
 
-/// Analyze a JPEG frame from Vector: detects `tag36h11` AprilTags (IDs 0..15) and the Vector charger dock fiducial.
-pub fn analyze_jpeg(jpeg: &[u8]) -> Option<VisionResult> {
+/// Analyze a JPEG frame from Vector:
+/// 1. Extracts tag-free `VisualFingerprint` for visual place recognition & charger template matching
+/// 2. Scans 16 wide-FOV columns for floor-to-obstacle boundaries (chair legs, walls, baseboards)
+/// 3. Detects optional `tag36h11` AprilTags (IDs 0..15)
+/// 4. Detects charger via Tag 0 (optional) -> saved tag-free charger keyframe -> native charger chevron
+pub fn analyze_jpeg(
+    jpeg: &[u8],
+    head_pitch_rad: f32,
+    charger_templates: &[VisualFingerprint],
+) -> Option<VisionResult> {
     let img = image::load_from_memory(jpeg).ok()?;
-    let gray = downscale_gray(&img, 320, 240);
+    let (rgb, gray) = downscale_rgb_gray(&img, 320, 240);
     let w = 320usize;
     let h = 240usize;
 
+    let fingerprint = VisualFingerprint::extract(&rgb, w, h, &gray);
+    let obstacle_rays_mm = scan_floor_obstacles(&gray, w, h, head_pitch_rad);
     let tags = detect_apriltags(&gray, w, h);
 
-    // If Tag 0 (Charger Dock AprilTag) is visible, use it as primary charger lock!
+    // Priority 1: Optional Tag 0 if user placed one by the charger
     if let Some(t0) = tags.iter().find(|t| t.id == 0) {
         return Some(VisionResult {
             charger_detected: true,
             charger_cx_norm: t0.cx_norm,
             charger_size_norm: t0.width_norm,
+            charger_source: "apriltag",
             tags,
+            fingerprint,
+            obstacle_rays_mm,
         });
     }
 
-    // Fallback: detect Vector's built-in charger home-chevron icon (high-contrast white-on-black square in lower-middle band)
-    let (charger_detected, charger_cx_norm, charger_size_norm) =
-        detect_native_charger_marker(&gray, w, h);
+    // Priority 2: Native black-and-white Vector charger chevron icon
+    let (native_hit, native_cx, native_sz) = detect_native_charger_marker(&gray, w, h);
+    if native_hit {
+        return Some(VisionResult {
+            charger_detected: true,
+            charger_cx_norm: native_cx,
+            charger_size_norm: native_sz,
+            charger_source: "native_chevron",
+            tags,
+            fingerprint,
+            obstacle_rays_mm,
+        });
+    }
+
+    // Priority 3: Tag-free saved visual charger keyframe match (works in any room lighting, zero stickers!)
+    let mut best_tpl_sim = 0.0f32;
+    let mut best_tpl_cx = 0.0f32;
+    for tpl in charger_templates {
+        let (sim, cx) = fingerprint.match_target_cx(tpl);
+        if sim > best_tpl_sim {
+            best_tpl_sim = sim;
+            best_tpl_cx = cx;
+        }
+    }
+    if best_tpl_sim >= 0.84 {
+        return Some(VisionResult {
+            charger_detected: true,
+            charger_cx_norm: best_tpl_cx,
+            charger_size_norm: 0.22,
+            charger_source: "visual_memory",
+            tags,
+            fingerprint,
+            obstacle_rays_mm,
+        });
+    }
 
     Some(VisionResult {
-        charger_detected,
-        charger_cx_norm,
-        charger_size_norm,
+        charger_detected: false,
+        charger_cx_norm: 0.0,
+        charger_size_norm: 0.0,
+        charger_source: "none",
         tags,
+        fingerprint,
+        obstacle_rays_mm,
     })
 }
 
-fn downscale_gray(img: &DynamicImage, tw: usize, th: usize) -> Vec<u8> {
-    let rgb = img.to_rgb8();
-    let sw = rgb.width() as usize;
-    let sh = rgb.height() as usize;
-    let raw = rgb.as_raw();
-    let mut out = vec![0u8; tw * th];
+fn downscale_rgb_gray(img: &DynamicImage, tw: usize, th: usize) -> (Vec<u8>, Vec<u8>) {
+    let rgb_img = img.to_rgb8();
+    let sw = rgb_img.width() as usize;
+    let sh = rgb_img.height() as usize;
+    let raw = rgb_img.as_raw();
+    let mut out_rgb = vec![0u8; tw * th * 3];
+    let mut out_gray = vec![0u8; tw * th];
     for y in 0..th {
         let sy = (y * sh) / th;
         for x in 0..tw {
             let sx = (x * sw) / tw;
-            let i = (sy * sw + sx) * 3;
-            let luma = (raw[i] as u32 * 77 + raw[i + 1] as u32 * 150 + raw[i + 2] as u32 * 29) >> 8;
-            out[y * tw + x] = luma as u8;
+            let si = (sy * sw + sx) * 3;
+            let di = (y * tw + x) * 3;
+            let r = raw[si];
+            let g = raw[si + 1];
+            let b = raw[si + 2];
+            out_rgb[di] = r;
+            out_rgb[di + 1] = g;
+            out_rgb[di + 2] = b;
+            out_gray[y * tw + x] = ((r as u32 * 77 + g as u32 * 150 + b as u32 * 29) >> 8) as u8;
         }
     }
-    out
+    (out_rgb, out_gray)
+}
+
+/// Wide-FOV monocular floor-boundary obstacle scanner across 16 columns.
+/// Samples floor appearance near the bottom of each column, then walks upward to find the first
+/// strong visual boundary (chair leg, baseboard, wall, cabinet, shoe) and projects its pixel row
+/// to an approximate metric floor distance using camera height + head pitch.
+pub fn scan_floor_obstacles(
+    gray: &[u8],
+    w: usize,
+    h: usize,
+    head_pitch_rad: f32,
+) -> [Option<f32>; 16] {
+    let mut rays = [None; 16];
+    // Horizon row in image based on head pitch (+pitch = looking up -> horizon drops lower)
+    let cy = h as f32 * 0.5;
+    let fy = (h as f32 * 0.5) / (CAM_VFOV_RAD * 0.5).tan();
+    let horizon_y = (cy + head_pitch_rad.tan() * fy).clamp(h as f32 * 0.15, h as f32 * 0.72);
+
+    // Sample bottom clear-floor reference band (rows 84%..94%)
+    let floor_y0 = (h * 84) / 100;
+    let floor_y1 = (h * 94) / 100;
+    let mut global_floor_sum = 0u32;
+    let mut global_floor_n = 0u32;
+    for y in floor_y0..floor_y1 {
+        for x in (w / 6)..((w * 5) / 6) {
+            global_floor_sum += gray[y * w + x] as u32;
+            global_floor_n += 1;
+        }
+    }
+    let floor_mean = global_floor_sum as f32 / global_floor_n.max(1) as f32;
+
+    let col_w = w / 16;
+    for col in 0..16 {
+        let x0 = col * col_w + 2;
+        let x1 = ((col + 1) * col_w).saturating_sub(2).max(x0 + 1).min(w);
+
+        // Compute column-local floor baseline near bottom
+        let mut csum = 0u32;
+        let mut cn = 0u32;
+        for y in floor_y0..floor_y1 {
+            for x in x0..x1 {
+                csum += gray[y * w + x] as u32;
+                cn += 1;
+            }
+        }
+        let col_floor = 0.6 * (csum as f32 / cn.max(1) as f32) + 0.4 * floor_mean;
+
+        // Walk upward from floor_y0 toward horizon_y looking for sustained obstacle edge/contrast
+        let top_limit = (horizon_y as usize + 6).min(floor_y0.saturating_sub(4));
+        let mut hit_y: Option<usize> = None;
+        let mut streak = 0u8;
+
+        for y in (top_limit..floor_y0).rev() {
+            let mut row_mean = 0u32;
+            let mut row_grad = 0u32;
+            let mut cnt = 0u32;
+            for x in x0..x1 {
+                let v = gray[y * w + x] as i32;
+                let v_below = gray[(y + 2).min(h - 1) * w + x] as i32;
+                let v_left = gray[y * w + x.saturating_sub(1)] as i32;
+                row_mean += v as u32;
+                row_grad += (v - v_below).unsigned_abs() + (v - v_left).unsigned_abs();
+                cnt += 1;
+            }
+            let rm = row_mean as f32 / cnt.max(1) as f32;
+            let rg = row_grad as f32 / cnt.max(1) as f32;
+            let diff_from_floor = (rm - col_floor).abs();
+
+            // Obstacle triggers on either strong texture/edge gradient OR significant intensity departure from floor
+            if rg > 24.0 || diff_from_floor > 42.0 {
+                streak += 1;
+                if streak >= 3 {
+                    hit_y = Some(y + 2);
+                    break;
+                }
+            } else {
+                streak = 0;
+            }
+        }
+
+        if let Some(hy) = hit_y {
+            let dy_below_horizon = (hy as f32 - horizon_y).max(4.0);
+            // Ground-plane projection: dist = cam_height * fy / dy_below_horizon
+            let dist_mm = (CAM_HEIGHT_MM * fy / dy_below_horizon).clamp(90.0, 1400.0);
+            rays[col] = Some(dist_mm);
+        }
+    }
+
+    rays
 }
 
 /// Integral-image adaptive thresholding + connected dark-square candidate finder + 8x8 `tag36h11` decoder.
 fn detect_apriltags(gray: &[u8], w: usize, h: usize) -> Vec<DetectedTag> {
-    // 1. Integral image for fast local adaptive mean
     let mut integ = vec![0u32; (w + 1) * (h + 1)];
     for y in 0..h {
         let mut row_sum = 0u32;
@@ -134,7 +435,6 @@ fn detect_apriltags(gray: &[u8], w: usize, h: usize) -> Vec<DetectedTag> {
         }
     }
 
-    // 2. Flood-fill dark connected components to find square-ish tag borders
     let mut visited = vec![false; w * h];
     let mut stack = Vec::with_capacity(512);
     let mut found = Vec::new();
@@ -149,10 +449,7 @@ fn detect_apriltags(gray: &[u8], w: usize, h: usize) -> Vec<DetectedTag> {
             visited[start] = true;
             stack.clear();
             stack.push((sx, sy));
-            let mut min_x = sx;
-            let mut max_x = sx;
-            let mut min_y = sy;
-            let mut max_y = sy;
+            let (mut min_x, mut max_x, mut min_y, mut max_y) = (sx, sx, sy, sy);
             let mut count = 0usize;
 
             while let Some((x, y)) = stack.pop() {
@@ -194,18 +491,16 @@ fn detect_apriltags(gray: &[u8], w: usize, h: usize) -> Vec<DetectedTag> {
                 continue;
             }
 
-            // Sample 8x8 cells inside bounding box (tag36h11 has 1-cell black border + 6x6 payload)
             if let Some(tag_id) = decode_tag36h11_box(gray, w, min_x, min_y, bw, bh) {
                 if found.iter().any(|t: &DetectedTag| t.id == tag_id) {
                     continue;
                 }
                 let cx = (min_x + max_x) as f32 * 0.5;
                 let cy = (min_y + max_y) as f32 * 0.5;
-                let cx_norm = (cx / w as f32) * 2.0 - 1.0; // -1 left .. +1 right
+                let cx_norm = (cx / w as f32) * 2.0 - 1.0;
                 let cy_norm = (cy / h as f32) * 2.0 - 1.0;
                 let size_px = (bw as f32 + bh as f32) * 0.5;
                 let dist_mm = (TAG_PHYSICAL_MM * focal_px / size_px.max(8.0)).clamp(60.0, 4500.0);
-                // Camera left = +yaw (CCW)
                 let bearing_rad = -(cx_norm * CAM_HFOV_RAD * 0.5);
                 found.push(DetectedTag {
                     id: tag_id,
@@ -238,7 +533,6 @@ fn decode_tag36h11_box(
         let py = y0 + ((cy * 2 + 1) * bh) / 16;
         for cx in 0..8 {
             let px = x0 + ((cx * 2 + 1) * bw) / 16;
-            // 3x3 neighborhood average inside each cell for strong noise/grain immunity in indoor lighting
             let mut sum = 0u32;
             let mut cnt = 0u32;
             for dy in -1isize..=1 {
@@ -263,7 +557,6 @@ fn decode_tag36h11_box(
     }
     let thresh = (min_v + max_v) / 2;
 
-    // Verify black outer ring (at least 24 of 28 border cells dark)
     let mut border_dark = 0usize;
     for i in 0..8 {
         if cells[i] < thresh { border_dark += 1; }
@@ -277,7 +570,6 @@ fn decode_tag36h11_box(
         return None;
     }
 
-    // Extract 6x6 inner bit grid (1 = white, 0 = black)
     let mut bits = [false; 36];
     for r in 0..6 {
         for c in 0..6 {
@@ -285,12 +577,10 @@ fn decode_tag36h11_box(
         }
     }
 
-    // Check all 4 90-degree rotations against TAG36H11_CODES (Hamming distance <= 2)
     for rot in 0..4 {
         let code = pack_6x6_rotated(&bits, rot);
         for (id, &expected) in TAG36H11_CODES.iter().enumerate() {
-            let dist = (code ^ expected).count_ones();
-            if dist <= 2 {
+            if (code ^ expected).count_ones() <= 2 {
                 return Some(id as u16);
             }
         }
@@ -315,9 +605,7 @@ fn pack_6x6_rotated(bits: &[bool; 36], rot: usize) -> u64 {
 }
 
 /// Detect Vector's native black charger backplate containing the bright symmetric white home icon.
-/// Uses connected-component dark bounding boxes for full scale- and position-invariance.
 fn detect_native_charger_marker(gray: &[u8], w: usize, h: usize) -> (bool, f32, f32) {
-    // Adaptive dark mask using integral image
     let mut integ = vec![0u32; (w + 1) * (h + 1)];
     for y in 0..h {
         let mut row_sum = 0u32;
@@ -452,10 +740,10 @@ fn detect_native_charger_marker(gray: &[u8], w: usize, h: usize) -> (bool, f32, 
     (best_score > 70.0, best_cx, best_sz)
 }
 
-/// Render a printable HTML page of crisp 48mm `tag36h11` AprilTags (IDs 0..7) for baseboard mounting!
+/// Optional printable HTML page of `tag36h11` AprilTags (not required — tag-free visual memory works automatically!).
 pub fn render_printable_apriltags_html() -> String {
     let labels = [
-        "ID 0 — Charger Dock",
+        "ID 0 — Charger Dock (Optional)",
         "ID 1 — Living Room",
         "ID 2 — Dining / Kitchen",
         "ID 3 — Hallway",
@@ -468,7 +756,6 @@ pub fn render_printable_apriltags_html() -> String {
     for (id, label) in labels.iter().enumerate() {
         let code = TAG36H11_CODES[id];
         let mut rects = String::new();
-        // 8x8 grid with 1-cell white quiet zone => 10x10 SVG viewBox
         rects.push_str(r##"<rect x="1" y="1" width="8" height="8" fill="#000"/>"##);
         for r in 0..6 {
             for c in 0..6 {
@@ -495,7 +782,7 @@ pub fn render_printable_apriltags_html() -> String {
 
     format!(
         r#"<!doctype html>
-<html><head><meta charset="utf-8"><title>Vector Brain — Printable tag36h11 Baseboard AprilTags</title>
+<html><head><meta charset="utf-8"><title>Vector Brain — Optional Printable tag36h11 AprilTags</title>
 <style>
 body {{ font-family: system-ui, sans-serif; margin: 12mm; background: #fff; color: #111; }}
 h1 {{ font-size: 18px; margin: 0 0 6px; }}
@@ -506,8 +793,8 @@ p {{ font-size: 12px; color: #444; margin: 0 0 12px; }}
 @media print {{ .no-print {{ display: none; }} }}
 </style></head>
 <body>
-<h1>Vector Brain — Printable Baseboard AprilTags (tag36h11, 48mm inner square)</h1>
-<p>Print at 100% scale and tape near floor/baseboard height (~5cm up). Mount <b>ID 0</b> beside or behind Vector's charger for ultra-reliable multi-room visual docking!</p>
+<h1>Vector Brain — Optional Baseboard AprilTags (tag36h11, 48mm)</h1>
+<p>Note: Vector uses <b>tag-free visual keyframe memory</b> automatically! These tags are completely optional for temporary high-precision calibration or charger pinning.</p>
 <button class="no-print" onclick="window.print()">Print Sheet</button>
 <div class="grid">{cards}</div>
 </body></html>"#
@@ -525,7 +812,6 @@ mod tests {
         for i in 0..36 {
             bits[i] = ((code >> (35 - i)) & 1) == 1;
         }
-        // Paint 8x8 tag (outer black border + rotated 6x6 payload)
         for r in 0..8 {
             for c in 0..8 {
                 let is_white = if r == 0 || r == 7 || c == 0 || c == 7 {
@@ -558,13 +844,7 @@ mod tests {
             for rot in 0..4 {
                 let gray = synthesize_tag_gray(320, 240, tag_id, 110, 70, 8, rot);
                 let tags = detect_apriltags(&gray, 320, 240);
-                assert!(
-                    tags.iter().any(|t| t.id == tag_id as u16),
-                    "failed to detect tag {} at rot={}, got {:?}",
-                    tag_id,
-                    rot,
-                    tags
-                );
+                assert!(tags.iter().any(|t| t.id == tag_id as u16));
             }
         }
     }
@@ -573,7 +853,6 @@ mod tests {
     fn detects_native_charger_home_chevron() {
         let (w, h) = (320, 240);
         let mut gray = vec![140u8; w * h];
-        // Draw dark 40x40 charger plate at (140, 110) with symmetric bright inner chevron and dark center
         for y in 110..150 {
             for x in 140..180 {
                 gray[y * w + x] = 25;
@@ -590,8 +869,64 @@ mod tests {
             }
         }
         let (detected, cx, sz) = detect_native_charger_marker(&gray, w, h);
-        assert!(detected, "expected charger marker to be detected");
-        assert!(cx.abs() < 0.15, "expected centered charger, got cx={}", cx);
-        assert!(sz > 0.08, "expected valid size, got sz={}", sz);
+        assert!(detected);
+        assert!(cx.abs() < 0.15);
+        assert!(sz > 0.08);
+    }
+
+    #[test]
+    fn visual_fingerprint_matches_under_lighting_change_and_yaw_shift() {
+        let (w, h) = (320, 240);
+        let mut rgb1 = vec![0u8; w * h * 3];
+        let mut g1 = vec![0u8; w * h];
+        let mut rgb2 = vec![0u8; w * h * 3];
+        let mut g2 = vec![0u8; w * h];
+
+        // Synthetic room scene (vertical stripes + chair leg + doorway)
+        let scene = |x: usize, y: usize| -> (u8, u8, u8) {
+            if x > 80 && x < 110 && y > 40 { (40, 30, 20) } // dark chair leg
+            else if x > 200 && x < 260 && y < 160 { (210, 195, 170) } // bright doorway
+            else { (120, 100, 80) } // warm wood floor/wall
+        };
+
+        for y in 0..h {
+            for x in 0..w {
+                let (r, g, b) = scene(x, y);
+                let i = (y * w + x) * 3;
+                rgb1[i] = r; rgb1[i + 1] = g; rgb1[i + 2] = b;
+                g1[y * w + x] = g;
+
+                // Scene 2: shifted horizontally by 20px (1 column) AND 30% dimmer lighting!
+                let sx = (x + 20).min(w - 1);
+                let (r2, g2v, b2) = scene(sx, y);
+                rgb2[i] = (r2 as f32 * 0.7) as u8;
+                rgb2[i + 1] = (g2v as f32 * 0.7) as u8;
+                rgb2[i + 2] = (b2 as f32 * 0.7) as u8;
+                g2[y * w + x] = (g2v as f32 * 0.7) as u8;
+            }
+        }
+
+        let fp1 = VisualFingerprint::extract(&rgb1, w, h, &g1);
+        let fp2 = VisualFingerprint::extract(&rgb2, w, h, &g2);
+        let (sim, yaw_off) = fp1.similarity_with_yaw(&fp2);
+        assert!(sim > 0.88, "expected strong visual match under dimmer+shifted view, got {}", sim);
+        assert!(yaw_off.abs() > 0.05 && yaw_off.abs() < 0.30, "expected ~1-col yaw offset, got {}", yaw_off);
+    }
+
+    #[test]
+    fn monocular_floor_scanner_detects_obstacle_wall() {
+        let (w, h) = (320, 240);
+        // Smooth uniform floor (110) below y=170, dark wall/baseboard (25) above y=170
+        let mut gray = vec![110u8; w * h];
+        for y in 0..170 {
+            for x in 0..w {
+                gray[y * w + x] = 25;
+            }
+        }
+        let rays = scan_floor_obstacles(&gray, w, h, 0.0);
+        let detected = rays.iter().filter(|r| r.is_some()).count();
+        assert!(detected >= 12, "expected obstacle boundary across wide FOV, got {}", detected);
+        let mid = rays[8].unwrap();
+        assert!(mid > 100.0 && mid < 450.0, "expected reasonable range mm, got {}", mid);
     }
 }

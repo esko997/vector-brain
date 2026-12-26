@@ -1,9 +1,9 @@
 use crate::map::normalize_angle;
 use crate::state::{now_ms, AutonomyMode, BrainState};
-use crate::vision;
+use crate::vision::{self, VisualFingerprint};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use vector_proto::{BodyCommand, ChirpPreset, Emotion};
+use vector_proto::{BodyCommand, ChirpPreset, Emotion, SafetyTrip};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DockStage {
@@ -13,18 +13,49 @@ enum DockStage {
     BackingOntoDock,
 }
 
-/// Runs the autonomous behavior, visual docking, VLM curiosity, and SIDE2 attention loop @ 10 Hz.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RoamSubState {
+    /// Just rolled off charger & no charger template saved yet: pull out 240mm, spin 180°, snap charger reference
+    CaptureChargerTurn,
+    CaptureChargerSnap,
+    /// Drive along frontier A* waypoints (or open-space forward cruise)
+    Explore,
+    /// Back away briefly from close obstacle/cliff/stall
+    BackAway,
+    /// Pivot away from immediate obstacle
+    PivotClear,
+    /// Active ±42° ToF laser fan sweep to paint crisp 2D walls & doorways into the grid
+    LaserFanLeft,
+    LaserFanRight,
+    LaserFanCenter,
+}
+
+/// Runs the autonomous behavior, frontier exploration, active ToF laser sweeps,
+/// tag-free visual place recognition, hazard mapping, visual docking, VLM curiosity,
+/// and SIDE2 attention loop @ 10 Hz.
 pub async fn run_autonomy_loop(state: Arc<BrainState>) {
     let mut last_jpeg_seq = 0u64;
     let mut last_vlm = Instant::now() - Duration::from_secs(60);
     let mut last_attention_poll = Instant::now();
     let mut last_map_save = Instant::now();
     let mut seen_attention_titles: Vec<String> = Vec::new();
+    let mut latest_fp: Option<VisualFingerprint> = None;
 
-    // Roam & dock state
+    // Roam & laser sweep state
+    let mut roam_sub = RoamSubState::Explore;
     let mut roam_turn_dir = 1.0f32;
-    let mut roam_action_until = Instant::now();
-    let mut roam_state = 0u8; // 0 = drive forward, 1 = backup, 2 = turn, 3 = inspect/pause
+    let mut roam_state_until = Instant::now();
+    let mut sweep_anchor_yaw = 0.0f32;
+    let mut next_sweep_at = Instant::now() + Duration::from_secs(6);
+    let mut last_hazard_trip_at = Instant::now() - Duration::from_secs(10);
+    let mut charger_rollout_start: Option<Instant> = None;
+
+    // Full 360° scan state
+    let mut scan360_accum_rad = 0.0f32;
+    let mut scan360_last_yaw: Option<f32> = None;
+    let mut scan360_started_at = Instant::now();
+
+    // Visual docking state
     let mut dock_stage = DockStage::Searching;
     let mut dock_spin_target_yaw = 0.0f32;
     let mut dock_stage_since = Instant::now();
@@ -40,41 +71,91 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
             continue;
         }
 
-        // 1. Run local pure-Rust vision detector whenever a new camera JPEG arrives
+        let telem = state.telemetry.read().await.clone();
+
+        // Compute head pitch from BMI160 gravity vector (level: ax ≈ -1g, az ≈ 0; looking up tilts az)
+        let head_pitch_rad = telem.imu.accel_g[2].atan2(-telem.imu.accel_g[0].min(-0.1)).clamp(-0.6, 0.7);
+
+        // 1. Run local pure-Rust vision pipeline on every new JPEG:
+        //    - Tag-free VisualFingerprint extraction + relocalization
+        //    - Wide-FOV 16-column floor-obstacle boundary scan -> soft occupancy projection
+        //    - Charger detection (optional Tag 0 -> native chevron -> saved visual charger memory)
         let (jpg_seq, jpg_bytes) = {
             let g = state.latest_jpeg.read().await;
             (g.0, if g.0 > last_jpeg_seq { g.1.clone() } else { Vec::new() })
         };
         if jpg_seq > last_jpeg_seq && !jpg_bytes.is_empty() {
             last_jpeg_seq = jpg_seq;
-            if let Some(vres) = vision::analyze_jpeg(&jpg_bytes) {
+            let charger_tpls = state.map.read().await.charger_keyframes.clone();
+            if let Some(vres) = vision::analyze_jpeg(&jpg_bytes, head_pitch_rad, &charger_tpls) {
                 let ts = now_ms();
-                if !vres.tags.is_empty() {
+                let mut reloc_kf = None;
+                let mut reloc_score = 0.0f32;
+
+                {
                     let mut map = state.map.write().await;
+                    // Optional AprilTag relocalization if any tags happen to be visible
                     for t in &vres.tags {
                         map.observe_apriltag(t.id, t.dist_mm, t.bearing_rad, ts);
                     }
+                    // Wide-FOV vision obstacle projection (catches chair legs/baseboards across 112° FOV)
+                    if !telem.on_charger && telem.safety_trip != SafetyTrip::PickedUp {
+                        map.project_vision_obstacles(&vres.obstacle_rays_mm);
+                    }
+                    // Tag-free visual keyframe place recognition & memory recording
+                    let allow_record = !telem.on_charger && telem.safety_trip == SafetyTrip::None;
+                    if let Some((kf_id, score)) = map.process_visual_keyframe(
+                        &vres.fingerprint,
+                        telem.prox.raw_range_mm,
+                        ts,
+                        allow_record,
+                    ) {
+                        reloc_kf = Some(kf_id);
+                        reloc_score = score;
+                    }
                 }
+
+                latest_fp = Some(vres.fingerprint);
+
                 let mut vis = state.vision.write().await;
                 vis.charger_detected = vres.charger_detected;
                 vis.charger_cx_norm = vres.charger_cx_norm;
                 vis.charger_size_norm = vres.charger_size_norm;
+                vis.charger_source = vres.charger_source.to_string();
                 vis.detected_tags = vres.tags.iter().map(|t| t.to_ui()).collect();
+                if reloc_kf.is_some() {
+                    vis.visual_reloc_kf = reloc_kf;
+                    vis.visual_reloc_score = reloc_score;
+                }
             }
         }
 
-        // 2. Periodic map auto-save every 30s
-        if last_map_save.elapsed() >= Duration::from_secs(30) {
+        // 2. Automatically stamp permanent Hazard Keep-Out Zones on cliff or stall trips!
+        if matches!(telem.safety_trip, SafetyTrip::Cliff | SafetyTrip::Stall)
+            && !telem.on_charger
+            && last_hazard_trip_at.elapsed() >= Duration::from_secs(2)
+        {
+            last_hazard_trip_at = Instant::now();
+            let (kind, offset_mm, radius_mm) = if telem.safety_trip == SafetyTrip::Cliff {
+                ("cliff", 65.0, 140.0)
+            } else {
+                ("stall", 55.0, 130.0)
+            };
+            state.map.write().await.record_hazard(kind, offset_mm, radius_mm, now_ms());
+            state.log("map", format!("Learned {} hazard keep-out zone on map", kind)).await;
+        }
+
+        // 3. Periodic map auto-save every 25s
+        if last_map_save.elapsed() >= Duration::from_secs(25) {
             state.save_map().await;
             last_map_save = Instant::now();
         }
 
-        let telem = state.telemetry.read().await.clone();
         let cfg = state.cfg.read().await.clone();
         let mode = *state.mode.read().await;
         let quiet = cfg.is_quiet_hours_now();
 
-        // 3. Poll Familiar SIDE2 attention every 25s (when idle or roaming, honoring quiet hours)
+        // 4. Poll Familiar SIDE2 attention every 25s (honoring quiet hours)
         if !quiet
             && last_attention_poll.elapsed() >= Duration::from_secs(25)
             && matches!(mode, AutonomyMode::Idle | AutonomyMode::CuriousRoam | AutonomyMode::Charging)
@@ -101,10 +182,10 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
             }
         }
 
-        // 4. Quiet hours guard (auto-sleep when on charger or idle)
-        if quiet && matches!(mode, AutonomyMode::CuriousRoam | AutonomyMode::Idle) {
+        // 5. Quiet hours guard
+        if quiet && matches!(mode, AutonomyMode::CuriousRoam | AutonomyMode::Scan360 | AutonomyMode::Idle) {
             state.set_mode(AutonomyMode::QuietSleep).await;
-            state.send_body_cmd(BodyCommand::SetMotors { left: 0.0, right: 0.0, lift: 0.0, head: -0.25, ttl_ms: 400 }).await;
+            state.send_body_cmd(BodyCommand::SetMotors { left: 0.0, right: 0.0, lift: 0.0, head: -0.35, ttl_ms: 350 }).await;
             state.set_face(Emotion::Sleepy, Some("QUIET HOURS".to_string()), (0.0, 0.25)).await;
             state.send_body_cmd(BodyCommand::SetLeds { front: [0, 0, 12], middle: [0, 0, 8], back: [0, 0, 4] }).await;
             continue;
@@ -114,11 +195,11 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
             state.set_face(Emotion::Happy, None, (0.0, 0.0)).await;
         }
 
-        // 5. Low battery guard -> automatically head home to dock!
+        // 6. Low battery guard -> automatically head home to dock!
         if !telem.on_charger
             && telem.battery_volts > 2.5
             && telem.battery_volts <= cfg.low_battery_volts
-            && matches!(mode, AutonomyMode::CuriousRoam | AutonomyMode::Navigating | AutonomyMode::Idle)
+            && matches!(mode, AutonomyMode::CuriousRoam | AutonomyMode::Scan360 | AutonomyMode::Navigating | AutonomyMode::Idle)
         {
             state.log("battery", format!("Low battery ({:.2}V) — returning to charger", telem.battery_volts)).await;
             state.play_chirp(ChirpPreset::Dock).await;
@@ -131,14 +212,17 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
             continue;
         }
 
-        // 6. Execute active autonomy state machine
+        // 7. Execute active autonomy state machine
         match mode {
             AutonomyMode::Idle
             | AutonomyMode::QuietSleep
             | AutonomyMode::Listening
             | AutonomyMode::Thinking
             | AutonomyMode::Speaking
-            | AutonomyMode::Alerting => {}
+            | AutonomyMode::Alerting => {
+                scan360_last_yaw = None;
+                charger_rollout_start = None;
+            }
 
             AutonomyMode::Charging => {
                 if !telem.on_charger {
@@ -146,57 +230,258 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                 }
             }
 
-            AutonomyMode::CuriousRoam => {
-                // If still sitting on charger, gently drive straight forward off the dock first!
-                if telem.on_charger {
-                    state.set_face(Emotion::Happy, Some("ROLLING OUT!".to_string()), (0.0, 0.0)).await;
+            AutonomyMode::Scan360 => {
+                let pose = state.map.read().await.pose;
+                if scan360_last_yaw.is_none() {
+                    scan360_accum_rad = 0.0;
+                    scan360_last_yaw = Some(pose.yaw_rad);
+                    scan360_started_at = Instant::now();
+                    state.set_face(Emotion::Curious, Some("SCANNING 360°".to_string()), (0.3, -0.1)).await;
+                    state.play_chirp(ChirpPreset::Curious).await;
+                } else if let Some(prev) = scan360_last_yaw {
+                    let step = normalize_angle(pose.yaw_rad - prev).abs();
+                    scan360_accum_rad += step;
+                    scan360_last_yaw = Some(pose.yaw_rad);
+                }
+
+                // Trigger a VLM curiosity snapshot halfway through the 360° sweep
+                if scan360_accum_rad > std::f32::consts::PI * 0.9
+                    && scan360_accum_rad < std::f32::consts::PI * 1.15
+                    && state.ai.is_vlm_configured()
+                    && last_vlm.elapsed() >= Duration::from_secs(12)
+                {
+                    last_vlm = Instant::now();
+                    let st = Arc::clone(&state);
+                    tokio::spawn(async move { run_vlm_curiosity(st).await });
+                }
+
+                if scan360_accum_rad >= std::f32::consts::TAU - 0.15
+                    || scan360_started_at.elapsed() > Duration::from_secs(12)
+                {
+                    state.send_body_cmd(BodyCommand::EmergencyStop).await;
+                    scan360_last_yaw = None;
+                    state.save_map().await;
+                    state.log("map", "Completed 360° ToF + vision sweep scan").await;
+                    state.play_chirp(ChirpPreset::Happy).await;
+                    state.set_face(Emotion::Happy, Some("SCAN DONE!".to_string()), (0.0, 0.0)).await;
+                    state.set_mode(AutonomyMode::Idle).await;
+                } else {
+                    // Steady slow pivot so ToF paints dense 360° walls + keyframes cover all angles
                     state.send_body_cmd(BodyCommand::SetMotors {
-                        left: 0.48,
-                        right: 0.48,
+                        left: -0.34,
+                        right: 0.34,
                         lift: 0.0,
                         head: 0.0,
-                        ttl_ms: 450,
+                        ttl_ms: 240,
+                    }).await;
+                }
+            }
+
+            AutonomyMode::CuriousRoam => {
+                // Roll cleanly off the charger first!
+                if telem.on_charger {
+                    if charger_rollout_start.is_none() {
+                        charger_rollout_start = Some(Instant::now());
+                    }
+                    state.set_face(Emotion::Happy, Some("ROLLING OUT!".to_string()), (0.0, 0.0)).await;
+                    state.send_body_cmd(BodyCommand::SetMotors {
+                        left: 0.50,
+                        right: 0.50,
+                        lift: 0.0,
+                        head: 0.0,
+                        ttl_ms: 400,
                     }).await;
                     continue;
                 }
 
+                // Right after rolling off charger for the very first time, learn our charger's visual template (tag-free!)
+                if let Some(started) = charger_rollout_start {
+                    let need_charger_tpl = state.map.read().await.charger_keyframes.is_empty();
+                    if need_charger_tpl && started.elapsed() >= Duration::from_millis(900) {
+                        charger_rollout_start = None;
+                        let pose = state.map.read().await.pose;
+                        sweep_anchor_yaw = normalize_angle(pose.yaw_rad + std::f32::consts::PI);
+                        roam_sub = RoamSubState::CaptureChargerTurn;
+                        roam_state_until = Instant::now() + Duration::from_millis(2600);
+                        state.log("dock", "Learning tag-free visual memory of charger dock...").await;
+                        state.set_face(Emotion::Curious, Some("LEARNING DOCK".to_string()), (0.0, 0.0)).await;
+                    } else if !need_charger_tpl {
+                        charger_rollout_start = None;
+                    }
+                }
+
                 let obstacle_mm = telem.prox.raw_range_mm;
                 let prox_valid = telem.prox.signal_rate_mcps > 1200 && obstacle_mm > 20;
-                let too_close = prox_valid && obstacle_mm < 150;
-                let cliff_hit = telem.safety_trip == vector_proto::SafetyTrip::Cliff
-                    || telem.safety_trip == vector_proto::SafetyTrip::Stall;
+                let too_close = prox_valid && obstacle_mm < 155;
+                let cliff_or_stall = matches!(telem.safety_trip, SafetyTrip::Cliff | SafetyTrip::Stall);
 
                 let now = Instant::now();
-                if (too_close || cliff_hit) && roam_state == 0 {
-                    roam_state = 1; // back up briefly
-                    roam_action_until = now + Duration::from_millis(550);
+                let pose = state.map.read().await.pose;
+
+                if (too_close || cliff_or_stall) && roam_sub == RoamSubState::Explore {
+                    roam_sub = RoamSubState::BackAway;
+                    roam_state_until = now + Duration::from_millis(550);
                     roam_turn_dir = if (now_ms() / 1000) % 2 == 0 { 1.0 } else { -1.0 };
+                    state.nav_waypoints.write().await.clear();
+                    state.map.write().await.active_frontier = None;
                     state.set_face(Emotion::Curious, None, (roam_turn_dir * 0.5, 0.0)).await;
                 }
 
-                match roam_state {
-                    0 => {
-                        // Smooth forward cruise
+                match roam_sub {
+                    RoamSubState::CaptureChargerTurn => {
+                        let err = normalize_angle(sweep_anchor_yaw - pose.yaw_rad);
+                        if err.abs() < 0.18 || now >= roam_state_until {
+                            roam_sub = RoamSubState::CaptureChargerSnap;
+                            roam_state_until = now + Duration::from_millis(550);
+                            state.send_body_cmd(BodyCommand::EmergencyStop).await;
+                        } else {
+                            let s = err.signum();
+                            state.send_body_cmd(BodyCommand::SetMotors {
+                                left: -0.36 * s,
+                                right: 0.36 * s,
+                                lift: 0.0,
+                                head: 0.0,
+                                ttl_ms: 220,
+                            }).await;
+                        }
+                    }
+                    RoamSubState::CaptureChargerSnap => {
+                        if now >= roam_state_until {
+                            if let Some(ref fp) = latest_fp {
+                                state.map.write().await.save_charger_template(fp.clone());
+                                state.save_map().await;
+                                state.log("dock", "Saved tag-free visual charger memory!").await;
+                                state.play_chirp(ChirpPreset::Ack).await;
+                            }
+                            // Turn back out into the room & start exploring
+                            roam_sub = RoamSubState::PivotClear;
+                            roam_turn_dir = 1.0;
+                            roam_state_until = now + Duration::from_millis(1200);
+                        }
+                    }
+                    RoamSubState::Explore => {
+                        // Periodic ±42° active laser fan sweep to paint sharp walls & doorways
+                        if now >= next_sweep_at {
+                            sweep_anchor_yaw = pose.yaw_rad;
+                            roam_sub = RoamSubState::LaserFanLeft;
+                            roam_state_until = now + Duration::from_millis(1100);
+                            state.set_face(Emotion::Curious, Some("SCANNING".to_string()), (-0.5, -0.1)).await;
+                            continue;
+                        }
+
+                        // Frontier-driven A* planning: if no active waypoints, pick best unexplored frontier!
+                        let next_wp = {
+                            let mut wps = state.nav_waypoints.write().await;
+                            if wps.is_empty() {
+                                let mut map = state.map.write().await;
+                                if let Some((fx, fy)) = map.find_best_frontier() {
+                                    map.active_frontier = Some((fx, fy));
+                                    let path = map.plan_path_mm(fx, fy);
+                                    for pt in path {
+                                        wps.push_back(pt);
+                                    }
+                                } else {
+                                    map.active_frontier = None;
+                                }
+                            }
+                            wps.front().copied()
+                        };
+
+                        if let Some((wx, wy)) = next_wp {
+                            let dx = wx - pose.x_mm;
+                            let dy = wy - pose.y_mm;
+                            let dist = (dx * dx + dy * dy).sqrt();
+                            if dist < 110.0 {
+                                state.nav_waypoints.write().await.pop_front();
+                                if state.nav_waypoints.read().await.is_empty() {
+                                    // Reached frontier -> trigger immediate laser fan sweep + VLM observation!
+                                    next_sweep_at = now;
+                                }
+                            } else {
+                                let desired_yaw = dy.atan2(dx);
+                                let err = normalize_angle(desired_yaw - pose.yaw_rad);
+                                if err.abs() > 0.40 {
+                                    let s = err.signum();
+                                    state.send_body_cmd(BodyCommand::SetMotors {
+                                        left: -0.44 * s,
+                                        right: 0.44 * s,
+                                        lift: 0.0,
+                                        head: 0.0,
+                                        ttl_ms: 260,
+                                    }).await;
+                                } else {
+                                    let turn = (err * 0.65).clamp(-0.22, 0.22);
+                                    state.send_body_cmd(BodyCommand::SetMotors {
+                                        left: (0.46 - turn).clamp(-0.65, 0.65),
+                                        right: (0.46 + turn).clamp(-0.65, 0.65),
+                                        lift: 0.0,
+                                        head: 0.0,
+                                        ttl_ms: 260,
+                                    }).await;
+                                }
+                            }
+                        } else {
+                            // Open-floor cruise while initial frontier builds
+                            state.send_body_cmd(BodyCommand::SetMotors {
+                                left: 0.46,
+                                right: 0.46,
+                                lift: 0.0,
+                                head: 0.0,
+                                ttl_ms: 280,
+                            }).await;
+                        }
+                    }
+                    RoamSubState::BackAway => {
                         state.send_body_cmd(BodyCommand::SetMotors {
-                            left: 0.46,
-                            right: 0.46,
+                            left: -0.45,
+                            right: -0.45,
                             lift: 0.0,
                             head: 0.0,
-                            ttl_ms: 280,
+                            ttl_ms: 250,
                         }).await;
-                        if now >= roam_action_until {
-                            // Periodically pause to look around & run VLM curiosity
-                            roam_state = 3;
-                            roam_action_until = now + Duration::from_millis(2200);
+                        if now >= roam_state_until {
+                            roam_sub = RoamSubState::PivotClear;
+                            roam_state_until = now + Duration::from_millis(800);
+                        }
+                    }
+                    RoamSubState::PivotClear => {
+                        state.send_body_cmd(BodyCommand::SetMotors {
+                            left: 0.48 * roam_turn_dir,
+                            right: -0.48 * roam_turn_dir,
+                            lift: 0.0,
+                            head: 0.0,
+                            ttl_ms: 250,
+                        }).await;
+                        if now >= roam_state_until {
+                            roam_sub = RoamSubState::Explore;
+                            state.set_face(Emotion::Neutral, None, (0.0, 0.0)).await;
+                        }
+                    }
+                    RoamSubState::LaserFanLeft => {
+                        let target = normalize_angle(sweep_anchor_yaw + 0.72); // +41° CCW
+                        let err = normalize_angle(target - pose.yaw_rad);
+                        if err.abs() < 0.14 || now >= roam_state_until {
+                            roam_sub = RoamSubState::LaserFanRight;
+                            roam_state_until = now + Duration::from_millis(1600);
+                            state.set_face(Emotion::Curious, Some("SCANNING".to_string()), (0.5, -0.1)).await;
+                        } else {
+                            let s = err.signum();
                             state.send_body_cmd(BodyCommand::SetMotors {
-                                left: 0.0,
-                                right: 0.0,
+                                left: -0.34 * s,
+                                right: 0.34 * s,
                                 lift: 0.0,
-                                head: 0.25,
-                                ttl_ms: 350,
+                                head: 0.0,
+                                ttl_ms: 220,
                             }).await;
-                            state.set_face(Emotion::Curious, None, (0.35, -0.2)).await;
-
+                        }
+                    }
+                    RoamSubState::LaserFanRight => {
+                        let target = normalize_angle(sweep_anchor_yaw - 0.72); // -41° CW
+                        let err = normalize_angle(target - pose.yaw_rad);
+                        if err.abs() < 0.14 || now >= roam_state_until {
+                            roam_sub = RoamSubState::LaserFanCenter;
+                            roam_state_until = now + Duration::from_millis(1000);
+                            // Run VLM curiosity snapshot to label room & remembered objects
                             if cfg.vlm_curiosity_secs > 0
                                 && state.ai.is_vlm_configured()
                                 && last_vlm.elapsed() >= Duration::from_secs(cfg.vlm_curiosity_secs)
@@ -205,43 +490,32 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                                 let st = Arc::clone(&state);
                                 tokio::spawn(async move { run_vlm_curiosity(st).await });
                             }
+                        } else {
+                            let s = err.signum();
+                            state.send_body_cmd(BodyCommand::SetMotors {
+                                left: -0.34 * s,
+                                right: 0.34 * s,
+                                lift: 0.0,
+                                head: 0.0,
+                                ttl_ms: 220,
+                            }).await;
                         }
                     }
-                    1 => {
-                        // Back away safely
-                        state.send_body_cmd(BodyCommand::SetMotors {
-                            left: -0.45,
-                            right: -0.45,
-                            lift: 0.0,
-                            head: 0.0,
-                            ttl_ms: 250,
-                        }).await;
-                        if now >= roam_action_until {
-                            roam_state = 2;
-                            roam_action_until = now + Duration::from_millis(850);
-                        }
-                    }
-                    2 => {
-                        // Pivot to open corridor
-                        state.send_body_cmd(BodyCommand::SetMotors {
-                            left: 0.50 * roam_turn_dir,
-                            right: -0.50 * roam_turn_dir,
-                            lift: 0.0,
-                            head: 0.0,
-                            ttl_ms: 250,
-                        }).await;
-                        if now >= roam_action_until {
-                            roam_state = 0;
-                            roam_action_until = now + Duration::from_secs(5);
+                    RoamSubState::LaserFanCenter => {
+                        let err = normalize_angle(sweep_anchor_yaw - pose.yaw_rad);
+                        if err.abs() < 0.16 || now >= roam_state_until {
+                            roam_sub = RoamSubState::Explore;
+                            next_sweep_at = now + Duration::from_secs(8);
                             state.set_face(Emotion::Neutral, None, (0.0, 0.0)).await;
-                        }
-                    }
-                    _ => {
-                        // Inspecting pause
-                        if now >= roam_action_until {
-                            roam_state = 2;
-                            roam_turn_dir = -roam_turn_dir;
-                            roam_action_until = now + Duration::from_millis(450);
+                        } else {
+                            let s = err.signum();
+                            state.send_body_cmd(BodyCommand::SetMotors {
+                                left: -0.34 * s,
+                                right: 0.34 * s,
+                                lift: 0.0,
+                                head: 0.0,
+                                ttl_ms: 220,
+                            }).await;
                         }
                     }
                 }
@@ -255,9 +529,8 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                     continue;
                 }
 
-                // If returning home and charger marker is already visible, switch immediately to VisualDocking!
                 if mode == AutonomyMode::ReturningHome && state.vision.read().await.charger_detected {
-                    state.log("dock", "Charger marker spotted! Entering visual docking").await;
+                    state.log("dock", "Charger locked visually! Entering visual docking").await;
                     state.set_mode(AutonomyMode::VisualDocking).await;
                     dock_stage = DockStage::Approaching;
                     dock_stage_since = Instant::now();
@@ -277,11 +550,11 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                         }
                         let desired_yaw = dy.atan2(dx);
                         let err = normalize_angle(desired_yaw - pose.yaw_rad);
-                        let obstacle = telem.prox.signal_rate_mcps > 1200 && telem.prox.raw_range_mm < 110;
+                        let obstacle = telem.prox.signal_rate_mcps > 1200 && telem.prox.raw_range_mm < 115;
                         if obstacle {
                             state.send_body_cmd(BodyCommand::SetMotors {
-                                left: -0.30,
-                                right: 0.30,
+                                left: -0.40,
+                                right: 0.40,
                                 lift: 0.0,
                                 head: 0.0,
                                 ttl_ms: 250,
@@ -289,8 +562,8 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                         } else if err.abs() > 0.35 {
                             let s = err.signum();
                             state.send_body_cmd(BodyCommand::SetMotors {
-                                left: -0.36 * s,
-                                right: 0.36 * s,
+                                left: -0.42 * s,
+                                right: 0.42 * s,
                                 lift: 0.0,
                                 head: 0.0,
                                 ttl_ms: 250,
@@ -298,8 +571,8 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                         } else {
                             let turn = (err * 0.65).clamp(-0.22, 0.22);
                             state.send_body_cmd(BodyCommand::SetMotors {
-                                left: (0.40 - turn).clamp(-0.6, 0.6),
-                                right: (0.40 + turn).clamp(-0.6, 0.6),
+                                left: (0.46 - turn).clamp(-0.65, 0.65),
+                                right: (0.46 + turn).clamp(-0.65, 0.65),
                                 lift: 0.0,
                                 head: 0.0,
                                 ttl_ms: 250,
@@ -308,12 +581,11 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                     }
                     None => {
                         if mode == AutonomyMode::ReturningHome {
-                            // Reached charger neighborhood -> transition to visual docking search!
                             state.set_mode(AutonomyMode::VisualDocking).await;
                             dock_stage = DockStage::Searching;
                             dock_stage_since = Instant::now();
                         } else {
-                            state.log("nav", "Arrived at waypoint").await;
+                            state.log("nav", "Arrived at destination").await;
                             state.play_chirp(ChirpPreset::Happy).await;
                             state.set_face(Emotion::Happy, Some("ARRIVED!".to_string()), (0.0, 0.0)).await;
                             state.set_mode(AutonomyMode::Idle).await;
@@ -347,16 +619,15 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                         if vis.charger_detected {
                             dock_stage = DockStage::Approaching;
                             dock_stage_since = Instant::now();
-                            state.log("dock", "Charger locked -> approaching").await;
+                            state.log("dock", format!("Charger locked via {} -> approaching", vis.charger_source)).await;
                         } else if dock_stage_since.elapsed() > Duration::from_secs(18) {
                             state.log("dock", "Dock not found in 360 scan; pausing").await;
                             state.set_mode(AutonomyMode::Idle).await;
                             state.set_face(Emotion::Curious, Some("NO DOCK SEEN".to_string()), (0.0, 0.0)).await;
                         } else {
-                            // Slow 360 degree scan
                             state.send_body_cmd(BodyCommand::SetMotors {
-                                left: -0.26,
-                                right: 0.26,
+                                left: -0.34,
+                                right: 0.34,
                                 lift: 0.0,
                                 head: 0.0,
                                 ttl_ms: 250,
@@ -372,23 +643,22 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                             continue;
                         }
                         dock_stage_since = Instant::now();
-                        let cx = vis.charger_cx_norm; // -1 left .. +1 right
+                        let cx = vis.charger_cx_norm;
                         let close_enough = vis.charger_size_norm >= 0.24
                             || (telem.prox.signal_rate_mcps > 2000 && telem.prox.raw_range_mm < 155);
 
                         if close_enough && cx.abs() < 0.18 {
-                            // Aligned right in front of charger -> spin 180 deg to back in!
                             dock_spin_target_yaw = normalize_angle(pose.yaw_rad + std::f32::consts::PI);
                             dock_stage = DockStage::Spinning180;
                             dock_stage_since = Instant::now();
                             state.log("dock", "Aligned with charger -> turning 180° to reverse in").await;
                             state.set_face(Emotion::Docking, Some("ALIGNING 180".to_string()), (0.0, 0.0)).await;
                         } else {
-                            let steer = (cx * 0.42).clamp(-0.28, 0.28);
-                            let fwd = if cx.abs() > 0.30 { 0.05 } else { 0.28 };
+                            let steer = (cx * 0.45).clamp(-0.30, 0.30);
+                            let fwd = if cx.abs() > 0.30 { 0.10 } else { 0.38 };
                             state.send_body_cmd(BodyCommand::SetMotors {
-                                left: (fwd + steer).clamp(-0.5, 0.5),
-                                right: (fwd - steer).clamp(-0.5, 0.5),
+                                left: (fwd + steer).clamp(-0.55, 0.55),
+                                right: (fwd - steer).clamp(-0.55, 0.55),
                                 lift: 0.0,
                                 head: 0.0,
                                 ttl_ms: 250,
@@ -404,8 +674,8 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                         } else {
                             let s = err.signum();
                             state.send_body_cmd(BodyCommand::SetMotors {
-                                left: -0.34 * s,
-                                right: 0.34 * s,
+                                left: -0.40 * s,
+                                right: 0.40 * s,
                                 lift: 0.0,
                                 head: 0.0,
                                 ttl_ms: 220,
@@ -420,11 +690,10 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                                 state.set_mode(AutonomyMode::Idle).await;
                                 state.set_face(Emotion::Alert, Some("DOCK RETRY".to_string()), (0.0, 0.0)).await;
                             } else {
-                                // Pull forward and re-align
                                 state.log("dock", format!("Docking attempt {} missed contacts; pulling forward to retry", dock_retries)).await;
                                 state.send_body_cmd(BodyCommand::SetMotors {
-                                    left: 0.40,
-                                    right: 0.40,
+                                    left: 0.46,
+                                    right: 0.46,
                                     lift: 0.0,
                                     head: 0.0,
                                     ttl_ms: 700,
@@ -435,8 +704,8 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                             }
                         } else {
                             state.send_body_cmd(BodyCommand::SetMotors {
-                                left: -0.34,
-                                right: -0.34,
+                                left: -0.42,
+                                right: -0.42,
                                 lift: 0.0,
                                 head: 0.0,
                                 ttl_ms: 250,
@@ -455,18 +724,33 @@ async fn run_vlm_curiosity(state: Arc<BrainState>) {
         return;
     }
     match state.ai.describe_scene(&jpeg).await {
-        Ok((caption, emotion, room)) => {
-            state.log("vlm", format!("Curiosity saw: {} (room={:?})", caption, room)).await;
+        Ok(obs) => {
+            state
+                .log(
+                    "vlm",
+                    format!("Saw: {} (room={:?}, objects={:?})", obs.caption, obs.room, obs.objects),
+                )
+                .await;
+            let ts = now_ms();
             {
                 let mut vis = state.vision.write().await;
-                vis.last_vlm_caption = Some(caption.clone());
-                vis.last_vlm_room = room.clone();
+                vis.last_vlm_caption = Some(obs.caption.clone());
+                vis.last_vlm_room = obs.room.clone();
+                vis.last_vlm_objects = obs.objects.clone();
             }
-            if let Some(ref r) = room {
-                state.map.write().await.add_room_annotation(r.clone(), caption.clone(), now_ms());
-                state.save_map().await;
+            {
+                let mut map = state.map.write().await;
+                if let Some(ref r) = obs.room {
+                    map.add_room_annotation(r.clone(), obs.caption.clone(), ts);
+                }
+                for obj in &obs.objects {
+                    map.record_object(obj.clone(), obs.room.clone(), ts);
+                }
             }
-            state.set_face(emotion, Some(caption.chars().take(20).collect()), (0.0, -0.1)).await;
+            state.save_map().await;
+            state
+                .set_face(obs.emotion, Some(obs.caption.chars().take(20).collect()), (0.0, -0.1))
+                .await;
             state.play_chirp(ChirpPreset::Curious).await;
         }
         Err(e) => {

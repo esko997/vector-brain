@@ -206,6 +206,29 @@ pub async fn process_user_prompt(state: Arc<BrainState>, prompt: &str) -> String
         state.set_mode(AutonomyMode::CuriousRoam).await;
         return msg;
     }
+    if lower.contains("scan") && (lower.contains("room") || lower.contains("360") || lower.contains("around")) {
+        let msg = "Scanning the room 360 degrees!".to_string();
+        state.speak_text(&msg, Emotion::Curious).await;
+        state.set_mode(AutonomyMode::Scan360).await;
+        return msg;
+    }
+    if lower.starts_with("go to ") || lower.starts_with("find ") || lower.starts_with("go check ") {
+        let target_q = lower
+            .trim_start_matches("go to ")
+            .trim_start_matches("go check ")
+            .trim_start_matches("find ")
+            .trim_start_matches("the ")
+            .trim();
+        let found = state.map.read().await.lookup_place(target_q);
+        if let Some((label, gx, gy)) = found {
+            let path = state.map.read().await.plan_path_mm(gx, gy);
+            *state.nav_waypoints.write().await = path.into();
+            let msg = format!("Heading over to {}!", label);
+            state.speak_text(&msg, Emotion::Happy).await;
+            state.set_mode(AutonomyMode::Navigating).await;
+            return msg;
+        }
+    }
     if lower.contains("calibrate cliff") || lower.contains("dark floor") {
         state.send_body_cmd(BodyCommand::CalibrateCliffs).await;
         let msg = "Calibrating my cliff sensors for this floor.".to_string();
@@ -219,25 +242,46 @@ pub async fn process_user_prompt(state: Arc<BrainState>, prompt: &str) -> String
             state.play_chirp(ChirpPreset::Curious).await;
             let jpeg = state.latest_jpeg.read().await.1.clone();
             if !jpeg.is_empty() {
-                if let Ok((caption, emotion, room)) = state.ai.describe_scene(&jpeg).await {
-                    if let Some(ref r) = room {
-                        state.map.write().await.add_room_annotation(r.clone(), caption.clone(), crate::state::now_ms());
-                        state.save_map().await;
+                if let Ok(obs) = state.ai.describe_scene(&jpeg).await {
+                    let ts = crate::state::now_ms();
+                    {
+                        let mut map = state.map.write().await;
+                        if let Some(ref r) = obs.room {
+                            map.add_room_annotation(r.clone(), obs.caption.clone(), ts);
+                        }
+                        for obj in &obs.objects {
+                            map.record_object(obj.clone(), obs.room.clone(), ts);
+                        }
                     }
-                    state.log("vlm", format!("Saw: {} (room={:?})", caption, room)).await;
-                    state.speak_text(&caption, emotion).await;
-                    return caption;
+                    state.save_map().await;
+                    state.log("vlm", format!("Saw: {} (room={:?}, objects={:?})", obs.caption, obs.room, obs.objects)).await;
+                    state.speak_text(&obs.caption, obs.emotion).await;
+                    return obs.caption;
                 }
             }
         }
     }
 
-    // Standard Familiar / LLM conversation turn
+    // Standard Familiar / LLM conversation turn — inject live spatial world model when question is spatial!
+    let is_spatial_q = [
+        "where", "room", "map", "house", "big", "size", "dimension", "remember",
+        "saw", "seen", "object", "chair", "table", "kitchen", "living", "dining",
+        "hazard", "cliff", "charger", "around you",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw));
+    let full_prompt = if is_spatial_q {
+        let ctx = state.map.read().await.world_context_prompt();
+        format!("[{}] User asks: {}", ctx, prompt)
+    } else {
+        prompt.to_string()
+    };
+
     state.set_mode(AutonomyMode::Thinking).await;
     state.set_face(Emotion::Thinking, Some("THINKING...".to_string()), (0.2, -0.25)).await;
     state.play_chirp(ChirpPreset::Thinking).await;
 
-    match state.ai.ask(prompt).await {
+    match state.ai.ask(&full_prompt).await {
         Ok(reply) => {
             state.log("vector", reply.text.clone()).await;
             state.speak_text(&reply.text, reply.emotion).await;
