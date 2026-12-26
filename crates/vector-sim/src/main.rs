@@ -4,6 +4,7 @@
 
 mod render;
 mod sim;
+mod train_cnn;
 mod world;
 
 use sim::{run_homing_dock_trial, SimConfig, TrialResult};
@@ -282,8 +283,34 @@ fn write_svg_report(path: &str, world: &World, results: &[TrialResult]) {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+
+    // Optional pure-Rust ChargerCnn trainer: `vector-sim --train-cnn <manifest.json> <out.json>`
+    if let Some(pos) = args.iter().position(|a| a == "--train-cnn") {
+        let manifest = args.get(pos + 1).expect("missing manifest path");
+        let out = args.get(pos + 2).expect("missing output json path");
+        train_cnn::run_train_cnn(manifest, out);
+        return;
+    }
+
+    // Optional CNN model path for --check-jpeg or Monte Carlo sim: `--cnn <charger_cnn.json>`
+    if let Some(w) = args.windows(2).find(|w| w[0] == "--cnn") {
+        let ok = vector_brain::charger_cnn::load_global_charger_cnn(std::path::Path::new(&w[1]));
+        assert!(ok, "failed to load charger CNN from {}", w[1]);
+        println!("Loaded ChargerCnn from {}", w[1]);
+    }
+
     if args.iter().any(|a| a == "--check-jpeg") {
-        for p in args.iter().skip(1).filter(|a| *a != "--check-jpeg") {
+        let mut i = 1;
+        while i < args.len() {
+            if args[i] == "--cnn" {
+                i += 2;
+                continue;
+            }
+            if args[i] == "--check-jpeg" {
+                i += 1;
+                continue;
+            }
+            let p = &args[i];
             let bytes = std::fs::read(p).expect("read jpeg");
             let res = vector_brain::vision::analyze_jpeg(&bytes, 0.0, &[]).expect("decode jpeg");
             println!(
@@ -295,6 +322,7 @@ fn main() {
                 res.charger_size_norm,
                 res.charger_dist_mm
             );
+            i += 1;
         }
         return;
     }

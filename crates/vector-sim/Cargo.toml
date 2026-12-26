@@ -8,3 +8,5 @@ repository.workspace = true
 [dependencies]
 vector-proto = { path = "../vector-proto" }
 vector-brain = { path = "../vector-brain" }
+serde = { workspace = true }
+serde_json = { workspace = true }

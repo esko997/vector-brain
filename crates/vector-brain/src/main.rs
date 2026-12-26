@@ -28,15 +28,18 @@ async fn main() -> Result<()> {
         .init();
 
     let cfg = BrainConfig::load();
+    let cnn_path = cfg.data_dir.join("charger_cnn.json");
+    let cnn_loaded = vector_brain::charger_cnn::load_global_charger_cnn(&cnn_path);
     let bind = cfg.bind.clone();
     let ai = AiBridge::new(cfg.clone())?;
     tracing::info!(
-        "vector-brain starting on {} (familiar={}, llm={}, vlm={}, stt={})",
+        "vector-brain starting on {} (familiar={}, llm={}, vlm={}, stt={}, charger_cnn={})",
         bind,
         cfg.familiar_url.is_some(),
         ai.is_llm_configured(),
         ai.is_vlm_configured(),
         ai.is_stt_configured(),
+        cnn_loaded,
     );
 
     let (mic_tx, mic_rx) = mpsc::channel::<Vec<i16>>(256);

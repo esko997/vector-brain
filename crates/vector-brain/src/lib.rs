@@ -1,5 +1,6 @@
 pub mod audio_util;
 pub mod autonomy;
+pub mod charger_cnn;
 pub mod config;
 pub mod familiar;
 pub mod map;

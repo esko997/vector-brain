@@ -349,6 +349,12 @@ pub fn enhance_low_light_curve(gray: &[u8], w: usize, h: usize) -> Vec<u8> {
     out
 }
 
+/// Decode a JPEG byte slice and downscale to 320x240 `(rgb, gray)` identically to the live pipeline.
+pub fn decode_jpeg_320x240(jpeg: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let img = image::load_from_memory(jpeg).ok()?;
+    Some(downscale_rgb_gray(&img, 320, 240))
+}
+
 /// Analyze a JPEG frame from Vector with optional stationary multi-frame burst stacking ("Night Sight").
 pub fn analyze_jpeg_stacked(
     jpeg: &[u8],
@@ -408,38 +414,57 @@ pub fn analyze_rgb_gray(
         };
     }
 
-    // Priority 2A: Multi-scale Normalized Cross-Correlation (NCC) matched filter on Zero-DCE
-    // enhanced grayscale — mathematically optimal SNR in dim noisy shadows (~4x over blob flood-fill)!
+    // Priority 2: Tiny Pure-Rust CNN Charger Detector (when `<data_dir>/charger_cnn.json` is loaded)
+    // trained on real Vector 2.0 charger icons + hard-mined indoor negatives!
     let enhanced_gray = enhance_low_light_curve(gray, w, h);
-    let (ncc_hit, ncc_cx, ncc_sz, ncc_dist) =
-        detect_charger_ncc(rgb, gray, &enhanced_gray, w, h);
-    if ncc_hit {
-        return VisionResult {
-            charger_detected: true,
-            charger_cx_norm: ncc_cx,
-            charger_size_norm: ncc_sz,
-            charger_dist_mm: ncc_dist,
-            charger_source: "native_chevron",
-            tags,
-            fingerprint,
-            obstacle_rays_mm,
-        };
-    }
+    if let Some((cnn_hit, cnn_cx, cnn_sz, cnn_dist)) =
+        crate::charger_cnn::detect_with_global_cnn(rgb, gray, &enhanced_gray, w, h)
+    {
+        if cnn_hit {
+            return VisionResult {
+                charger_detected: true,
+                charger_cx_norm: cnn_cx,
+                charger_size_norm: cnn_sz,
+                charger_dist_mm: cnn_dist,
+                charger_source: "charger_cnn",
+                tags,
+                fingerprint,
+                obstacle_rays_mm,
+            };
+        }
+    } else {
+        // Priority 2A (when no CNN model is loaded): Multi-scale Normalized Cross-Correlation (NCC)
+        // matched filter on Zero-DCE enhanced grayscale (~4x higher SNR than blob flood-fill in shadows).
+        let (ncc_hit, ncc_cx, ncc_sz, ncc_dist) =
+            detect_charger_ncc(rgb, gray, &enhanced_gray, w, h);
+        if ncc_hit {
+            return VisionResult {
+                charger_detected: true,
+                charger_cx_norm: ncc_cx,
+                charger_size_norm: ncc_sz,
+                charger_dist_mm: ncc_dist,
+                charger_source: "native_chevron",
+                tags,
+                fingerprint,
+                obstacle_rays_mm,
+            };
+        }
 
-    // Priority 2B: Fallback bright-island detector on raw (unboosted) gray for very distant bright icons
-    let (native_hit, native_cx, native_sz, native_dist) =
-        detect_native_charger_marker(rgb, gray, w, h);
-    if native_hit {
-        return VisionResult {
-            charger_detected: true,
-            charger_cx_norm: native_cx,
-            charger_size_norm: native_sz,
-            charger_dist_mm: native_dist,
-            charger_source: "native_chevron",
-            tags,
-            fingerprint,
-            obstacle_rays_mm,
-        };
+        // Priority 2B: Fallback bright-island detector on raw (unboosted) gray for very distant bright icons
+        let (native_hit, native_cx, native_sz, native_dist) =
+            detect_native_charger_marker(rgb, gray, w, h);
+        if native_hit {
+            return VisionResult {
+                charger_detected: true,
+                charger_cx_norm: native_cx,
+                charger_size_norm: native_sz,
+                charger_dist_mm: native_dist,
+                charger_source: "native_chevron",
+                tags,
+                fingerprint,
+                obstacle_rays_mm,
+            };
+        }
     }
 
     // Priority 3: Tag-free saved visual charger keyframe match (works in day & flashlight-lit night, zero stickers!)
@@ -930,7 +955,7 @@ fn detect_charger_ncc(
     };
 
     let focal_px = (w as f32 * 0.5) / (CAM_HFOV_RAD * 0.5).tan();
-    let scales = [16usize, 20, 25, 30, 36, 44, 54, 66];
+    let scales = [16usize, 20, 25, 30, 36, 44, 54, 68, 86, 108];
     let mut best_score = 0.0f32;
     let mut best_cx = 0.0f32;
     let mut best_sz = 0.0f32;
@@ -976,7 +1001,7 @@ fn detect_charger_ncc(
                 let mut ry0 = cy0;
                 let mut rs = s;
                 let s_delta = (s / 14).max(2);
-                let fine_scales = [s.saturating_sub(s_delta).max(14), s, (s + s_delta).min(74)];
+                let fine_scales = [s.saturating_sub(s_delta).max(14), s, (s + s_delta).min(120)];
                 for &fs in &fine_scales {
                     if fs + 8 >= w || y_min + fs >= y_max_lim {
                         continue;
@@ -1210,8 +1235,8 @@ fn detect_native_charger_marker(rgb: &[u8], gray: &[u8], w: usize, h: usize) -> 
             let iw = max_x - min_x + 1;
             let ih = max_y - min_y + 1;
             // At 320x240 (112deg HFOV, fx=108px), the ~30mm white charger icon is ~5px wide at 65cm
-            // and ~26px wide at 13cm — allow 5..=92px so Vector locks onto his dock from across the room!
-            if iw < 5 || ih < 5 || iw > 92 || ih > 92 {
+            // and ~100px wide at 10cm — allow 5..=126px so Vector locks onto his dock from across the room to nose-in!
+            if iw < 5 || ih < 5 || iw > 126 || ih > 126 {
                 continue;
             }
             let aspect = iw as f32 / ih as f32;
