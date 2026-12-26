@@ -74,7 +74,8 @@ input[type="range"] { flex: 1; accent-color: var(--accent); }
   </h1>
   <div class="btn-row">
     <button id="flBtn" onclick="cycleFlashlight()">Light: auto</button>
-    <button onclick="calibrateCliffs()">Calibrate Dark Floor</button>
+    <button onclick="calibrateCliffs('air')" title="Step 1: Hold Vector in mid-air and click">1. Calib Air</button>
+    <button onclick="calibrateCliffs('dark_floor')" title="Step 2: Place Vector on darkest rug/floor and click">2. Calib Dark Floor</button>
     <button onclick="clearHazards()">Clear Hazards</button>
     <a class="btn" href="/api/apriltags.html" target="_blank">AprilTags (Opt)</a>
     <button id="quietBtn" onclick="toggleQuiet()">Quiet Hours</button>
@@ -113,13 +114,21 @@ input[type="range"] { flex: 1; accent-color: var(--accent); }
 
   <!-- Center Column: 2D Floorplan & Autonomy -->
   <section class="card">
-    <h2><span>2D World Model (click to navigate)</span><span id="dimBadge" class="pill">0.0 × 0.0 m</span></h2>
+    <h2>
+      <span id="mapHeading">2D World Model (click to navigate)</span>
+      <span id="dimBadge" class="pill">0.0 × 0.0 m</span>
+    </h2>
     <canvas id="mapCanvas" width="400" height="400"></canvas>
-    <div id="worldBadge" style="font-size:11px;color:var(--muted);display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap">
+    <div id="worldBadge" style="font-size:11px;color:var(--muted);display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;align-items:center">
       <span>Keyframes: <b id="wfKf">0</b></span>
       <span>Objects: <b id="wfObj">0</b></span>
       <span>Hazards: <b id="wfHaz">0</b></span>
+      <span>Barriers: <b id="wfBar">0</b></span>
       <span>Dock Mem: <b id="wfDock">0</b></span>
+      <span style="display:flex;gap:5px">
+        <button id="drawKeepoutBtn" style="padding:3px 7px;font-size:11px" onclick="toggleDrawKeepout()">Draw No-Go Wall</button>
+        <button style="padding:3px 7px;font-size:11px" onclick="clearKeepouts()">Clear Walls</button>
+      </span>
     </div>
 
     <h2><span>Autonomy Modes</span></h2>
@@ -184,6 +193,9 @@ input[type="range"] { flex: 1; accent-color: var(--accent); }
 let holdTimer = null;
 let lastMap = null;
 let latestVision = null;
+let drawKeepoutMode = false;
+let keepoutDragStart = null;
+let keepoutDragCur = null;
 
 async function postJson(url, body) {
   const r = await fetch(url, { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body) });
@@ -217,8 +229,18 @@ function emote(emotion, chirp) {
   if (chirp) postJson('/api/command', { type: 'play_chirp', preset: chirp });
 }
 function setMode(mode) { postJson('/api/mode', { mode }); }
-function calibrateCliffs() { postJson('/api/calibrate-cliffs', {}); }
+function calibrateCliffs(stage='dark_floor') { postJson('/api/calibrate-cliffs', { stage }); }
 function clearHazards() { postJson('/api/hazards/clear', {}).then(pollMap); }
+function clearKeepouts() { postJson('/api/keepouts/clear', {}).then(pollMap); }
+function toggleDrawKeepout() {
+  drawKeepoutMode = !drawKeepoutMode;
+  keepoutDragStart = null;
+  keepoutDragCur = null;
+  document.getElementById('drawKeepoutBtn').classList.toggle('active', drawKeepoutMode);
+  document.getElementById('mapHeading').textContent = drawKeepoutMode
+    ? '2D World Model (DRAG to draw virtual cliff/stair wall)'
+    : '2D World Model (click to navigate)';
+}
 async function cycleFlashlight() {
   const res = await postJson('/api/flashlight', { cycle: true });
   if (res.policy) document.getElementById('flBtn').textContent = 'Light: ' + res.policy;
@@ -266,14 +288,44 @@ function updateKeyDrive() {
   else driveHold(Math.max(-0.7, Math.min(0.7, l)), Math.max(-0.7, Math.min(0.7, r)));
 }
 
-// Click on 2D floorplan -> navigate there!
-document.getElementById('mapCanvas').addEventListener('click', (e) => {
-  if (!lastMap) return;
+function canvasEventToWorld(e) {
   const rect = e.target.getBoundingClientRect();
   const nx = (e.clientX - rect.left) / rect.width;
   const ny = (e.clientY - rect.top) / rect.height;
-  const gx = (nx * lastMap.width_cells - lastMap.width_cells / 2) * lastMap.cell_mm;
-  const gy = ((1 - ny) * lastMap.height_cells - lastMap.height_cells / 2) * lastMap.cell_mm;
+  const wx = (nx * lastMap.width_cells - lastMap.width_cells / 2) * lastMap.cell_mm;
+  const wy = ((1 - ny) * lastMap.height_cells - lastMap.height_cells / 2) * lastMap.cell_mm;
+  return [wx, wy];
+}
+
+// Click on 2D floorplan -> navigate there! (Or click-drag in Draw No-Go Wall mode to add virtual cliff barrier)
+const mapCanvasEl = document.getElementById('mapCanvas');
+mapCanvasEl.addEventListener('pointerdown', (e) => {
+  if (!lastMap || !drawKeepoutMode) return;
+  keepoutDragStart = canvasEventToWorld(e);
+  keepoutDragCur = keepoutDragStart;
+});
+mapCanvasEl.addEventListener('pointermove', (e) => {
+  if (!lastMap || !drawKeepoutMode || !keepoutDragStart) return;
+  keepoutDragCur = canvasEventToWorld(e);
+  drawMap(lastMap);
+});
+mapCanvasEl.addEventListener('pointerup', (e) => {
+  if (!lastMap || !drawKeepoutMode || !keepoutDragStart) return;
+  const end = canvasEventToWorld(e);
+  const dx = end[0] - keepoutDragStart[0], dy = end[1] - keepoutDragStart[1];
+  if (Math.hypot(dx, dy) >= 60) {
+    postJson('/api/keepouts', {
+      x1_mm: keepoutDragStart[0], y1_mm: keepoutDragStart[1],
+      x2_mm: end[0], y2_mm: end[1],
+      label: 'Stairs / Cliff', margin_mm: 150
+    }).then(pollMap);
+  }
+  keepoutDragStart = null;
+  keepoutDragCur = null;
+});
+mapCanvasEl.addEventListener('click', (e) => {
+  if (!lastMap || drawKeepoutMode) return;
+  const [gx, gy] = canvasEventToWorld(e);
   postJson('/api/goto', { x_mm: gx, y_mm: gy });
 });
 
@@ -365,6 +417,37 @@ function drawMap(m) {
     ctx.beginPath(); ctx.moveTo(hx-3, hy-3); ctx.lineTo(hx+3, hy+3); ctx.moveTo(hx+3, hy-3); ctx.lineTo(hx-3, hy+3); ctx.stroke();
   }
 
+  // Virtual cliff / stair no-go barrier lines (crimson dashed + margin glow)
+  for (const kl of (m.keepout_lines || [])) {
+    const [x1, y1] = toPx(kl.x1_mm, kl.y1_mm);
+    const [x2, y2] = toPx(kl.x2_mm, kl.y2_mm);
+    const mPx = Math.max(4, (kl.margin_mm / m.cell_mm) * sx);
+    ctx.save();
+    ctx.strokeStyle = 'rgba(255, 71, 87, 0.22)';
+    ctx.lineWidth = mPx * 2;
+    ctx.lineCap = 'round';
+    ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
+    ctx.strokeStyle = kl.auto_learned ? '#ffb020' : '#ff4757';
+    ctx.lineWidth = 2.5;
+    ctx.setLineDash([6, 4]);
+    ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = '#ffd0d6';
+    ctx.font = 'bold 10px sans-serif';
+    ctx.fillText(kl.label || 'No-Go', (x1 + x2) / 2 + 4, (y1 + y2) / 2 - 4);
+    ctx.restore();
+  }
+  if (keepoutDragStart && keepoutDragCur) {
+    const [x1, y1] = toPx(keepoutDragStart[0], keepoutDragStart[1]);
+    const [x2, y2] = toPx(keepoutDragCur[0], keepoutDragCur[1]);
+    ctx.save();
+    ctx.strokeStyle = '#ff4757';
+    ctx.lineWidth = 3;
+    ctx.setLineDash([5, 4]);
+    ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
+    ctx.restore();
+  }
+
   // Remembered semantic objects (amber dots + labels)
   for (const o of (m.objects || [])) {
     const [ox, oy] = toPx(o.x_mm, o.y_mm);
@@ -413,6 +496,7 @@ function drawMap(m) {
   document.getElementById('wfKf').textContent = (m.keyframes || []).length;
   document.getElementById('wfObj').textContent = (m.objects || []).length;
   document.getElementById('wfHaz').textContent = (m.hazards || []).length;
+  document.getElementById('wfBar').textContent = (m.keepout_lines || []).length;
   document.getElementById('wfDock').textContent = m.charger_templates || 0;
 }
 

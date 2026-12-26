@@ -63,6 +63,24 @@ pub struct HazardZone {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KeepOutLine {
+    pub id: u32,
+    pub label: String,
+    pub x1_mm: f32,
+    pub y1_mm: f32,
+    pub x2_mm: f32,
+    pub y2_mm: f32,
+    #[serde(default = "default_keepout_margin")]
+    pub margin_mm: f32,
+    #[serde(default)]
+    pub auto_learned: bool,
+}
+
+fn default_keepout_margin() -> f32 {
+    150.0
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VisualKeyframe {
     pub id: u32,
     pub x_mm: f32,
@@ -97,6 +115,7 @@ pub struct MapSummary {
     pub rooms: Vec<RoomAnnotation>,
     pub objects: Vec<RememberedObject>,
     pub hazards: Vec<HazardZone>,
+    pub keepout_lines: Vec<KeepOutLine>,
     pub keyframes: Vec<KeyframeSummary>,
     pub charger_templates: usize,
     pub active_frontier: Option<(f32, f32)>,
@@ -117,6 +136,10 @@ pub struct SpatialMap {
     pub objects: Vec<RememberedObject>,
     #[serde(default)]
     pub hazards: Vec<HazardZone>,
+    #[serde(default)]
+    pub keepout_lines: Vec<KeepOutLine>,
+    #[serde(default)]
+    next_keepout_id: u32,
     #[serde(default)]
     pub visual_keyframes: Vec<VisualKeyframe>,
     #[serde(default)]
@@ -141,6 +164,8 @@ impl Default for SpatialMap {
             rooms: Vec::new(),
             objects: Vec::new(),
             hazards: Vec::new(),
+            keepout_lines: Vec::new(),
+            next_keepout_id: 1,
             visual_keyframes: Vec::new(),
             charger_keyframes: Vec::new(),
             next_kf_id: 1,
@@ -158,6 +183,9 @@ impl SpatialMap {
                 if m.grid.len() == GRID_W * GRID_H {
                     if m.next_kf_id == 0 {
                         m.next_kf_id = m.visual_keyframes.iter().map(|k| k.id).max().unwrap_or(0) + 1;
+                    }
+                    if m.next_keepout_id == 0 {
+                        m.next_keepout_id = m.keepout_lines.iter().map(|l| l.id).max().unwrap_or(0) + 1;
                     }
                     m.last_enc = None;
                     m.last_ts_ms = None;
@@ -419,12 +447,79 @@ impl SpatialMap {
         });
     }
 
+    pub fn add_keepout_line(
+        &mut self,
+        label: String,
+        x1_mm: f32,
+        y1_mm: f32,
+        x2_mm: f32,
+        y2_mm: f32,
+        margin_mm: f32,
+        auto_learned: bool,
+    ) -> KeepOutLine {
+        let id = self.next_keepout_id.max(1);
+        self.next_keepout_id = id + 1;
+        let line = KeepOutLine {
+            id,
+            label,
+            x1_mm,
+            y1_mm,
+            x2_mm,
+            y2_mm,
+            margin_mm: margin_mm.clamp(80.0, 450.0),
+            auto_learned,
+        };
+        if self.keepout_lines.len() >= 48 {
+            if let Some(pos) = self.keepout_lines.iter().position(|l| l.auto_learned) {
+                self.keepout_lines.remove(pos);
+            } else {
+                self.keepout_lines.remove(0);
+            }
+        }
+        self.keepout_lines.push(line.clone());
+        line
+    }
+
+    /// Automatically stamp a perpendicular virtual cliff boundary line in front of Vector
+    /// when a confirmed multi-sensor stair/ledge edge is encountered.
+    pub fn stamp_cliff_barrier_ahead(&mut self, forward_offset_mm: f32, half_width_mm: f32) -> KeepOutLine {
+        let cx = self.pose.x_mm + forward_offset_mm * self.pose.yaw_rad.cos();
+        let cy = self.pose.y_mm + forward_offset_mm * self.pose.yaw_rad.sin();
+        // Skip duplicating if an existing keep-out line is already right here
+        if let Some(existing) = self
+            .keepout_lines
+            .iter()
+            .find(|l| dist_point_to_segment(cx, cy, l.x1_mm, l.y1_mm, l.x2_mm, l.y2_mm) < 140.0)
+            .cloned()
+        {
+            return existing;
+        }
+        let perp_x = -self.pose.yaw_rad.sin();
+        let perp_y = self.pose.yaw_rad.cos();
+        self.add_keepout_line(
+            "Cliff Edge".to_string(),
+            cx - perp_x * half_width_mm,
+            cy - perp_y * half_width_mm,
+            cx + perp_x * half_width_mm,
+            cy + perp_y * half_width_mm,
+            150.0,
+            true,
+        )
+    }
+
+    pub fn is_near_keepout_line(&self, x_mm: f32, y_mm: f32) -> bool {
+        self.keepout_lines
+            .iter()
+            .any(|l| dist_point_to_segment(x_mm, y_mm, l.x1_mm, l.y1_mm, l.x2_mm, l.y2_mm) <= l.margin_mm)
+    }
+
     pub fn is_in_hazard(&self, x_mm: f32, y_mm: f32) -> bool {
-        self.hazards.iter().any(|h| {
-            let dx = x_mm - h.x_mm;
-            let dy = y_mm - h.y_mm;
-            (dx * dx + dy * dy) < (h.radius_mm * h.radius_mm)
-        })
+        self.is_near_keepout_line(x_mm, y_mm)
+            || self.hazards.iter().any(|h| {
+                let dx = x_mm - h.x_mm;
+                let dy = y_mm - h.y_mm;
+                (dx * dx + dy * dy) < (h.radius_mm * h.radius_mm)
+            })
     }
 
     /// Optional AprilTag relocalization (if user places any temporary tags).
@@ -635,7 +730,7 @@ impl SpatialMap {
     pub fn world_context_prompt(&self) -> String {
         let s = self.summary();
         let mut out = format!(
-            "Vector's live spatial memory: pose=({:.2}m, {:.2}m, {:.0}deg), mapped area={:.1}m^2 ({:.1}m x {:.1}m), {} visual keyframes, {} hazards.",
+            "Vector's live spatial memory: pose=({:.2}m, {:.2}m, {:.0}deg), mapped area={:.1}m^2 ({:.1}m x {:.1}m), {} visual keyframes, {} hazards, {} no-go barriers.",
             s.pose.x_mm / 1000.0,
             s.pose.y_mm / 1000.0,
             s.pose.yaw_rad.to_degrees(),
@@ -644,6 +739,7 @@ impl SpatialMap {
             s.bounding_height_m,
             s.keyframes.len(),
             s.hazards.len(),
+            s.keepout_lines.len(),
         );
         if !s.rooms.is_empty() {
             let rooms: Vec<String> = s
@@ -684,8 +780,9 @@ impl SpatialMap {
             return vec![(goal_x_mm, goal_y_mm)];
         }
 
-        // Precompute hazard cell penalty mask for fast O(1) lookup inside A*
+        // Precompute hazard cell penalty mask & virtual no-go wall blocks for O(1) lookup inside A*
         let mut hazard_cost = vec![0i32; GRID_W * GRID_H];
+        let mut keepout_blocked = vec![false; GRID_W * GRID_H];
         for h in &self.hazards {
             if let Some((hcx, hcy)) = Self::world_to_cell(h.x_mm, h.y_mm) {
                 let r_cells = (h.radius_mm / CELL_MM).ceil() as isize;
@@ -698,6 +795,27 @@ impl SpatialMap {
                                 hazard_cost[ny as usize * GRID_W + nx as usize] += 140;
                             }
                         }
+                    }
+                }
+            }
+        }
+        for line in &self.keepout_lines {
+            let min_x = line.x1_mm.min(line.x2_mm) - line.margin_mm;
+            let max_x = line.x1_mm.max(line.x2_mm) + line.margin_mm;
+            let min_y = line.y1_mm.min(line.y2_mm) - line.margin_mm;
+            let max_y = line.y1_mm.max(line.y2_mm) + line.margin_mm;
+            let cx0 = ((min_x / CELL_MM).floor() as isize + (GRID_W as isize / 2)).clamp(0, GRID_W as isize - 1) as usize;
+            let cx1 = ((max_x / CELL_MM).ceil() as isize + (GRID_W as isize / 2)).clamp(0, GRID_W as isize - 1) as usize;
+            let cy0 = ((min_y / CELL_MM).floor() as isize + (GRID_H as isize / 2)).clamp(0, GRID_H as isize - 1) as usize;
+            let cy1 = ((max_y / CELL_MM).ceil() as isize + (GRID_H as isize / 2)).clamp(0, GRID_H as isize - 1) as usize;
+            for cy in cy0..=cy1 {
+                for cx in cx0..=cx1 {
+                    let (wx, wy) = Self::cell_to_world(cx, cy);
+                    let d = dist_point_to_segment(wx, wy, line.x1_mm, line.y1_mm, line.x2_mm, line.y2_mm);
+                    if d <= line.margin_mm {
+                        keepout_blocked[cy * GRID_W + cx] = true;
+                    } else if d <= line.margin_mm + 90.0 {
+                        hazard_cost[cy * GRID_W + cx] += 180;
                     }
                 }
             }
@@ -783,7 +901,7 @@ impl SpatialMap {
                 let nxu = nx as usize;
                 let nyu = ny as usize;
                 let n_idx = nyu * GRID_W + nxu;
-                if n_idx != g_idx && self.grid[n_idx] > 20 {
+                if n_idx != g_idx && (self.grid[n_idx] > 20 || keepout_blocked[n_idx]) {
                     continue;
                 }
                 let extra = (if self.grid[n_idx] >= 0 { 4 } else { 0 }) + hazard_cost[n_idx];
@@ -864,6 +982,7 @@ impl SpatialMap {
             rooms: self.rooms.clone(),
             objects: self.objects.clone(),
             hazards: self.hazards.clone(),
+            keepout_lines: self.keepout_lines.clone(),
             keyframes,
             charger_templates: self.charger_keyframes.len(),
             active_frontier: self.active_frontier,
@@ -876,6 +995,19 @@ fn heur(x0: usize, y0: usize, x1: usize, y1: usize) -> i32 {
     let dx = (x0 as isize - x1 as isize).abs() as i32;
     let dy = (y0 as isize - y1 as isize).abs() as i32;
     10 * (dx + dy)
+}
+
+pub fn dist_point_to_segment(px: f32, py: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
+    let vx = x2 - x1;
+    let vy = y2 - y1;
+    let len2 = vx * vx + vy * vy;
+    if len2 < 1e-4 {
+        return (px - x1).hypot(py - y1);
+    }
+    let t = (((px - x1) * vx + (py - y1) * vy) / len2).clamp(0.0, 1.0);
+    let proj_x = x1 + t * vx;
+    let proj_y = y1 + t * vy;
+    (px - proj_x).hypot(py - proj_y)
 }
 
 pub fn normalize_angle(mut a: f32) -> f32 {
@@ -958,5 +1090,18 @@ mod tests {
         let m = map.process_visual_keyframe(&fp, 440, 16_000, false);
         assert!(m.is_some(), "expected tag-free visual relocalization match");
         assert!(map.pose.x_mm < 160.0, "expected pose correction toward 0, got {}", map.pose.x_mm);
+    }
+
+    #[test]
+    fn astar_routes_around_virtual_cliff_keepout_barrier() {
+        let mut map = SpatialMap::default();
+        // Place a virtual stair/cliff barrier across x = 200mm from y = -280..+280mm
+        map.add_keepout_line("Stairs".to_string(), 200.0, -280.0, 200.0, 280.0, 120.0, false);
+        let path = map.plan_path_mm(520.0, 0.0);
+        assert!(!path.is_empty());
+        for &(px, py) in &path {
+            let d = dist_point_to_segment(px, py, 200.0, -280.0, 200.0, 280.0);
+            assert!(d > 110.0, "path violated virtual cliff keep-out barrier at ({}, {}): d={}", px, py, d);
+        }
     }
 }

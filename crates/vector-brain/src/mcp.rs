@@ -2,7 +2,9 @@ use crate::state::{AutonomyMode, BrainState, FlashlightPolicy};
 use base64::Engine;
 use serde_json::{json, Value};
 use std::sync::Arc;
-use vector_proto::{BodyCommand, ChirpPreset, Emotion, FaceState, FlashlightMode};
+use vector_proto::{
+    BodyCommand, ChirpPreset, CliffCalibStage, Emotion, FaceState, FlashlightMode,
+};
 
 pub fn tools_list() -> Value {
     json!({
@@ -60,7 +62,7 @@ pub fn tools_list() -> Value {
             },
             {
                 "name": "vector_set_mode",
-                "description": "Switch Vector's autonomy mode: idle, curious_roam, returning_home, visual_docking, quiet_sleep, or calibrate_cliffs.",
+                "description": "Switch Vector's autonomy mode: idle, curious_roam, scan_360, returning_home, visual_docking, quiet_sleep, calibrate_air, or calibrate_dark_floor.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -112,6 +114,24 @@ pub fn tools_list() -> Value {
                         "policy": { "type": "string", "enum": ["auto", "visor", "full_white", "off"] }
                     },
                     "required": ["policy"]
+                }
+            },
+            {
+                "name": "vector_keepout",
+                "description": "Manage permanent map-level virtual cliff/stair no-go barrier lines (action: list, add, clear).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "action": { "type": "string", "enum": ["list", "add", "clear"] },
+                        "label": { "type": "string" },
+                        "x1_mm": { "type": "number" },
+                        "y1_mm": { "type": "number" },
+                        "x2_mm": { "type": "number" },
+                        "y2_mm": { "type": "number" },
+                        "margin_mm": { "type": "number" },
+                        "id": { "type": "integer" }
+                    },
+                    "required": ["action"]
                 }
             }
         ]
@@ -215,9 +235,21 @@ async fn call_tool(state: Arc<BrainState>, name: &str, args: Value) -> Value {
         }
         "vector_set_mode" => {
             let m = args["mode"].as_str().unwrap_or("idle");
-            if m == "calibrate_cliffs" {
-                state.send_body_cmd(BodyCommand::CalibrateCliffs).await;
-                return json!({ "content": [{ "type": "text", "text": "Cliff calibration triggered" }] });
+            if m == "calibrate_air" {
+                state
+                    .send_body_cmd(BodyCommand::CalibrateCliffsStage {
+                        stage: CliffCalibStage::Air,
+                    })
+                    .await;
+                return json!({ "content": [{ "type": "text", "text": "Two-point cliff calibration (AIR) triggered" }] });
+            }
+            if m == "calibrate_cliffs" || m == "calibrate_dark_floor" {
+                state
+                    .send_body_cmd(BodyCommand::CalibrateCliffsStage {
+                        stage: CliffCalibStage::DarkFloor,
+                    })
+                    .await;
+                return json!({ "content": [{ "type": "text", "text": "Two-point cliff calibration (DARK_FLOOR) triggered" }] });
             }
             let mode = match m {
                 "curious_roam" | "roam" => AutonomyMode::CuriousRoam,
@@ -302,6 +334,43 @@ async fn call_tool(state: Arc<BrainState>, name: &str, args: Value) -> Value {
                 state.send_body_cmd(BodyCommand::SetFlashlight { mode: m }).await;
             }
             json!({ "content": [{ "type": "text", "text": format!("Flashlight policy set to {:?}", policy) }] })
+        }
+        "vector_keepout" => {
+            let action = args["action"].as_str().unwrap_or("list");
+            match action {
+                "add" => {
+                    let x1 = args["x1_mm"].as_f64().unwrap_or(0.0) as f32;
+                    let y1 = args["y1_mm"].as_f64().unwrap_or(0.0) as f32;
+                    let x2 = args["x2_mm"].as_f64().unwrap_or(0.0) as f32;
+                    let y2 = args["y2_mm"].as_f64().unwrap_or(0.0) as f32;
+                    let margin = args["margin_mm"].as_f64().unwrap_or(150.0) as f32;
+                    let label = args["label"].as_str().unwrap_or("No-Go Cliff").to_string();
+                    let line = state
+                        .map
+                        .write()
+                        .await
+                        .add_keepout_line(label, x1, y1, x2, y2, margin, false);
+                    state.save_map().await;
+                    json!({ "content": [{ "type": "text", "text": serde_json::to_string_pretty(&line).unwrap_or_default() }] })
+                }
+                "clear" => {
+                    let id = args["id"].as_u64().map(|v| v as u32);
+                    {
+                        let mut map = state.map.write().await;
+                        if let Some(tid) = id {
+                            map.keepout_lines.retain(|l| l.id != tid);
+                        } else {
+                            map.keepout_lines.clear();
+                        }
+                    }
+                    state.save_map().await;
+                    json!({ "content": [{ "type": "text", "text": "Cleared virtual no-go barrier(s)" }] })
+                }
+                _ => {
+                    let lines = state.map.read().await.keepout_lines.clone();
+                    json!({ "content": [{ "type": "text", "text": serde_json::to_string_pretty(&lines).unwrap_or_default() }] })
+                }
+            }
         }
         _ => json!({ "isError": true, "content": [{ "type": "text", "text": format!("Unknown tool: {}", name) }] }),
     }

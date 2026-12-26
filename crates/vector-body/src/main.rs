@@ -243,14 +243,34 @@ fn run_daemon(esn: &str, hw: u32, brain_url: &str, cam_fps: u8) -> Result<()> {
                     }
                     BodyCommand::CalibrateCliffs => {
                         let snap = spine.snapshot();
-                        let (thresholds, baseline) = guardian.calibrate_cliffs(snap.cliffs);
+                        let (thresholds, baseline, air_baseline) = guardian.calibrate_cliffs_stage(
+                            vector_proto::CliffCalibStage::DarkFloor,
+                            snap.cliffs,
+                        );
                         eprintln!(
-                            "[body] Cliffs calibrated: baseline={:?} thresholds={:?}",
-                            baseline, thresholds
+                            "[body] Cliffs calibrated (dark_floor): baseline={:?} air={:?} thresholds={:?}",
+                            baseline, air_baseline, thresholds
                         );
                         link.send(OutboundFrame::Event(BodyEvent::CliffCalibrated {
                             thresholds,
                             baseline,
+                            air_baseline,
+                            stage: Some(vector_proto::CliffCalibStage::DarkFloor),
+                        }));
+                    }
+                    BodyCommand::CalibrateCliffsStage { stage } => {
+                        let snap = spine.snapshot();
+                        let (thresholds, baseline, air_baseline) =
+                            guardian.calibrate_cliffs_stage(stage, snap.cliffs);
+                        eprintln!(
+                            "[body] Cliffs calibrated ({:?}): baseline={:?} air={:?} thresholds={:?}",
+                            stage, baseline, air_baseline, thresholds
+                        );
+                        link.send(OutboundFrame::Event(BodyEvent::CliffCalibrated {
+                            thresholds,
+                            baseline,
+                            air_baseline,
+                            stage: Some(stage),
                         }));
                     }
                     BodyCommand::SetSafetyConfig {
@@ -362,6 +382,7 @@ fn run_daemon(esn: &str, hw: u32, brain_url: &str, cam_fps: u8) -> Result<()> {
                     cam_luma: cam.latest_luma(),
                     flashlight,
                     cliff_mask: guardian.cliff_mask,
+                    cliff_gray_mask: guardian.cliff_gray_mask,
                 };
                 link.send(OutboundFrame::Event(BodyEvent::Telemetry(telem)));
                 last_telem = tick_start;

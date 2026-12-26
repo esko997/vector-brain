@@ -12,7 +12,9 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use tokio::sync::mpsc;
-use vector_proto::{frame_tag, BodyCommand, BodyEvent, ChirpPreset, Emotion, FlashlightMode};
+use vector_proto::{
+    frame_tag, BodyCommand, BodyEvent, ChirpPreset, CliffCalibStage, Emotion, FlashlightMode,
+};
 
 const COCKPIT_HTML: &str = include_str!("cockpit.html");
 
@@ -33,6 +35,8 @@ pub fn router(state: Arc<BrainState>) -> Router {
         .route("/api/notify", post(api_notify))
         .route("/api/calibrate-cliffs", post(api_calibrate_cliffs))
         .route("/api/hazards/clear", post(api_clear_hazards))
+        .route("/api/keepouts", post(api_add_keepout))
+        .route("/api/keepouts/clear", post(api_clear_keepouts))
         .route("/api/flashlight", post(api_flashlight))
         .route("/api/quiet", post(api_quiet))
         .route("/api/apriltags.html", get(api_apriltags_html))
@@ -208,16 +212,88 @@ async fn api_notify(
     Json(json!({ "ok": true }))
 }
 
-async fn api_calibrate_cliffs(State(state): State<Arc<BrainState>>) -> Json<Value> {
-    let ok = state.send_body_cmd(BodyCommand::CalibrateCliffs).await;
-    state.log("safety", "Requested dark-floor cliff calibration").await;
-    Json(json!({ "ok": ok }))
+async fn api_calibrate_cliffs(
+    State(state): State<Arc<BrainState>>,
+    body: Option<Json<Value>>,
+) -> Json<Value> {
+    let stage = match body
+        .as_ref()
+        .and_then(|b| b["stage"].as_str())
+        .unwrap_or("dark_floor")
+    {
+        "air" => CliffCalibStage::Air,
+        _ => CliffCalibStage::DarkFloor,
+    };
+    let ok = state
+        .send_body_cmd(BodyCommand::CalibrateCliffsStage { stage })
+        .await;
+    state
+        .log(
+            "safety",
+            format!("Requested two-point cliff calibration ({:?})", stage),
+        )
+        .await;
+    Json(json!({ "ok": ok, "stage": stage }))
 }
 
 async fn api_clear_hazards(State(state): State<Arc<BrainState>>) -> Json<Value> {
     state.map.write().await.hazards.clear();
     state.save_map().await;
     state.log("map", "Cleared saved hazard keep-out zones").await;
+    Json(json!({ "ok": true }))
+}
+
+async fn api_add_keepout(
+    State(state): State<Arc<BrainState>>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    let x1 = body["x1_mm"].as_f64().unwrap_or(0.0) as f32;
+    let y1 = body["y1_mm"].as_f64().unwrap_or(0.0) as f32;
+    let x2 = body["x2_mm"].as_f64().unwrap_or(0.0) as f32;
+    let y2 = body["y2_mm"].as_f64().unwrap_or(0.0) as f32;
+    let margin = body["margin_mm"].as_f64().unwrap_or(150.0) as f32;
+    let label = body["label"].as_str().unwrap_or("No-Go Cliff").to_string();
+    let line = state
+        .map
+        .write()
+        .await
+        .add_keepout_line(label, x1, y1, x2, y2, margin, false);
+    state.save_map().await;
+    state
+        .log(
+            "map",
+            format!(
+                "Added virtual no-go barrier #{} '{}' ({:.0},{:.0})->({:.0},{:.0})mm",
+                line.id, line.label, line.x1_mm, line.y1_mm, line.x2_mm, line.y2_mm
+            ),
+        )
+        .await;
+    Json(json!({ "ok": true, "keepout": line }))
+}
+
+async fn api_clear_keepouts(
+    State(state): State<Arc<BrainState>>,
+    body: Option<Json<Value>>,
+) -> Json<Value> {
+    let id = body.as_ref().and_then(|b| b["id"].as_u64()).map(|v| v as u32);
+    {
+        let mut map = state.map.write().await;
+        if let Some(target_id) = id {
+            map.keepout_lines.retain(|l| l.id != target_id);
+        } else {
+            map.keepout_lines.clear();
+        }
+    }
+    state.save_map().await;
+    state
+        .log(
+            "map",
+            match id {
+                Some(i) => format!("Removed virtual no-go barrier #{}", i),
+                None => "Cleared all virtual no-go barriers".to_string(),
+            },
+        )
+        .await;
     Json(json!({ "ok": true }))
 }
 
@@ -425,13 +501,15 @@ async fn handle_body_event(state: &Arc<BrainState>, ev: BodyEvent) {
         BodyEvent::CliffCalibrated {
             thresholds,
             baseline,
+            air_baseline,
+            stage,
         } => {
             state
                 .log(
                     "safety",
                     format!(
-                        "Cliff calibration saved! baseline={:?} thresholds={:?}",
-                        baseline, thresholds
+                        "Cliff calibration ({:?}) saved! air={:?} floor={:?} thresholds={:?}",
+                        stage, air_baseline, baseline, thresholds
                     ),
                 )
                 .await;

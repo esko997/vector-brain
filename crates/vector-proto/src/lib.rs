@@ -110,6 +110,15 @@ pub enum FlashlightMode {
     FullWhite,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CliffCalibStage {
+    /// Vector held in mid-air (open drop-off baseline)
+    Air,
+    /// Vector placed on darkest floor/rug surface
+    DarkFloor,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct TelemetryFrame {
     pub seq: u32,
@@ -137,6 +146,9 @@ pub struct TelemetryFrame {
     /// Bitmask of currently tripped cliffs: bit0=FL, bit1=FR, bit2=BL, bit3=BR
     #[serde(default)]
     pub cliff_mask: u8,
+    /// Bitmask of sensors in the uncertain gray zone [thresh..thresh+38] for single-sensor creep-and-verify
+    #[serde(default)]
+    pub cliff_gray_mask: u8,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -160,6 +172,10 @@ pub enum BodyEvent {
     CliffCalibrated {
         thresholds: [u16; 4],
         baseline: [u16; 4],
+        #[serde(default)]
+        air_baseline: [u16; 4],
+        #[serde(default)]
+        stage: Option<CliffCalibStage>,
     },
     SafetyEvent {
         trip: SafetyTrip,
@@ -190,8 +206,12 @@ pub enum BodyCommand {
     },
     /// Cancel any queued/playing TTS audio
     ClearAudio,
-    /// Calibrate cliff thresholds from current floor readings
+    /// Calibrate cliff thresholds from current dark floor readings (legacy single-step)
     CalibrateCliffs,
+    /// Guided two-point cliff calibration: sample mid-air open drop-off or darkest floor/rug
+    CalibrateCliffsStage {
+        stage: CliffCalibStage,
+    },
     /// Configure local safety thresholds / quiet hours
     SetSafetyConfig {
         cliff_thresholds: Option<[u16; 4]>,

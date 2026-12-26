@@ -20,6 +20,8 @@ enum RoamSubState {
     CaptureChargerSnap,
     /// Drive along frontier A* waypoints (or open-space forward cruise)
     Explore,
+    /// Single-sensor gray-zone dip: pause and gently nudge ~10deg to verify real edge vs dark floor stripe
+    CliffProbe,
     /// Back away briefly from close obstacle/cliff/stall
     BackAway,
     /// Pivot away from immediate obstacle
@@ -51,6 +53,9 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
     let mut charger_rollout_start: Option<Instant> = None;
     let mut active_flashlight = FlashlightMode::Off;
     let mut cliff_escape_fwd = false;
+    let mut cliff_probe_dir = 1.0f32;
+    let mut last_probe_at = Instant::now() - Duration::from_secs(10);
+    let mut last_keepout_log_at = Instant::now() - Duration::from_secs(10);
 
     // Full 360° scan state
     let mut scan360_accum_rad = 0.0f32;
@@ -136,19 +141,36 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
             }
         }
 
-        // 2. Automatically stamp permanent Hazard Keep-Out Zones on cliff or stall trips!
+        // 2. Automatically stamp permanent Hazard Keep-Out Zones (and virtual cliff barriers on confirmed 2-sensor edges!)
         if matches!(telem.safety_trip, SafetyTrip::Cliff | SafetyTrip::Stall)
             && !telem.on_charger
             && last_hazard_trip_at.elapsed() >= Duration::from_secs(2)
         {
             last_hazard_trip_at = Instant::now();
-            let (kind, offset_mm, radius_mm) = if telem.safety_trip == SafetyTrip::Cliff {
-                ("cliff", 65.0, 140.0)
+            if telem.safety_trip == SafetyTrip::Cliff {
+                let both_front = (telem.cliff_mask & 0b0011) == 0b0011;
+                let mut map = state.map.write().await;
+                map.record_hazard("cliff", 65.0, 145.0, now_ms());
+                if both_front {
+                    let line = map.stamp_cliff_barrier_ahead(70.0, 130.0);
+                    drop(map);
+                    state
+                        .log(
+                            "map",
+                            format!(
+                                "Confirmed multi-sensor cliff edge -> stamped virtual barrier #{}",
+                                line.id
+                            ),
+                        )
+                        .await;
+                } else {
+                    drop(map);
+                    state.log("map", "Learned cliff hazard keep-out zone on map").await;
+                }
             } else {
-                ("stall", 55.0, 130.0)
-            };
-            state.map.write().await.record_hazard(kind, offset_mm, radius_mm, now_ms());
-            state.log("map", format!("Learned {} hazard keep-out zone on map", kind)).await;
+                state.map.write().await.record_hazard("stall", 55.0, 130.0, now_ms());
+                state.log("map", "Learned stall hazard keep-out zone on map").await;
+            }
         }
 
         // 3. Periodic map auto-save every 25s
@@ -367,17 +389,42 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
 
                 let now = Instant::now();
                 let pose = state.map.read().await.pose;
+                // 130mm look-ahead geofence check against permanent virtual cliff/stair barriers
+                let look_x = pose.x_mm + 130.0 * pose.yaw_rad.cos();
+                let look_y = pose.y_mm + 130.0 * pose.yaw_rad.sin();
+                let near_keepout = state.map.read().await.is_near_keepout_line(look_x, look_y);
 
-                if (too_close || cliff_or_stall) && roam_sub == RoamSubState::Explore {
+                if (too_close || cliff_or_stall || near_keepout) && roam_sub == RoamSubState::Explore {
                     roam_sub = RoamSubState::BackAway;
                     roam_state_until = now + Duration::from_millis(550);
                     roam_turn_dir = if (now_ms() / 1000) % 2 == 0 { 1.0 } else { -1.0 };
                     // If ONLY a rear cliff tripped (not front), pull forward away from the rear edge instead of reversing!
-                    let rear_only = (telem.cliff_mask & 0b1100) != 0 && (telem.cliff_mask & 0b0011) == 0 && !too_close;
+                    let rear_only = (telem.cliff_mask & 0b1100) != 0
+                        && (telem.cliff_mask & 0b0011) == 0
+                        && !too_close
+                        && !near_keepout;
                     cliff_escape_fwd = rear_only;
+                    if near_keepout && last_keepout_log_at.elapsed() >= Duration::from_secs(4) {
+                        last_keepout_log_at = now;
+                        state.log("safety", "Virtual cliff/no-go barrier ahead -> steering clear").await;
+                    }
                     state.nav_waypoints.write().await.clear();
                     state.map.write().await.active_frontier = None;
                     state.set_face(Emotion::Curious, None, (roam_turn_dir * 0.5, 0.0)).await;
+                } else if roam_sub == RoamSubState::Explore
+                    && last_probe_at.elapsed() >= Duration::from_secs(3)
+                {
+                    // Single-sensor "Creep & Verify": exactly one front sensor in gray zone [thresh..thresh+38]
+                    let front_gray = telem.cliff_gray_mask & 0b0011;
+                    if front_gray == 0b0001 || front_gray == 0b0010 {
+                        roam_sub = RoamSubState::CliffProbe;
+                        roam_state_until = now + Duration::from_millis(620);
+                        cliff_probe_dir = if front_gray == 0b0001 { 1.0 } else { -1.0 };
+                        last_probe_at = now;
+                        state
+                            .set_face(Emotion::Curious, Some("CHECKING EDGE".to_string()), (0.0, 0.3))
+                            .await;
+                    }
                 }
 
                 match roam_sub {
@@ -482,6 +529,39 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                                 head: 0.0,
                                 ttl_ms: 280,
                             }).await;
+                        }
+                    }
+                    RoamSubState::CliffProbe => {
+                        // Gentle ~10deg probe toward suspect side to confirm real edge vs narrow dark floor stripe
+                        let both_front_gray = (telem.cliff_gray_mask & 0b0011) == 0b0011;
+                        if cliff_or_stall || both_front_gray {
+                            state
+                                .map
+                                .write()
+                                .await
+                                .record_hazard("cliff", 65.0, 145.0, now_ms());
+                            state
+                                .log("safety", "Single-sensor probe confirmed edge -> backing away")
+                                .await;
+                            roam_sub = RoamSubState::BackAway;
+                            roam_state_until = now + Duration::from_millis(600);
+                            roam_turn_dir = -cliff_probe_dir;
+                            cliff_escape_fwd = false;
+                            state.nav_waypoints.write().await.clear();
+                        } else if now >= roam_state_until {
+                            // Did not confirm as cliff -> dark grain/stripe; resume exploring cleanly!
+                            roam_sub = RoamSubState::Explore;
+                            state.set_face(Emotion::Neutral, None, (0.0, 0.0)).await;
+                        } else {
+                            state
+                                .send_body_cmd(BodyCommand::SetMotors {
+                                    left: -0.22 * cliff_probe_dir,
+                                    right: 0.22 * cliff_probe_dir,
+                                    lift: 0.0,
+                                    head: 0.0,
+                                    ttl_ms: 180,
+                                })
+                                .await;
                         }
                     }
                     RoamSubState::BackAway => {
@@ -605,7 +685,11 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                         }
                         let desired_yaw = dy.atan2(dx);
                         let err = normalize_angle(desired_yaw - pose.yaw_rad);
-                        let obstacle = telem.prox.signal_rate_mcps > 1200 && telem.prox.raw_range_mm < 115;
+                        let look_x = pose.x_mm + 130.0 * pose.yaw_rad.cos();
+                        let look_y = pose.y_mm + 130.0 * pose.yaw_rad.sin();
+                        let barrier_ahead = state.map.read().await.is_near_keepout_line(look_x, look_y);
+                        let obstacle = barrier_ahead
+                            || (telem.prox.signal_rate_mcps > 1200 && telem.prox.raw_range_mm < 115);
                         if obstacle {
                             state.send_body_cmd(BodyCommand::SetMotors {
                                 left: -0.40,
