@@ -555,6 +555,19 @@ impl DockingController {
                     }
                     return act;
                 }
+                // Snag escape: if we spend >18s in Approaching without reaching standoff (e.g. a
+                // tread hooked a table leg and slipped on smooth hardwood), back clear to re-align!
+                if now_ms.saturating_sub(self.stage_since_ms) > 18_000 {
+                    self.retry_anchor_yaw = pose.yaw_rad;
+                    self.stage = DockStage::RetryPullout;
+                    self.stage_since_ms = now_ms;
+                    act.dock_stage = Some(self.stage.as_str());
+                    act.log = Some((
+                        "dock",
+                        "Approach stalled (>18s) -> backing clear to re-align".to_string(),
+                    ));
+                    return act;
+                }
                 self.approach_lost_since_ms = None;
                 let cx = vis.charger_cx_norm;
                 let est_dist = if vis.charger_dist_mm > 30.0 {
@@ -665,8 +678,8 @@ impl DockingController {
             }
             DockStage::Spinning180 => {
                 let err = normalize_angle(self.spin_target_yaw - pose.yaw_rad);
-                let timed_out = now_ms.saturating_sub(self.stage_since_ms) > 4200;
-                if err.abs() < 0.06 || (timed_out && err.abs() < 0.30) {
+                let timed_out = now_ms.saturating_sub(self.stage_since_ms) > 6500;
+                if err.abs() < 0.08 || (timed_out && err.abs() < 0.32) {
                     self.stage = DockStage::BackingOntoDock;
                     self.stage_since_ms = now_ms;
                     self.rev_anchor_enc = Some([telem.encoders[0].pos, telem.encoders[1].pos]);
@@ -681,17 +694,18 @@ impl DockingController {
                     self.stage_since_ms = now_ms;
                     act.dock_stage = Some(self.stage.as_str());
                     act.log = Some(("dock", "180° spin obstructed -> pulling clear to re-align".to_string()));
-                } else if err.abs() < 0.26 {
-                    // Fine pulsed trim above stiction so we land within 3.4° without overshooting or stalling!
+                } else if err.abs() < 0.28 {
+                    // Fine pulsed trim above low-battery stiction so we land within 4.5° cleanly!
                     let s = err.signum();
                     if (now_ms % 200) < 100 {
-                        act.motors = Some((-0.38 * s, 0.38 * s, 0.0, 0.0, 180));
+                        act.motors = Some((-0.42 * s, 0.42 * s, 0.0, 0.0, 180));
                     } else {
                         act.motors = Some((0.0, 0.0, 0.0, 0.0, 180));
                     }
                 } else {
                     let s = err.signum();
-                    let spd = (0.36 + err.abs() * 0.05).clamp(0.36, 0.46);
+                    // Enough torque to finish 180° briskly even on a 3.60-3.66V low battery!
+                    let spd = (0.42 + err.abs() * 0.05).clamp(0.42, 0.52);
                     act.motors = Some((-spd * s, spd * s, 0.0, 0.0, 220));
                 }
             }
