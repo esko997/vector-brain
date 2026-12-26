@@ -1,0 +1,7 @@
+<resources>
+    <style name="Theme.VectorCockpit" parent="android:Theme.Material.NoActionBar">
+        <item name="android:statusBarColor">@color/cockpit_bg</item>
+        <item name="android:navigationBarColor">@color/cockpit_bg</item>
+        <item name="android:windowBackground">@color/cockpit_bg</item>
+    </style>
+</resources>

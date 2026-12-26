@@ -100,7 +100,7 @@ input[type="range"] { flex: 1; accent-color: var(--accent); }
     </div>
 
     <h2><span>Emotions &amp; Chirps</span></h2>
-    <div class="btn-row">
+    <div id="emotionBtnRow" class="btn-row">
       <button onclick="emote('happy','happy')">Happy</button>
       <button onclick="emote('curious','curious')">Curious</button>
       <button onclick="emote('listening','listening')">Listening</button>
@@ -132,7 +132,7 @@ input[type="range"] { flex: 1; accent-color: var(--accent); }
     </div>
 
     <h2><span>Autonomy Modes</span></h2>
-    <div class="btn-row">
+    <div id="modeBtnRow" class="btn-row">
       <button class="primary" onclick="setMode('curious_roam')">Frontier Roam</button>
       <button onclick="setMode('scan_360')">Scan 360°</button>
       <button onclick="setMode('returning_home')">Return Home</button>
@@ -550,6 +550,31 @@ function refreshCam() {
   document.getElementById('camImg').src = '/api/snapshot.jpg?t=' + Date.now();
 }
 
+function applyCapabilities(caps) {
+  if (!caps) return;
+  if (Array.isArray(caps.modes) && caps.modes.length) {
+    const row = document.getElementById('modeBtnRow');
+    row.innerHTML = '';
+    for (const m of caps.modes) {
+      const b = document.createElement('button');
+      if (m.primary) b.className = 'primary';
+      b.textContent = m.label;
+      b.onclick = () => setMode(m.id);
+      row.appendChild(b);
+    }
+  }
+  if (Array.isArray(caps.emotions) && caps.emotions.length) {
+    const row = document.getElementById('emotionBtnRow');
+    row.innerHTML = '';
+    for (const em of caps.emotions) {
+      const b = document.createElement('button');
+      b.textContent = em.label;
+      b.onclick = () => emote(em.id, em.chirp);
+      row.appendChild(b);
+    }
+  }
+}
+
 function connectCockpitWs() {
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
   const ws = new WebSocket(`${proto}://${location.host}/ws/cockpit`);
@@ -558,11 +583,21 @@ function connectCockpitWs() {
       const m = JSON.parse(ev.data);
       if (m.type === 'log') appendLog(m.entry);
       if (m.type === 'mode') document.getElementById('modePill').textContent = m.mode;
+      if (m.type === 'flashlight' && m.policy) {
+        const fb = document.getElementById('flBtn');
+        fb.textContent = 'Light: ' + m.policy;
+        fb.classList.toggle('active', m.policy !== 'off');
+      }
+      if (m.type === 'quiet') {
+        document.getElementById('quietBtn').classList.toggle('active', !!m.quiet_enabled);
+      }
+      if (m.type === 'map_updated') pollMap();
     } catch (_) {}
   };
   ws.onclose = () => setTimeout(connectCockpitWs, 2000);
 }
 
+fetch('/api/capabilities').then(r => r.json()).then(applyCapabilities).catch(()=>{});
 fetch('/api/status').then(r => r.json()).then(s => { (s.logs || []).forEach(appendLog); }).catch(()=>{});
 connectCockpitWs();
 setInterval(pollStatus, 250);

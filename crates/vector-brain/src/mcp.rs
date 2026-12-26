@@ -3,7 +3,7 @@ use base64::Engine;
 use serde_json::{json, Value};
 use std::sync::Arc;
 use vector_proto::{
-    BodyCommand, ChirpPreset, CliffCalibStage, Emotion, FaceState, FlashlightMode,
+    BodyCommand, ChirpPreset, CliffCalibStage, Emotion, FaceState,
 };
 
 pub fn tools_list() -> Value {
@@ -323,16 +323,7 @@ async fn call_tool(state: Arc<BrainState>, name: &str, args: Value) -> Value {
                 "full_white" => FlashlightPolicy::FullWhite,
                 _ => FlashlightPolicy::Auto,
             };
-            *state.flashlight_policy.write().await = policy;
-            let immediate = match policy {
-                FlashlightPolicy::Off => Some(FlashlightMode::Off),
-                FlashlightPolicy::Visor => Some(FlashlightMode::Visor),
-                FlashlightPolicy::FullWhite => Some(FlashlightMode::FullWhite),
-                FlashlightPolicy::Auto => None,
-            };
-            if let Some(m) = immediate {
-                state.send_body_cmd(BodyCommand::SetFlashlight { mode: m }).await;
-            }
+            state.set_flashlight_policy(policy).await;
             json!({ "content": [{ "type": "text", "text": format!("Flashlight policy set to {:?}", policy) }] })
         }
         "vector_keepout" => {

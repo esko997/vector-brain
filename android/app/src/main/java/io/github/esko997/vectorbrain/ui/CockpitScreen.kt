@@ -1,0 +1,545 @@
+package io.github.esko997.vectorbrain.ui
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Chat
+import androidx.compose.material.icons.rounded.FlashlightOn
+import androidx.compose.material.icons.rounded.Gamepad
+import androidx.compose.material.icons.rounded.Map
+import androidx.compose.material.icons.rounded.Sensors
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import io.github.esko997.vectorbrain.ui.components.AutonomyAndVoiceCard
+import io.github.esko997.vectorbrain.ui.components.CameraCard
+import io.github.esko997.vectorbrain.ui.components.CockpitActionButton
+import io.github.esko997.vectorbrain.ui.components.DriveDeckCard
+import io.github.esko997.vectorbrain.ui.components.EmotionsCard
+import io.github.esko997.vectorbrain.ui.components.LogStreamCard
+import io.github.esko997.vectorbrain.ui.components.PillTone
+import io.github.esko997.vectorbrain.ui.components.ServerSettingsDialog
+import io.github.esko997.vectorbrain.ui.components.StatusPill
+import io.github.esko997.vectorbrain.ui.components.TelemetryCard
+import io.github.esko997.vectorbrain.ui.components.WorldMapCard
+import io.github.esko997.vectorbrain.ui.theme.CockpitColors
+
+private data class CompactTab(val label: String, val icon: ImageVector)
+
+@Composable
+fun CockpitScreen(viewModel: CockpitViewModel) {
+    val state by viewModel.ui.collectAsState()
+    var compactTab by remember { mutableIntStateOf(0) }
+    var expandedRightTab by remember { mutableIntStateOf(0) }
+
+    val compactTabs = remember {
+        listOf(
+            CompactTab("Drive", Icons.Rounded.Gamepad),
+            CompactTab("Map", Icons.Rounded.Map),
+            CompactTab("Voice", Icons.Rounded.Chat),
+            CompactTab("Sensors", Icons.Rounded.Sensors),
+        )
+    }
+
+    BoxWithConstraints(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(CockpitColors.Bg),
+    ) {
+        val isExpanded = maxWidth >= 600.dp // Z Fold 8 unfolded inner screen vs folded cover screen
+
+        Scaffold(
+            containerColor = CockpitColors.Bg,
+            topBar = {
+                CockpitHeader(
+                    state = state,
+                    isExpanded = isExpanded,
+                    onCycleFlashlight = viewModel::cycleFlashlight,
+                    onToggleQuiet = viewModel::toggleQuiet,
+                    onOpenSettings = viewModel::openServerDialog,
+                    onEmergencyStop = viewModel::emergencyStop,
+                )
+            },
+            bottomBar = {
+                if (!isExpanded) {
+                    NavigationBar(
+                        containerColor = CockpitColors.HeaderBg,
+                        tonalElevation = 0.dp,
+                    ) {
+                        compactTabs.forEachIndexed { idx, tab ->
+                            NavigationBarItem(
+                                selected = compactTab == idx,
+                                onClick = {
+                                    if (compactTab == 0 && idx != 0) viewModel.stopDriveImmediate()
+                                    compactTab = idx
+                                },
+                                icon = { Icon(tab.icon, contentDescription = tab.label) },
+                                label = { Text(tab.label, fontSize = 11.sp) },
+                                colors = NavigationBarItemDefaults.colors(
+                                    selectedIconColor = CockpitColors.Accent,
+                                    selectedTextColor = CockpitColors.Accent,
+                                    indicatorColor = CockpitColors.AccentContainer,
+                                    unselectedIconColor = CockpitColors.Muted,
+                                    unselectedTextColor = CockpitColors.Muted,
+                                ),
+                            )
+                        }
+                    }
+                }
+            },
+        ) { innerPadding ->
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding),
+            ) {
+                Column(modifier = Modifier.fillMaxSize()) {
+                    if (!state.serverReachable && state.serverUrl.isNotBlank()) {
+                        ConnectionBanner(
+                            serverUrl = state.serverUrl,
+                            error = state.lastError,
+                            onConfigure = viewModel::openServerDialog,
+                        )
+                    } else if (state.serverUrl.isBlank()) {
+                        ConnectionBanner(
+                            serverUrl = "Not configured",
+                            error = "Tap Configure to enter your vector-brain URL",
+                            onConfigure = viewModel::openServerDialog,
+                        )
+                    }
+
+                    if (isExpanded) {
+                        ExpandedFoldCockpit(
+                            state = state,
+                            rightSubTab = expandedRightTab,
+                            onSelectRightSubTab = { expandedRightTab = it },
+                            viewModel = viewModel,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(10.dp),
+                        )
+                    } else {
+                        CompactCoverCockpit(
+                            state = state,
+                            selectedTab = compactTab,
+                            viewModel = viewModel,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                        )
+                    }
+                }
+
+                // Floating action feedback toast
+                state.statusToast?.let { toast ->
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = CockpitColors.Panel,
+                        border = BorderStroke(1.dp, CockpitColors.AccentBorder),
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(bottom = 14.dp),
+                    ) {
+                        Text(
+                            text = toast,
+                            color = CockpitColors.Accent,
+                            fontSize = 12.sp,
+                            fontFamily = FontFamily.Monospace,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    if (state.showServerDialog) {
+        ServerSettingsDialog(
+            currentUrl = state.serverUrl,
+            recentUrls = state.recentUrls,
+            onProbe = viewModel::probeServerUrl,
+            onSave = viewModel::saveServerUrl,
+            onDismiss = viewModel::dismissServerDialog,
+        )
+    }
+}
+
+@Composable
+private fun CockpitHeader(
+    state: CockpitUiState,
+    isExpanded: Boolean,
+    onCycleFlashlight: () -> Unit,
+    onToggleQuiet: () -> Unit,
+    onOpenSettings: () -> Unit,
+    onEmergencyStop: () -> Unit,
+) {
+    val haptics = LocalHapticFeedback.current
+    val robotConnected = state.serverReachable && state.status.robot.connected
+    val connLabel = when {
+        !state.serverReachable -> "NO SERVER"
+        robotConnected -> if (isExpanded && state.status.robot.esn.isNotBlank()) "ONLINE (${state.status.robot.esn})" else "ONLINE"
+        else -> "OFFLINE"
+    }
+
+    Surface(
+        color = CockpitColors.HeaderBg,
+        border = BorderStroke(0.dp, Color.Transparent),
+    ) {
+        Column(modifier = Modifier.statusBarsPadding()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (isExpanded) {
+                    Text(
+                        text = "VECTOR BRAIN",
+                        color = CockpitColors.Text,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 0.8.sp,
+                    )
+                }
+                StatusPill(
+                    text = connLabel,
+                    tone = if (robotConnected) PillTone.Ok else PillTone.Bad,
+                )
+                StatusPill(
+                    text = state.status.mode,
+                    tone = if (state.status.mode == "idle") PillTone.Neutral else PillTone.Ok,
+                )
+
+                Spacer(modifier = Modifier.weight(1f))
+
+                if (isExpanded) {
+                    CockpitActionButton(
+                        text = "Light: ${state.status.flashlightPolicy}",
+                        active = state.status.flashlightPolicy != "off",
+                        onClick = onCycleFlashlight,
+                    )
+                    CockpitActionButton(
+                        text = if (state.status.quietEnabled) "Quiet: ON" else "Quiet",
+                        active = state.status.quietEnabled,
+                        onClick = onToggleQuiet,
+                    )
+                } else {
+                    IconButton(
+                        onClick = onCycleFlashlight,
+                        modifier = Modifier.size(34.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.FlashlightOn,
+                            contentDescription = "Cycle Flashlight",
+                            tint = if (state.status.flashlightPolicy != "off") CockpitColors.Accent else CockpitColors.Muted,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                }
+
+                IconButton(
+                    onClick = onOpenSettings,
+                    modifier = Modifier.size(34.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Settings,
+                        contentDescription = "Server Settings",
+                        tint = CockpitColors.Muted,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+
+                CockpitActionButton(
+                    text = "E-STOP",
+                    danger = true,
+                    onClick = {
+                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                        onEmergencyStop()
+                    },
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(1.dp)
+                    .background(CockpitColors.Border),
+            )
+        }
+    }
+}
+
+@Composable
+private fun ConnectionBanner(
+    serverUrl: String,
+    error: String?,
+    onConfigure: () -> Unit,
+) {
+    Surface(
+        color = CockpitColors.WarnContainer,
+        border = BorderStroke(1.dp, Color(0xFF6B4B10)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+        shape = RoundedCornerShape(8.dp),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Connecting to $serverUrl",
+                    color = CockpitColors.Warn,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                if (!error.isNullOrBlank()) {
+                    Text(
+                        text = error,
+                        color = CockpitColors.Muted,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.width(8.dp))
+            CockpitActionButton(text = "Configure", onClick = onConfigure)
+        }
+    }
+}
+
+/**
+ * Unfolded Galaxy Z Fold 8 Dual-Pane Tactical Cockpit:
+ * Left pane: Live Camera + Analog Touch Drive Deck + Emotions & Chirps
+ * Right pane: Interactive 2D World Model Map + Sub-tabbed Controls / Telemetry / Logs
+ */
+@Composable
+private fun ExpandedFoldCockpit(
+    state: CockpitUiState,
+    rightSubTab: Int,
+    onSelectRightSubTab: (Int) -> Unit,
+    viewModel: CockpitViewModel,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier = modifier,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        // Left Pane: Camera + Drive + Emotions
+        Column(
+            modifier = Modifier
+                .weight(1.05f)
+                .fillMaxHeight()
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            CameraCard(
+                frame = state.cameraFrame,
+                vision = state.status.vision,
+                connected = state.serverReachable && state.status.robot.connected,
+            )
+            DriveDeckCard(
+                driveLeft = state.driveLeft,
+                driveRight = state.driveRight,
+                drivingActive = state.drivingActive,
+                onJoystickChange = viewModel::setJoystickDrive,
+                onAuxHold = viewModel::setAuxDrive,
+                onStop = { viewModel.stopDriveImmediate(emergency = false) },
+                onEmergencyStop = viewModel::emergencyStop,
+                joystickSize = 156.dp,
+            )
+            EmotionsCard(
+                capabilities = state.capabilities,
+                onEmote = viewModel::emote,
+            )
+        }
+
+        // Right Pane: 2D Map + Sub-tabbed Controls / Telemetry / Logs
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxHeight()
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            WorldMapCard(
+                map = state.map,
+                mapBitmap = state.mapBitmap,
+                lastGotoTargetMm = state.lastGotoTargetMm,
+                onTapGoto = viewModel::gotoWorldPoint,
+                onAddKeepout = viewModel::addKeepoutLine,
+                onClearKeepouts = viewModel::clearKeepouts,
+                onClearHazards = viewModel::clearHazards,
+            )
+
+            // Segmented Switcher for Controls / Telemetry / Logs
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                val labels = listOf("Controls & Voice", "Telemetry & Cliffs", "Log (${state.logs.size})")
+                labels.forEachIndexed { idx, label ->
+                    CockpitActionButton(
+                        text = label,
+                        active = rightSubTab == idx,
+                        onClick = { onSelectRightSubTab(idx) },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+
+            when (rightSubTab) {
+                0 -> AutonomyAndVoiceCard(
+                    currentMode = state.status.mode,
+                    capabilities = state.capabilities,
+                    askingInFlight = state.askingInFlight,
+                    lastReply = state.lastReply,
+                    onSetMode = viewModel::setMode,
+                    onAsk = viewModel::askVector,
+                    onSay = viewModel::sayVector,
+                )
+                1 -> TelemetryCard(
+                    status = state.status,
+                    capabilities = state.capabilities,
+                    onCalibrateCliffs = viewModel::calibrateCliffs,
+                    onSelectFlashlight = viewModel::setFlashlightPolicy,
+                    onToggleQuiet = viewModel::toggleQuiet,
+                )
+                else -> LogStreamCard(
+                    logs = state.logs,
+                    wsConnected = state.wsConnected,
+                    listHeight = 220.dp,
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Folded Z Fold 8 Cover Screen (or standard phone) 4-Tab Layout.
+ */
+@Composable
+private fun CompactCoverCockpit(
+    state: CockpitUiState,
+    selectedTab: Int,
+    viewModel: CockpitViewModel,
+    modifier: Modifier = Modifier,
+) {
+    Column(
+        modifier = modifier.verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        when (selectedTab) {
+            0 -> { // Drive
+                CameraCard(
+                    frame = state.cameraFrame,
+                    vision = state.status.vision,
+                    connected = state.serverReachable && state.status.robot.connected,
+                )
+                DriveDeckCard(
+                    driveLeft = state.driveLeft,
+                    driveRight = state.driveRight,
+                    drivingActive = state.drivingActive,
+                    onJoystickChange = viewModel::setJoystickDrive,
+                    onAuxHold = viewModel::setAuxDrive,
+                    onStop = { viewModel.stopDriveImmediate(emergency = false) },
+                    onEmergencyStop = viewModel::emergencyStop,
+                    joystickSize = 142.dp,
+                )
+                EmotionsCard(
+                    capabilities = state.capabilities,
+                    onEmote = viewModel::emote,
+                )
+            }
+            1 -> { // Map
+                WorldMapCard(
+                    map = state.map,
+                    mapBitmap = state.mapBitmap,
+                    lastGotoTargetMm = state.lastGotoTargetMm,
+                    onTapGoto = viewModel::gotoWorldPoint,
+                    onAddKeepout = viewModel::addKeepoutLine,
+                    onClearKeepouts = viewModel::clearKeepouts,
+                    onClearHazards = viewModel::clearHazards,
+                )
+                AutonomyAndVoiceCard(
+                    currentMode = state.status.mode,
+                    capabilities = state.capabilities,
+                    askingInFlight = state.askingInFlight,
+                    lastReply = state.lastReply,
+                    onSetMode = viewModel::setMode,
+                    onAsk = viewModel::askVector,
+                    onSay = viewModel::sayVector,
+                )
+            }
+            2 -> { // Voice & Log
+                AutonomyAndVoiceCard(
+                    currentMode = state.status.mode,
+                    capabilities = state.capabilities,
+                    askingInFlight = state.askingInFlight,
+                    lastReply = state.lastReply,
+                    onSetMode = viewModel::setMode,
+                    onAsk = viewModel::askVector,
+                    onSay = viewModel::sayVector,
+                )
+                LogStreamCard(
+                    logs = state.logs,
+                    wsConnected = state.wsConnected,
+                    listHeight = 320.dp,
+                )
+            }
+            else -> { // Sensors
+                TelemetryCard(
+                    status = state.status,
+                    capabilities = state.capabilities,
+                    onCalibrateCliffs = viewModel::calibrateCliffs,
+                    onSelectFlashlight = viewModel::setFlashlightPolicy,
+                    onToggleQuiet = viewModel::toggleQuiet,
+                )
+            }
+        }
+    }
+}

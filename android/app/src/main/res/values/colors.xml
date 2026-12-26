@@ -1,0 +1,5 @@
+<resources>
+    <color name="cockpit_bg">#0B0F14</color>
+    <color name="cockpit_panel">#131A24</color>
+    <color name="cockpit_accent">#00E5A8</color>
+</resources>

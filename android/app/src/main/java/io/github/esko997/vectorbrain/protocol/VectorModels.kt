@@ -1,0 +1,298 @@
+package io.github.esko997.vectorbrain.protocol
+
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+
+val VectorJson = Json {
+    ignoreUnknownKeys = true
+    isLenient = true
+    coerceInputValues = true
+    encodeDefaults = true
+}
+
+@Serializable
+data class RobotInfo(
+    val connected: Boolean = false,
+    val esn: String = "",
+    @SerialName("hw_version") val hwVersion: Long = 0,
+    @SerialName("os_version") val osVersion: String = "",
+    @SerialName("lcd_width") val lcdWidth: Int = 160,
+    @SerialName("lcd_height") val lcdHeight: Int = 80,
+)
+
+@Serializable
+data class Pose2D(
+    @SerialName("x_mm") val xMm: Float = 0f,
+    @SerialName("y_mm") val yMm: Float = 0f,
+    @SerialName("yaw_rad") val yawRad: Float = 0f,
+)
+
+@Serializable
+data class ProxSample(
+    @SerialName("raw_range_mm") val rawRangeMm: Int = 0,
+    @SerialName("sigma_mm") val sigmaMm: Int = 0,
+    @SerialName("signal_rate_mcps") val signalRateMcps: Int = 0,
+    val ambient: Int = 0,
+    @SerialName("spad_count") val spadCount: Int = 0,
+)
+
+@Serializable
+data class ImuSample(
+    @SerialName("gyro_dps") val gyroDps: List<Float> = listOf(0f, 0f, 0f),
+    @SerialName("accel_g") val accelG: List<Float> = listOf(0f, 0f, 0f),
+)
+
+@Serializable
+data class TelemetryFrame(
+    val seq: Long = 0,
+    @SerialName("timestamp_ms") val timestampMs: Long = 0,
+    val cliffs: List<Int> = listOf(0, 0, 0, 0),
+    @SerialName("battery_volts") val batteryVolts: Float = 0f,
+    @SerialName("charger_volts") val chargerVolts: Float = 0f,
+    @SerialName("on_charger") val onCharger: Boolean = false,
+    @SerialName("body_temp_c") val bodyTempC: Int = 0,
+    @SerialName("touch_raw") val touchRaw: Int = 0,
+    val touched: Boolean = false,
+    @SerialName("button_pressed") val buttonPressed: Boolean = false,
+    val prox: ProxSample = ProxSample(),
+    val imu: ImuSample = ImuSample(),
+    @SerialName("safety_trip") val safetyTrip: String = "none",
+    val emotion: String = "neutral",
+    @SerialName("cam_luma") val camLuma: Float = 0f,
+    val flashlight: String = "off",
+    @SerialName("cliff_mask") val cliffMask: Int = 0,
+    @SerialName("cliff_gray_mask") val cliffGrayMask: Int = 0,
+)
+
+@Serializable
+data class DetectedTagUi(
+    val id: Int = 0,
+    @SerialName("cx_norm") val cxNorm: Float = 0f,
+    @SerialName("cy_norm") val cyNorm: Float = 0f,
+    @SerialName("dist_mm") val distMm: Float = 0f,
+)
+
+@Serializable
+data class VisionOverlay(
+    @SerialName("charger_detected") val chargerDetected: Boolean = false,
+    @SerialName("charger_cx_norm") val chargerCxNorm: Float = 0f,
+    @SerialName("charger_size_norm") val chargerSizeNorm: Float = 0f,
+    @SerialName("charger_source") val chargerSource: String = "",
+    @SerialName("detected_tags") val detectedTags: List<DetectedTagUi> = emptyList(),
+    @SerialName("visual_reloc_kf") val visualRelocKf: Int? = null,
+    @SerialName("visual_reloc_score") val visualRelocScore: Float = 0f,
+    @SerialName("last_vlm_caption") val lastVlmCaption: String? = null,
+    @SerialName("last_vlm_room") val lastVlmRoom: String? = null,
+    @SerialName("last_vlm_objects") val lastVlmObjects: List<String> = emptyList(),
+)
+
+@Serializable
+data class LogEntry(
+    @SerialName("ts_ms") val tsMs: Long = 0,
+    val kind: String = "",
+    val message: String = "",
+)
+
+@Serializable
+data class StatusResponse(
+    val robot: RobotInfo = RobotInfo(),
+    val mode: String = "idle",
+    val pose: Pose2D = Pose2D(),
+    val telemetry: TelemetryFrame = TelemetryFrame(),
+    val vision: VisionOverlay = VisionOverlay(),
+    @SerialName("flashlight_policy") val flashlightPolicy: String = "auto",
+    @SerialName("quiet_enabled") val quietEnabled: Boolean = false,
+    @SerialName("quiet_now") val quietNow: Boolean = false,
+    @SerialName("map_revision") val mapRevision: Long = 0,
+    val logs: List<LogEntry> = emptyList(),
+)
+
+@Serializable
+data class ModeCapability(
+    val id: String,
+    val label: String,
+    val primary: Boolean = false,
+)
+
+@Serializable
+data class EmotionCapability(
+    val id: String,
+    val label: String,
+    val chirp: String = "ack",
+)
+
+@Serializable
+data class PolicyCapability(
+    val id: String,
+    val label: String,
+)
+
+@Serializable
+data class FeatureFlags(
+    @SerialName("two_point_cliff_calib") val twoPointCliffCalib: Boolean = true,
+    @SerialName("keepout_lines") val keepoutLines: Boolean = true,
+    @SerialName("clear_hazards") val clearHazards: Boolean = true,
+    @SerialName("quiet_hours") val quietHours: Boolean = true,
+    val ask: Boolean = true,
+    val say: Boolean = true,
+)
+
+@Serializable
+data class CapabilitiesResponse(
+    @SerialName("api_version") val apiVersion: Int = 1,
+    val modes: List<ModeCapability> = defaultModes(),
+    val emotions: List<EmotionCapability> = defaultEmotions(),
+    @SerialName("flashlight_policies") val flashlightPolicies: List<PolicyCapability> = defaultPolicies(),
+    val features: FeatureFlags = FeatureFlags(),
+) {
+    companion object {
+        fun defaultModes() = listOf(
+            ModeCapability("curious_roam", "Frontier Roam", primary = true),
+            ModeCapability("scan_360", "Scan 360°"),
+            ModeCapability("returning_home", "Return Home"),
+            ModeCapability("visual_docking", "Visual Dock"),
+            ModeCapability("idle", "Idle / Hold"),
+            ModeCapability("quiet_sleep", "Sleep"),
+        )
+
+        fun defaultEmotions() = listOf(
+            EmotionCapability("happy", "Happy", "happy"),
+            EmotionCapability("curious", "Curious", "curious"),
+            EmotionCapability("listening", "Listening", "listening"),
+            EmotionCapability("thinking", "Thinking", "thinking"),
+            EmotionCapability("alert", "Alert", "alert"),
+            EmotionCapability("startled", "Startled", "startled"),
+            EmotionCapability("sleepy", "Sleepy", "sleepy"),
+            EmotionCapability("neutral", "Neutral", "ack"),
+        )
+
+        fun defaultPolicies() = listOf(
+            PolicyCapability("auto", "Auto"),
+            PolicyCapability("visor", "Visor"),
+            PolicyCapability("full_white", "Full White"),
+            PolicyCapability("off", "Off"),
+        )
+    }
+}
+
+@Serializable
+data class AprilTagLandmark(
+    val id: Int = 0,
+    val room: String = "",
+    @SerialName("x_mm") val xMm: Float = 0f,
+    @SerialName("y_mm") val yMm: Float = 0f,
+    @SerialName("yaw_rad") val yawRad: Float = 0f,
+    @SerialName("last_seen_ms") val lastSeenMs: Long = 0,
+    val observations: Int = 0,
+)
+
+@Serializable
+data class RoomAnnotation(
+    val name: String = "",
+    @SerialName("x_mm") val xMm: Float = 0f,
+    @SerialName("y_mm") val yMm: Float = 0f,
+    val caption: String = "",
+    @SerialName("updated_ms") val updatedMs: Long = 0,
+)
+
+@Serializable
+data class RememberedObject(
+    val name: String = "",
+    val room: String? = null,
+    @SerialName("x_mm") val xMm: Float = 0f,
+    @SerialName("y_mm") val yMm: Float = 0f,
+    val observations: Int = 0,
+    @SerialName("last_seen_ms") val lastSeenMs: Long = 0,
+)
+
+@Serializable
+data class HazardZone(
+    val kind: String = "",
+    @SerialName("x_mm") val xMm: Float = 0f,
+    @SerialName("y_mm") val yMm: Float = 0f,
+    @SerialName("radius_mm") val radiusMm: Float = 100f,
+    val hits: Int = 0,
+    @SerialName("last_seen_ms") val lastSeenMs: Long = 0,
+)
+
+@Serializable
+data class KeepOutLine(
+    val id: Int = 0,
+    val label: String = "No-Go",
+    @SerialName("x1_mm") val x1Mm: Float = 0f,
+    @SerialName("y1_mm") val y1Mm: Float = 0f,
+    @SerialName("x2_mm") val x2Mm: Float = 0f,
+    @SerialName("y2_mm") val y2Mm: Float = 0f,
+    @SerialName("margin_mm") val marginMm: Float = 150f,
+    @SerialName("auto_learned") val autoLearned: Boolean = false,
+)
+
+@Serializable
+data class KeyframeSummary(
+    val id: Int = 0,
+    @SerialName("x_mm") val xMm: Float = 0f,
+    @SerialName("y_mm") val yMm: Float = 0f,
+    @SerialName("yaw_rad") val yawRad: Float = 0f,
+    val hits: Int = 0,
+)
+
+@Serializable
+data class MapSummary(
+    @SerialName("width_cells") val widthCells: Int = 200,
+    @SerialName("height_cells") val heightCells: Int = 200,
+    @SerialName("cell_mm") val cellMm: Float = 40f,
+    val pose: Pose2D = Pose2D(),
+    @SerialName("charger_pose") val chargerPose: Pose2D = Pose2D(),
+    @SerialName("explored_area_m2") val exploredAreaM2: Float = 0f,
+    @SerialName("bounding_width_m") val boundingWidthM: Float = 0f,
+    @SerialName("bounding_height_m") val boundingHeightM: Float = 0f,
+    val landmarks: List<AprilTagLandmark> = emptyList(),
+    val rooms: List<RoomAnnotation> = emptyList(),
+    val objects: List<RememberedObject> = emptyList(),
+    val hazards: List<HazardZone> = emptyList(),
+    @SerialName("keepout_lines") val keepoutLines: List<KeepOutLine> = emptyList(),
+    val keyframes: List<KeyframeSummary> = emptyList(),
+    @SerialName("charger_templates") val chargerTemplates: Int = 0,
+    @SerialName("active_frontier") val activeFrontier: JsonArray? = null,
+    val cells: List<Int> = emptyList(),
+) {
+    fun activeFrontierPoint(): Pair<Float, Float>? {
+        val arr = activeFrontier ?: return null
+        if (arr.size < 2) return null
+        val x = arr[0].toString().toFloatOrNull() ?: return null
+        val y = arr[1].toString().toFloatOrNull() ?: return null
+        return x to y
+    }
+}
+
+@Serializable
+data class AskResponse(
+    val ok: Boolean = false,
+    val reply: String? = null,
+    val error: String? = null,
+)
+
+@Serializable
+data class OkResponse(
+    val ok: Boolean = false,
+    val policy: String? = null,
+    val mode: String? = null,
+    @SerialName("quiet_enabled") val quietEnabled: Boolean? = null,
+    @SerialName("quiet_now") val quietNow: Boolean? = null,
+    val error: String? = null,
+)
+
+@Serializable
+data class CockpitWsEvent(
+    val type: String = "",
+    val entry: LogEntry? = null,
+    val mode: String? = null,
+    val policy: String? = null,
+    @SerialName("quiet_enabled") val quietEnabled: Boolean? = null,
+    @SerialName("quiet_now") val quietNow: Boolean? = null,
+    val revision: Long? = null,
+    val raw: JsonElement? = null,
+)

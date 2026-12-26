@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- vector-brain serves plain HTTP on the user's private LAN / Tailscale network -->
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

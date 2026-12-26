@@ -10,3 +10,12 @@ config.local.*
 *.db
 *.sqlite*
 .DS_Store
+/android/.gradle
+/android/build
+/android/app/build
+/android/local.properties
+/android/.idea
+*.iml
+*.apk
+*.keystore
+*.jks

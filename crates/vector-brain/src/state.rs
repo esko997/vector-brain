@@ -3,10 +3,13 @@ use crate::familiar::AiBridge;
 use crate::map::SpatialMap;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, mpsc, RwLock};
-use vector_proto::{frame_tag, BodyCommand, ChirpPreset, Emotion, FaceState, TelemetryFrame};
+use vector_proto::{
+    frame_tag, BodyCommand, ChirpPreset, Emotion, FaceState, FlashlightMode, TelemetryFrame,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -97,6 +100,7 @@ pub struct BrainState {
     pub flashlight_policy: RwLock<FlashlightPolicy>,
     pub nav_waypoints: RwLock<VecDeque<(f32, f32)>>,
     pub map: RwLock<SpatialMap>,
+    pub map_revision: AtomicU64,
     pub vision: RwLock<VisionOverlay>,
     pub logs: RwLock<VecDeque<LogEntry>>,
     pub speaking_mute_until: RwLock<Instant>,
@@ -126,6 +130,7 @@ impl BrainState {
             flashlight_policy: RwLock::new(FlashlightPolicy::Auto),
             nav_waypoints: RwLock::new(VecDeque::new()),
             map: RwLock::new(map),
+            map_revision: AtomicU64::new(1),
             vision: RwLock::new(VisionOverlay::default()),
             logs: RwLock::new(VecDeque::with_capacity(120)),
             speaking_mute_until: RwLock::new(Instant::now()),
@@ -215,6 +220,46 @@ impl BrainState {
             .send(serde_json::json!({"type": "mode", "mode": new_mode}).to_string());
     }
 
+    pub async fn set_flashlight_policy(&self, policy: FlashlightPolicy) {
+        *self.flashlight_policy.write().await = policy;
+        let immediate = match policy {
+            FlashlightPolicy::Off => Some(FlashlightMode::Off),
+            FlashlightPolicy::Visor => Some(FlashlightMode::Visor),
+            FlashlightPolicy::FullWhite => Some(FlashlightMode::FullWhite),
+            FlashlightPolicy::Auto => None,
+        };
+        if let Some(m) = immediate {
+            self.send_body_cmd(BodyCommand::SetFlashlight { mode: m })
+                .await;
+        }
+        let _ = self
+            .cockpit_tx
+            .send(serde_json::json!({"type": "flashlight", "policy": policy}).to_string());
+    }
+
+    pub fn broadcast_quiet(&self, enabled: bool, quiet_now: bool) {
+        let _ = self.cockpit_tx.send(
+            serde_json::json!({
+                "type": "quiet",
+                "quiet_enabled": enabled,
+                "quiet_now": quiet_now
+            })
+            .to_string(),
+        );
+    }
+
+    pub fn current_map_revision(&self) -> u64 {
+        self.map_revision.load(Ordering::Relaxed)
+    }
+
+    pub fn bump_map_revision(&self) -> u64 {
+        let rev = self.map_revision.fetch_add(1, Ordering::Relaxed) + 1;
+        let _ = self
+            .cockpit_tx
+            .send(serde_json::json!({"type": "map_updated", "revision": rev}).to_string());
+        rev
+    }
+
     /// Speak text aloud on Vector via Familiar/Kokoro TTS with synchronized Speaking eyes.
     pub async fn speak_text(&self, text: &str, emotion: Emotion) {
         let quiet = self.cfg.read().await.is_quiet_hours_now();
@@ -285,6 +330,7 @@ impl BrainState {
     pub async fn save_map(&self) {
         let path = self.cfg.read().await.data_dir.join("spatial_map.json");
         self.map.read().await.save(&path);
+        self.bump_map_revision();
     }
 }
 

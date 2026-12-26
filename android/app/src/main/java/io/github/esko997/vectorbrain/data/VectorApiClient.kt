@@ -1,0 +1,266 @@
+package io.github.esko997.vectorbrain.data
+
+import io.github.esko997.vectorbrain.protocol.AskResponse
+import io.github.esko997.vectorbrain.protocol.CapabilitiesResponse
+import io.github.esko997.vectorbrain.protocol.CockpitWsEvent
+import io.github.esko997.vectorbrain.protocol.MapSummary
+import io.github.esko997.vectorbrain.protocol.OkResponse
+import io.github.esko997.vectorbrain.protocol.StatusResponse
+import io.github.esko997.vectorbrain.protocol.VectorJson
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import java.io.IOException
+import java.util.concurrent.TimeUnit
+
+class VectorApiClient(
+    private val http: OkHttpClient = defaultHttpClient(),
+) {
+    private val jsonMedia = "application/json; charset=utf-8".toMediaType()
+
+    suspend fun fetchStatus(baseUrl: String): Result<StatusResponse> = getJson(baseUrl, "/api/status")
+
+    suspend fun fetchCapabilities(baseUrl: String): Result<CapabilitiesResponse> =
+        getJson(baseUrl, "/api/capabilities")
+
+    suspend fun fetchMap(baseUrl: String): Result<MapSummary> = getJson(baseUrl, "/api/map")
+
+    suspend fun fetchSnapshotJpeg(baseUrl: String): Result<ByteArray> = withContext(Dispatchers.IO) {
+        val url = "${DriveMath.normalizeServerUrl(baseUrl)}/api/snapshot.jpg?t=${System.currentTimeMillis()}"
+        runCatching {
+            val req = Request.Builder().url(url).get().build()
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}")
+                resp.body?.bytes() ?: throw IOException("Empty snapshot body")
+            }
+        }
+    }
+
+    suspend fun setMotors(
+        baseUrl: String,
+        left: Float,
+        right: Float,
+        lift: Float = 0f,
+        head: Float = 0f,
+        ttlMs: Int = 350,
+    ): Result<OkResponse> = postJson(
+        baseUrl,
+        "/api/command",
+        buildJsonObject {
+            put("type", JsonPrimitive("set_motors"))
+            put("left", JsonPrimitive(left))
+            put("right", JsonPrimitive(right))
+            put("lift", JsonPrimitive(lift))
+            put("head", JsonPrimitive(head))
+            put("ttl_ms", JsonPrimitive(ttlMs))
+        },
+    )
+
+    suspend fun emergencyStop(baseUrl: String): Result<OkResponse> {
+        val stopRes = postJson<OkResponse>(
+            baseUrl,
+            "/api/command",
+            buildJsonObject { put("type", JsonPrimitive("emergency_stop")) },
+        )
+        postJson<OkResponse>(
+            baseUrl,
+            "/api/mode",
+            buildJsonObject { put("mode", JsonPrimitive("idle")) },
+        )
+        return stopRes
+    }
+
+    suspend fun emote(baseUrl: String, emotion: String, chirp: String?): Result<OkResponse> {
+        val faceRes = postJson<OkResponse>(
+            baseUrl,
+            "/api/command",
+            buildJsonObject {
+                put("type", JsonPrimitive("set_face"))
+                put("emotion", JsonPrimitive(emotion))
+                put("gaze_x", JsonPrimitive(0f))
+                put("gaze_y", JsonPrimitive(0f))
+            },
+        )
+        if (!chirp.isNullOrBlank()) {
+            postJson<OkResponse>(
+                baseUrl,
+                "/api/command",
+                buildJsonObject {
+                    put("type", JsonPrimitive("play_chirp"))
+                    put("preset", JsonPrimitive(chirp))
+                },
+            )
+        }
+        return faceRes
+    }
+
+    suspend fun setMode(baseUrl: String, mode: String): Result<OkResponse> = postJson(
+        baseUrl,
+        "/api/mode",
+        buildJsonObject { put("mode", JsonPrimitive(mode)) },
+    )
+
+    suspend fun gotoPoint(baseUrl: String, xMm: Float, yMm: Float): Result<OkResponse> = postJson(
+        baseUrl,
+        "/api/goto",
+        buildJsonObject {
+            put("x_mm", JsonPrimitive(xMm))
+            put("y_mm", JsonPrimitive(yMm))
+        },
+    )
+
+    suspend fun ask(baseUrl: String, text: String): Result<AskResponse> = postJson(
+        baseUrl,
+        "/api/ask",
+        buildJsonObject { put("text", JsonPrimitive(text)) },
+        readTimeoutSec = 45,
+    )
+
+    suspend fun say(baseUrl: String, text: String, emotion: String = "speaking"): Result<OkResponse> =
+        postJson(
+            baseUrl,
+            "/api/say",
+            buildJsonObject {
+                put("text", JsonPrimitive(text))
+                put("emotion", JsonPrimitive(emotion))
+            },
+        )
+
+    suspend fun calibrateCliffs(baseUrl: String, stage: String): Result<OkResponse> = postJson(
+        baseUrl,
+        "/api/calibrate-cliffs",
+        buildJsonObject { put("stage", JsonPrimitive(stage)) },
+    )
+
+    suspend fun clearHazards(baseUrl: String): Result<OkResponse> =
+        postJson(baseUrl, "/api/hazards/clear", buildJsonObject {})
+
+    suspend fun addKeepoutLine(
+        baseUrl: String,
+        x1Mm: Float,
+        y1Mm: Float,
+        x2Mm: Float,
+        y2Mm: Float,
+        label: String = "Stairs / Cliff",
+        marginMm: Float = 150f,
+    ): Result<OkResponse> = postJson(
+        baseUrl,
+        "/api/keepouts",
+        buildJsonObject {
+            put("x1_mm", JsonPrimitive(x1Mm))
+            put("y1_mm", JsonPrimitive(y1Mm))
+            put("x2_mm", JsonPrimitive(x2Mm))
+            put("y2_mm", JsonPrimitive(y2Mm))
+            put("label", JsonPrimitive(label))
+            put("margin_mm", JsonPrimitive(marginMm))
+        },
+    )
+
+    suspend fun clearKeepouts(baseUrl: String): Result<OkResponse> =
+        postJson(baseUrl, "/api/keepouts/clear", buildJsonObject {})
+
+    suspend fun cycleFlashlight(baseUrl: String): Result<OkResponse> = postJson(
+        baseUrl,
+        "/api/flashlight",
+        buildJsonObject { put("cycle", JsonPrimitive(true)) },
+    )
+
+    suspend fun setFlashlightPolicy(baseUrl: String, policy: String): Result<OkResponse> = postJson(
+        baseUrl,
+        "/api/flashlight",
+        buildJsonObject { put("policy", JsonPrimitive(policy)) },
+    )
+
+    suspend fun toggleQuiet(baseUrl: String): Result<OkResponse> = postJson(
+        baseUrl,
+        "/api/quiet",
+        buildJsonObject { put("toggle", JsonPrimitive(true)) },
+    )
+
+    fun openCockpitWebSocket(
+        baseUrl: String,
+        onEvent: (CockpitWsEvent) -> Unit,
+        onStateChanged: (connected: Boolean) -> Unit,
+    ): WebSocket {
+        val wsUrl = DriveMath.httpToWsUrl(baseUrl, "/ws/cockpit")
+        val req = Request.Builder().url(wsUrl).build()
+        return http.newWebSocket(
+            req,
+            object : WebSocketListener() {
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    onStateChanged(true)
+                }
+
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    runCatching {
+                        VectorJson.decodeFromString<CockpitWsEvent>(text)
+                    }.onSuccess { onEvent(it) }
+                }
+
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                    onStateChanged(false)
+                }
+
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    onStateChanged(false)
+                }
+            },
+        )
+    }
+
+    private suspend inline fun <reified T> getJson(baseUrl: String, path: String): Result<T> =
+        withContext(Dispatchers.IO) {
+            val url = "${DriveMath.normalizeServerUrl(baseUrl)}$path"
+            runCatching {
+                val req = Request.Builder().url(url).get().build()
+                http.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}")
+                    val body = resp.body?.string() ?: throw IOException("Empty response")
+                    VectorJson.decodeFromString<T>(body)
+                }
+            }
+        }
+
+    private suspend inline fun <reified T> postJson(
+        baseUrl: String,
+        path: String,
+        payload: JsonObject,
+        readTimeoutSec: Long? = null,
+    ): Result<T> = withContext(Dispatchers.IO) {
+        val url = "${DriveMath.normalizeServerUrl(baseUrl)}$path"
+        val client = if (readTimeoutSec != null) {
+            http.newBuilder().readTimeout(readTimeoutSec, TimeUnit.SECONDS).build()
+        } else {
+            http
+        }
+        runCatching {
+            val req = Request.Builder()
+                .url(url)
+                .post(payload.toString().toRequestBody(jsonMedia))
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) throw IOException("HTTP ${resp.code}")
+                val body = resp.body?.string() ?: "{}"
+                VectorJson.decodeFromString<T>(body)
+            }
+        }
+    }
+
+    companion object {
+        fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
+            .connectTimeout(4, TimeUnit.SECONDS)
+            .readTimeout(6, TimeUnit.SECONDS)
+            .writeTimeout(4, TimeUnit.SECONDS)
+            .pingInterval(15, TimeUnit.SECONDS)
+            .build()
+    }
+}

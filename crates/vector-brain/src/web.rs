@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use vector_proto::{
-    frame_tag, BodyCommand, BodyEvent, ChirpPreset, CliffCalibStage, Emotion, FlashlightMode,
+    frame_tag, BodyCommand, BodyEvent, ChirpPreset, CliffCalibStage, Emotion,
 };
 
 const COCKPIT_HTML: &str = include_str!("cockpit.html");
@@ -24,6 +24,7 @@ pub fn router(state: Arc<BrainState>) -> Router {
         .route("/ws/body", get(ws_body_handler))
         .route("/ws/cockpit", get(ws_cockpit_handler))
         .route("/api/status", get(api_status))
+        .route("/api/capabilities", get(api_capabilities))
         .route("/api/snapshot.jpg", get(api_snapshot))
         .route("/api/map", get(api_map))
         .route("/api/world", get(api_world))
@@ -61,6 +62,7 @@ async fn api_status(State(state): State<Arc<BrainState>>) -> Json<Value> {
     let logs: Vec<_> = state.logs.read().await.iter().cloned().collect();
     let cfg = state.cfg.read().await.clone();
     let fl_policy = *state.flashlight_policy.read().await;
+    let map_revision = state.current_map_revision();
     Json(json!({
         "robot": robot,
         "mode": mode,
@@ -70,8 +72,51 @@ async fn api_status(State(state): State<Arc<BrainState>>) -> Json<Value> {
         "flashlight_policy": fl_policy,
         "quiet_enabled": cfg.quiet_enabled,
         "quiet_now": cfg.is_quiet_hours_now(),
+        "map_revision": map_revision,
         "logs": logs
     }))
+}
+
+pub fn capabilities_payload() -> Value {
+    json!({
+        "api_version": 1,
+        "modes": [
+            { "id": "curious_roam", "label": "Frontier Roam", "primary": true },
+            { "id": "scan_360", "label": "Scan 360°", "primary": false },
+            { "id": "returning_home", "label": "Return Home", "primary": false },
+            { "id": "visual_docking", "label": "Visual Dock", "primary": false },
+            { "id": "idle", "label": "Idle / Hold", "primary": false },
+            { "id": "quiet_sleep", "label": "Sleep", "primary": false }
+        ],
+        "emotions": [
+            { "id": "happy", "label": "Happy", "chirp": "happy" },
+            { "id": "curious", "label": "Curious", "chirp": "curious" },
+            { "id": "listening", "label": "Listening", "chirp": "listening" },
+            { "id": "thinking", "label": "Thinking", "chirp": "thinking" },
+            { "id": "alert", "label": "Alert", "chirp": "alert" },
+            { "id": "startled", "label": "Startled", "chirp": "startled" },
+            { "id": "sleepy", "label": "Sleepy", "chirp": "sleepy" },
+            { "id": "neutral", "label": "Neutral", "chirp": "ack" }
+        ],
+        "flashlight_policies": [
+            { "id": "auto", "label": "Auto" },
+            { "id": "visor", "label": "Visor" },
+            { "id": "full_white", "label": "Full White" },
+            { "id": "off", "label": "Off" }
+        ],
+        "features": {
+            "two_point_cliff_calib": true,
+            "keepout_lines": true,
+            "clear_hazards": true,
+            "quiet_hours": true,
+            "ask": true,
+            "say": true
+        }
+    })
+}
+
+async fn api_capabilities() -> Json<Value> {
+    Json(capabilities_payload())
 }
 
 async fn api_snapshot(State(state): State<Arc<BrainState>>) -> Response {
@@ -317,16 +362,7 @@ async fn api_flashlight(
             _ => FlashlightPolicy::Auto,
         }
     };
-    *state.flashlight_policy.write().await = policy;
-    let immediate = match policy {
-        FlashlightPolicy::Off => Some(FlashlightMode::Off),
-        FlashlightPolicy::Visor => Some(FlashlightMode::Visor),
-        FlashlightPolicy::FullWhite => Some(FlashlightMode::FullWhite),
-        FlashlightPolicy::Auto => None,
-    };
-    if let Some(m) = immediate {
-        state.send_body_cmd(BodyCommand::SetFlashlight { mode: m }).await;
-    }
+    state.set_flashlight_policy(policy).await;
     state.log("light", format!("Flashlight policy -> {:?}", policy)).await;
     Json(json!({ "ok": true, "policy": policy }))
 }
@@ -351,6 +387,7 @@ async fn api_quiet(
             low_battery_volts: None,
         })
         .await;
+    state.broadcast_quiet(enabled, now);
     Json(json!({ "ok": true, "quiet_enabled": enabled, "quiet_now": now }))
 }
 
@@ -519,5 +556,49 @@ async fn handle_body_event(state: &Arc<BrainState>, ev: BodyEvent) {
                 .log("safety", format!("Safety trip {:?}: {} ({})", trip, detail, now_ms()))
                 .await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::BrainConfig;
+    use crate::familiar::AiBridge;
+
+    #[test]
+    fn capabilities_contains_modes_emotions_and_features() {
+        let caps = capabilities_payload();
+        assert_eq!(caps["api_version"], 1);
+        assert!(caps["modes"].as_array().unwrap().len() >= 6);
+        assert!(caps["emotions"].as_array().unwrap().len() >= 8);
+        assert!(caps["flashlight_policies"].as_array().unwrap().len() == 4);
+        assert_eq!(caps["features"]["keepout_lines"], true);
+        assert_eq!(caps["features"]["two_point_cliff_calib"], true);
+    }
+
+    #[tokio::test]
+    async fn cockpit_broadcasts_flashlight_quiet_and_map_updates() {
+        let cfg = BrainConfig::load();
+        let ai = AiBridge::new(cfg.clone()).unwrap();
+        let (mic_tx, _mic_rx) = mpsc::channel(4);
+        let (touch_tx, _touch_rx) = mpsc::channel(4);
+        let state = BrainState::new(cfg, ai, mic_tx, touch_tx);
+        let mut rx = state.cockpit_tx.subscribe();
+
+        state.set_flashlight_policy(FlashlightPolicy::Visor).await;
+        let msg1: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+        assert_eq!(msg1["type"], "flashlight");
+        assert_eq!(msg1["policy"], "visor");
+
+        state.broadcast_quiet(true, false);
+        let msg2: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+        assert_eq!(msg2["type"], "quiet");
+        assert_eq!(msg2["quiet_enabled"], true);
+        assert_eq!(msg2["quiet_now"], false);
+
+        let rev = state.bump_map_revision();
+        let msg3: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+        assert_eq!(msg3["type"], "map_updated");
+        assert_eq!(msg3["revision"], rev);
     }
 }
