@@ -176,10 +176,10 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
 
                 match roam_state {
                     0 => {
-                        // Gentle forward cruise
+                        // Smooth forward cruise
                         state.send_body_cmd(BodyCommand::SetMotors {
-                            left: 0.36,
-                            right: 0.36,
+                            left: 0.46,
+                            right: 0.46,
                             lift: 0.0,
                             head: 0.0,
                             ttl_ms: 280,
@@ -210,8 +210,8 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                     1 => {
                         // Back away safely
                         state.send_body_cmd(BodyCommand::SetMotors {
-                            left: -0.35,
-                            right: -0.35,
+                            left: -0.45,
+                            right: -0.45,
                             lift: 0.0,
                             head: 0.0,
                             ttl_ms: 250,
@@ -224,8 +224,8 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                     2 => {
                         // Pivot to open corridor
                         state.send_body_cmd(BodyCommand::SetMotors {
-                            left: 0.40 * roam_turn_dir,
-                            right: -0.40 * roam_turn_dir,
+                            left: 0.50 * roam_turn_dir,
+                            right: -0.50 * roam_turn_dir,
                             lift: 0.0,
                             head: 0.0,
                             ttl_ms: 250,

@@ -21,8 +21,8 @@ pub struct SafetyConfig {
 impl Default for SafetyConfig {
     fn default() -> Self {
         Self {
-            cliff_thresholds: [85, 85, 85, 85],
-            cliff_baseline: [400, 400, 400, 400],
+            cliff_thresholds: [18, 18, 18, 18],
+            cliff_baseline: [120, 120, 120, 120],
             low_battery_volts: 3.65,
             max_body_temp_c: 62,
             quiet_mode: false,
@@ -63,7 +63,7 @@ pub struct SafetyGuardian {
     motor_deadline: Instant,
     last_brain_rx: Instant,
     stall_since: Option<Instant>,
-    last_enc: [i32; 2],
+    stall_anchor_enc: [i32; 2],
     pub last_trip: SafetyTrip,
     pub last_trip_detail: String,
     touch_baseline: f32,
@@ -78,7 +78,7 @@ impl SafetyGuardian {
             motor_deadline: now,
             last_brain_rx: now,
             stall_since: None,
-            last_enc: [0; 2],
+            stall_anchor_enc: [0; 2],
             last_trip: SafetyTrip::None,
             last_trip_detail: String::new(),
             touch_baseline: 0.0,
@@ -104,12 +104,12 @@ impl SafetyGuardian {
         self.last_brain_rx.elapsed().as_secs_f32()
     }
 
-    /// Calibrate cliff thresholds to 45% of current floor readings (safe for dark floors/rugs).
+    /// Calibrate cliff thresholds to 45% of current floor readings (safe for dark hardwood floors/rugs).
     pub fn calibrate_cliffs(&mut self, current_cliffs: [u16; 4]) -> ([u16; 4], [u16; 4]) {
         let mut thresh = [0u16; 4];
         for i in 0..4 {
             let t = ((current_cliffs[i] as f32) * 0.45).round() as u16;
-            thresh[i] = t.clamp(40, 500);
+            thresh[i] = t.clamp(12, 400);
         }
         self.config.cliff_baseline = current_cliffs;
         self.config.cliff_thresholds = thresh;
@@ -183,19 +183,34 @@ impl SafetyGuardian {
             }
         }
 
-        // 4. Wheel stall protection (commanded wheel speed > 0.35 with no encoder movement for 750ms)
-        let wheels_cmd = out.left.abs().max(out.right.abs()) > 0.35;
-        let enc_moved = (spine.encoders[0].pos - self.last_enc[0]).abs() > 2
-            || (spine.encoders[1].pos - self.last_enc[1]).abs() > 2;
-        self.last_enc = [spine.encoders[0].pos, spine.encoders[1].pos];
+        // 4. Wheel stall protection: anchor encoder position when wheel motion begins,
+        //    only trip if wheels fail to advance >= 8 ticks over 1100 ms.
+        let wheels_cmd = out.left.abs().max(out.right.abs()) > 0.30;
+        let cur_enc = [spine.encoders[0].pos, spine.encoders[1].pos];
 
-        if wheels_cmd && !enc_moved {
-            let since = *self.stall_since.get_or_insert(now);
-            if now.duration_since(since) > Duration::from_millis(750) {
-                out.left = 0.0;
-                out.right = 0.0;
-                trip = SafetyTrip::Stall;
-                detail = "wheel stall timeout".to_string();
+        if wheels_cmd {
+            match self.stall_since {
+                None => {
+                    self.stall_since = Some(now);
+                    self.stall_anchor_enc = cur_enc;
+                }
+                Some(since) => {
+                    let moved = (cur_enc[0] - self.stall_anchor_enc[0]).abs() >= 8
+                        || (cur_enc[1] - self.stall_anchor_enc[1]).abs() >= 8;
+                    if moved {
+                        // Healthy motion: reset stall window & anchor
+                        self.stall_since = Some(now);
+                        self.stall_anchor_enc = cur_enc;
+                    } else if now.duration_since(since) > Duration::from_millis(1100) {
+                        out.left = 0.0;
+                        out.right = 0.0;
+                        trip = SafetyTrip::Stall;
+                        detail = format!(
+                            "wheel stall timeout (enc={:?}, tx={} nack={})",
+                            cur_enc, spine.tx_frames, spine.nack_count
+                        );
+                    }
+                }
             }
         } else {
             self.stall_since = None;

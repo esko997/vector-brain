@@ -8,8 +8,8 @@ pub const GRID_W: usize = 200;
 pub const GRID_H: usize = 200;
 pub const CELL_MM: f32 = 40.0;
 
-/// Vector physical constants (approx mm/tick for Anki Vector treads)
-const WHEEL_MM_PER_TICK: f32 = 0.255;
+/// Vector physical constants from Anki HAL: (0.96 * 29.0 * 0.25 * PI) / 172.3 = 0.1269 mm/tick
+const WHEEL_MM_PER_TICK: f32 = 0.1269;
 const WHEELBASE_MM: f32 = 48.0;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Default)]
@@ -122,8 +122,8 @@ impl SpatialMap {
 
     /// Update pose from wheel encoders + gravity-projected IMU gyro yaw, and raycast ToF proximity into the 2D grid.
     pub fn update_from_telemetry(&mut self, t: &TelemetryFrame) {
-        let r_enc = t.encoders[0].pos;
-        let l_enc = -t.encoders[1].pos; // left wheel is inverted on Spine
+        let l_enc = t.encoders[0].pos;
+        let r_enc = -t.encoders[1].pos; // MOTOR_RIGHT is inverted in Anki HAL
 
         if t.on_charger {
             // Re-anchor smoothly to charger origin when physically docked

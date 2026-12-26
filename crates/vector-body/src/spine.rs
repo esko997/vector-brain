@@ -63,9 +63,10 @@ const _: () = assert!(std::mem::size_of::<SpineDataFrame>() == 768);
 struct SpineCtrlFrame {
     seq: u32,
     flags: u32,
+    /// [left_wheel, right_wheel, lift, head] matching Anki HeadToBody::motorPower[4]
     motors: [i16; 4],
-    leds: [u8; 12],
-    _reserved: [u8; 36],
+    leds: [u8; 16],
+    _reserved: [u8; 32],
 }
 
 const _: () = assert!(std::mem::size_of::<SpineCtrlFrame>() == 64);
@@ -115,8 +116,11 @@ pub struct SpineSnapshot {
     pub valid: bool,
     pub seq: u32,
     pub rx_frames: u64,
+    pub tx_frames: u64,
     pub crc_errors: u64,
-    /// [right_wheel, left_wheel, lift, head]
+    pub nack_count: u64,
+    pub last_ack: i32,
+    /// [left_wheel, right_wheel, lift, head]
     pub encoders: [MotorEncoder; 4],
     /// [FL, FR, BL, BR]
     pub cliffs: [u16; 4],
@@ -132,10 +136,10 @@ pub struct SpineSnapshot {
 
 #[derive(Debug, Clone, Copy, Default)]
 struct ControlState {
-    /// Raw Spine PWM values [right_wheel, left_wheel, lift, head]
+    /// Raw Spine PWM values [left_wheel, right_wheel, lift, head]
     motors: [i16; 4],
-    /// [back_r,g,b, mid_r,g,b, front_r,g,b, front_r,g,b]
-    leds: [u8; 12],
+    /// [back_r,g,b, mid_r,g,b, front_r,g,b, front_r,g,b, 0,0,0,0]
+    leds: [u8; 16],
 }
 
 pub struct SpineBus {
@@ -194,18 +198,17 @@ impl SpineBus {
     }
 
     /// Set normalized motors: left/right wheels [-1..1], lift [-1..1], head [-1..1].
-    /// Handles Vector's left wheel sign inversion and safe PWM scaling.
+    /// Matches Anki HAL::MotorSetPower (MOTOR_LEFT=0 +1, MOTOR_RIGHT=1 -1, MOTOR_LIFT=2 +1, MOTOR_HEAD=3 +1, scale=32767).
     pub fn set_motors_normalized(&self, left: f32, right: f32, lift: f32, head: f32) {
-        // Max safe PWM magnitude: 16000 (out of 32767) keeps speed controlled & smooth
         let clamp_pwm = |v: f32, scale: f32| -> i16 {
-            (v.clamp(-1.0, 1.0) * scale).round().clamp(-30000.0, 30000.0) as i16
+            (v.clamp(-1.0, 1.0) * scale).round().clamp(-32767.0, 32767.0) as i16
         };
-        let rw = clamp_pwm(right, 16000.0);
-        let lw = clamp_pwm(-left, 16000.0); // left wheel is inverted on Spine
-        let lf = clamp_pwm(lift, 14000.0);
-        let hd = clamp_pwm(head, 12000.0);
+        let lw = clamp_pwm(left, 32767.0);
+        let rw = clamp_pwm(-right, 32767.0); // MOTOR_RIGHT direction = -1.0 in Anki HAL
+        let lf = clamp_pwm(lift, 32767.0);
+        let hd = clamp_pwm(head, 32767.0);
         let mut c = self.ctrl.lock().unwrap();
-        c.motors = [rw, lw, lf, hd];
+        c.motors = [lw, rw, lf, hd];
     }
 
     pub fn stop_motors(&self) {
@@ -220,6 +223,7 @@ impl SpineBus {
             middle[0], middle[1], middle[2],
             front[0], front[1], front[2],
             front[0], front[1], front[2],
+            0, 0, 0, 0,
         ];
     }
 
@@ -249,9 +253,11 @@ impl Drop for SpineBus {
 }
 
 fn open_spine_uart() -> Result<i32> {
+    use std::os::unix::fs::OpenOptionsExt;
     let file = OpenOptions::new()
         .read(true)
         .write(true)
+        .custom_flags(libc::O_NONBLOCK)
         .open("/dev/ttyHS0")
         .context("open /dev/ttyHS0")?;
     let fd = file.as_raw_fd();
@@ -310,7 +316,7 @@ fn send_ctrl(fd: i32, seq: u32, state: ControlState) {
         flags: 0,
         motors: state.motors,
         leds: state.leds,
-        _reserved: [0; 36],
+        _reserved: [0; 32],
     };
     let bytes = unsafe {
         std::slice::from_raw_parts(
@@ -335,7 +341,10 @@ fn spine_thread(
     let start_t = Instant::now();
     let mut sent_mode_change = false;
     let mut rx_count = 0u64;
+    let mut tx_count = 0u64;
     let mut crc_errors = 0u64;
+    let mut nack_count = 0u64;
+    let mut last_ack = 0i32;
 
     // 1-pole DC blocker state for 16 kHz mono mic signal
     let mut dc_prev_x = 0.0f32;
@@ -345,15 +354,17 @@ fn spine_thread(
     send_spine_frame(fd, FRAME_VERSION, &[]);
     send_ctrl(fd, tx_seq, ControlState::default());
     tx_seq = tx_seq.wrapping_add(1);
+    tx_count += 1;
 
     let header_bytes = SPINE_RX_HEADER.to_le_bytes();
 
     while !stop.load(Ordering::Relaxed) {
-        // 100 Hz TX control frame
-        if last_tx.elapsed() >= Duration::from_millis(10) {
+        // 200 Hz TX control frame (every 5 ms, matching Anki HAL::Step & syscon MOTOR_SERVICE_COUNTDOWN=4)
+        if last_tx.elapsed() >= Duration::from_millis(5) {
             let state = *ctrl.lock().unwrap();
             send_ctrl(fd, tx_seq, state);
             tx_seq = tx_seq.wrapping_add(1);
+            tx_count += 1;
             last_tx = Instant::now();
 
             // If no dataframes arrived after 350ms, try sending mode change once
@@ -363,13 +374,13 @@ fn spine_thread(
             }
         }
 
-        // Poll RX with 4 ms timeout so we drain 200 Hz frames promptly without busy-spinning
+        // Poll RX with 2 ms timeout so we drain 200 Hz frames & transmit at 200 Hz cleanly
         let mut pfd = libc::pollfd {
             fd,
             events: libc::POLLIN,
             revents: 0,
         };
-        let prc = unsafe { libc::poll(&mut pfd, 1, 4) };
+        let prc = unsafe { libc::poll(&mut pfd, 1, 2) };
         if prc > 0 && (pfd.revents & libc::POLLIN) != 0 {
             let n = unsafe { libc::read(fd, tmp.as_mut_ptr() as *mut libc::c_void, tmp.len()) };
             if n > 0 {
@@ -424,7 +435,13 @@ fn spine_thread(
                 continue;
             }
 
-            if frame_type == FRAME_DATA && frame_size == 768 {
+            if frame_type == FRAME_KEEP_ALIVE && frame_size == 4 {
+                let ack = i32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                last_ack = ack;
+                if ack < 0 {
+                    nack_count += 1;
+                }
+            } else if frame_type == FRAME_DATA && frame_size == 768 {
                 let df: SpineDataFrame = unsafe {
                     std::ptr::read_unaligned(payload.as_ptr() as *const SpineDataFrame)
                 };
@@ -463,7 +480,10 @@ fn spine_thread(
                 s.valid = true;
                 s.seq = df.seq;
                 s.rx_frames = rx_count;
+                s.tx_frames = tx_count;
                 s.crc_errors = crc_errors;
+                s.nack_count = nack_count;
+                s.last_ack = last_ack;
                 for m in 0..4 {
                     s.encoders[m] = MotorEncoder {
                         pos: df.motors[m].pos,

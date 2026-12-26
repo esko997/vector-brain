@@ -57,6 +57,9 @@ fn main() -> Result<()> {
     if args.iter().any(|a| a == "--probe") {
         return run_probe(&esn);
     }
+    if args.iter().any(|a| a == "--motor-test") {
+        return run_motor_test();
+    }
 
     let mut brain_url = std::env::var("VECTOR_BRAIN_URL").ok();
     let mut cam_fps: u8 = 5;
@@ -375,6 +378,63 @@ fn run_daemon(esn: &str, hw: u32, brain_url: &str, cam_fps: u8) -> Result<()> {
     spine.stop_motors();
     spine.set_leds([0, 0, 0], [0, 0, 0], [0, 0, 0]);
     lcd.shutdown();
+    Ok(())
+}
+
+fn run_motor_test() -> Result<()> {
+    let spine = SpineBus::start()?;
+    spine.set_leds([0, 255, 120], [0, 120, 255], [255, 80, 0]);
+    std::thread::sleep(Duration::from_millis(120));
+    let s0 = spine.snapshot();
+    eprintln!(
+        "[motor-test] start: rx={} tx={} crc_err={} nack={} last_ack={} enc=[L:{}, R:{}, Lift:{}, Head:{}]",
+        s0.rx_frames, s0.tx_frames, s0.crc_errors, s0.nack_count, s0.last_ack,
+        s0.encoders[0].pos, s0.encoders[1].pos, s0.encoders[2].pos, s0.encoders[3].pos
+    );
+
+    // Gentle head nod up then down (safe even on charger)
+    spine.set_motors_normalized(0.0, 0.0, 0.0, 0.55);
+    std::thread::sleep(Duration::from_millis(320));
+    let s1 = spine.snapshot();
+    eprintln!(
+        "[motor-test] after head +0.55: tx={} nack={} enc=[L:{}, R:{}, Lift:{}, Head:{}] (dHead={})",
+        s1.tx_frames, s1.nack_count,
+        s1.encoders[0].pos, s1.encoders[1].pos, s1.encoders[2].pos, s1.encoders[3].pos,
+        s1.encoders[3].pos - s0.encoders[3].pos
+    );
+
+    spine.set_motors_normalized(0.0, 0.0, 0.0, -0.55);
+    std::thread::sleep(Duration::from_millis(320));
+    spine.stop_motors();
+    let s2 = spine.snapshot();
+    eprintln!(
+        "[motor-test] after head -0.55: tx={} nack={} enc=[L:{}, R:{}, Lift:{}, Head:{}] (dHead={})",
+        s2.tx_frames, s2.nack_count,
+        s2.encoders[0].pos, s2.encoders[1].pos, s2.encoders[2].pos, s2.encoders[3].pos,
+        s2.encoders[3].pos - s1.encoders[3].pos
+    );
+
+    // Gentle lift raise then lower
+    spine.set_motors_normalized(0.0, 0.0, 0.60, 0.0);
+    std::thread::sleep(Duration::from_millis(320));
+    let s3 = spine.snapshot();
+    eprintln!(
+        "[motor-test] after lift +0.60: tx={} nack={} enc=[L:{}, R:{}, Lift:{}, Head:{}] (dLift={})",
+        s3.tx_frames, s3.nack_count,
+        s3.encoders[0].pos, s3.encoders[1].pos, s3.encoders[2].pos, s3.encoders[3].pos,
+        s3.encoders[2].pos - s2.encoders[2].pos
+    );
+
+    spine.set_motors_normalized(0.0, 0.0, -0.55, 0.0);
+    std::thread::sleep(Duration::from_millis(320));
+    spine.stop_motors();
+    let s4 = spine.snapshot();
+    eprintln!(
+        "[motor-test] after lift -0.55: tx={} nack={} enc=[L:{}, R:{}, Lift:{}, Head:{}] (dLift={})",
+        s4.tx_frames, s4.nack_count,
+        s4.encoders[0].pos, s4.encoders[1].pos, s4.encoders[2].pos, s4.encoders[3].pos,
+        s4.encoders[2].pos - s3.encoders[2].pos
+    );
     Ok(())
 }
 
