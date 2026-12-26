@@ -125,6 +125,8 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
     let mut vision_task: Option<(tokio::task::JoinHandle<Option<vision::VisionResult>>, Instant)> = None;
     let mut vision_frame_at = Instant::now() - Duration::from_secs(60);
     let mut vision_stale_marked = true;
+    // 2-frame temporal confirmation for native_chevron to kill 1-frame flicker false positives
+    let mut charger_confirm: Option<(f32, u8)> = None;
 
     // Frontier bookkeeping
     let mut frontier_blacklist: Vec<(f32, f32, Instant)> = Vec::new();
@@ -267,12 +269,36 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                     vision_frame_at = frame_at;
                     vision_stale_marked = false;
 
+                    // Require usable lighting (luma >= 10 or flashlight on) and 2 consecutive
+                    // spatially consistent frames for native_chevron to eliminate floor-glare flicker!
+                    let dark_noisy = telem.cam_luma < 10.0 && telem.flashlight == FlashlightMode::Off;
+                    let confirmed_charger = if !vres.charger_detected || dark_noisy {
+                        charger_confirm = None;
+                        false
+                    } else if vres.charger_source == "apriltag" {
+                        charger_confirm = Some((vres.charger_cx_norm, 2));
+                        true
+                    } else {
+                        let streak = match charger_confirm {
+                            Some((prev_cx, n)) if (prev_cx - vres.charger_cx_norm).abs() < 0.18 => {
+                                n.saturating_add(1)
+                            }
+                            _ => 1,
+                        };
+                        charger_confirm = Some((vres.charger_cx_norm, streak));
+                        streak >= 2
+                    };
+
                     let mut vis = state.vision.write().await;
-                    vis.charger_detected = vres.charger_detected;
-                    vis.charger_cx_norm = vres.charger_cx_norm;
-                    vis.charger_size_norm = vres.charger_size_norm;
-                    vis.charger_dist_mm = vres.charger_dist_mm;
-                    vis.charger_source = vres.charger_source.to_string();
+                    vis.charger_detected = confirmed_charger;
+                    vis.charger_cx_norm = if confirmed_charger { vres.charger_cx_norm } else { 0.0 };
+                    vis.charger_size_norm = if confirmed_charger { vres.charger_size_norm } else { 0.0 };
+                    vis.charger_dist_mm = if confirmed_charger { vres.charger_dist_mm } else { 0.0 };
+                    vis.charger_source = if confirmed_charger {
+                        vres.charger_source.to_string()
+                    } else {
+                        "none".to_string()
+                    };
                     vis.detected_tags = vres.tags.iter().map(|t| t.to_ui()).collect();
                     if reloc_kf.is_some() {
                         vis.visual_reloc_kf = reloc_kf;

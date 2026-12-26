@@ -694,45 +694,74 @@ fn detect_native_charger_marker(gray: &[u8], w: usize, h: usize) -> (bool, f32, 
 
             let bw = max_x - min_x + 1;
             let bh = max_y - min_y + 1;
-            if bw < 16 || bh < 16 || bw > 155 || bh > 155 {
+            // Real charger backplate icon is compact (<= 35% of frame width) and nearly square;
+            // rejects Vector's wide U-shaped lift frame (45%+ width) and long shadows!
+            if bw < 18 || bh < 18 || bw > 112 || bh > 112 {
                 continue;
             }
             let aspect = bw as f32 / bh as f32;
-            if aspect < 0.62 || aspect > 1.60 {
+            if aspect < 0.72 || aspect > 1.42 {
                 continue;
             }
 
+            // Require ALL FOUR border edges (top, bottom, left, right) to be individually dark
+            // and uniform — immediately rejects Vector's open-top U-shaped lift and floor glares!
             let margin_x = (bw / 7).max(2);
             let margin_y = (bh / 7).max(2);
-            let mut border_sum = 0u32;
-            let mut border_n = 0u32;
+            let (mut top_s, mut top_n) = (0u32, 0u32);
+            let (mut bot_s, mut bot_n) = (0u32, 0u32);
+            let (mut lft_s, mut lft_n) = (0u32, 0u32);
+            let (mut rgt_s, mut rgt_n) = (0u32, 0u32);
             for dy in 0..bh {
                 for dx in 0..bw {
-                    if dx < margin_x || dx >= bw - margin_x || dy < margin_y || dy >= bh - margin_y
-                    {
-                        border_sum += gray[(min_y + dy) * w + (min_x + dx)] as u32;
-                        border_n += 1;
+                    let v = gray[(min_y + dy) * w + (min_x + dx)] as u32;
+                    if dy < margin_y {
+                        top_s += v;
+                        top_n += 1;
+                    }
+                    if dy >= bh - margin_y {
+                        bot_s += v;
+                        bot_n += 1;
+                    }
+                    if dx < margin_x {
+                        lft_s += v;
+                        lft_n += 1;
+                    }
+                    if dx >= bw - margin_x {
+                        rgt_s += v;
+                        rgt_n += 1;
                     }
                 }
             }
-            let border_mean = border_sum as f32 / border_n.max(1) as f32;
-            if border_mean > 95.0 {
+            let top_m = top_s as f32 / top_n.max(1) as f32;
+            let bot_m = bot_s as f32 / bot_n.max(1) as f32;
+            let lft_m = lft_s as f32 / lft_n.max(1) as f32;
+            let rgt_m = rgt_s as f32 / rgt_n.max(1) as f32;
+            let side_max = top_m.max(bot_m).max(lft_m).max(rgt_m);
+            let side_min = top_m.min(bot_m).min(lft_m).min(rgt_m);
+            if side_max > 78.0 || (side_max - side_min) > 26.0 {
                 continue;
             }
+            let border_mean = 0.25 * (top_m + bot_m + lft_m + rgt_m);
 
-            // Adaptive local contrast relative to the dark backplate surround
-            let bright_cut = (border_mean + 26.0).min(170.0);
+            // Adaptive local contrast + crisp stroke-edge check (rejects smooth blurry floor glare!)
+            let bright_cut = (border_mean + 30.0).min(170.0);
             let dark_cut = border_mean + 14.0;
             let mut inner_bright = 0u32;
             let mut inner_bright_sum = 0u32;
             let mut inner_dark = 0u32;
             let mut sym_diff = 0u32;
             let mut sym_n = 0u32;
+            let mut sharp_edges = 0u32;
+            let mut inner_px = 0u32;
 
             for dy in margin_y..(bh - margin_y) {
                 for dx in margin_x..(bw - margin_x) {
-                    let v = gray[(min_y + dy) * w + (min_x + dx)] as u32;
+                    let py = min_y + dy;
+                    let px = min_x + dx;
+                    let v = gray[py * w + px] as u32;
                     let vf = v as f32;
+                    inner_px += 1;
                     if vf >= bright_cut {
                         inner_bright += 1;
                         inner_bright_sum += v;
@@ -740,29 +769,36 @@ fn detect_native_charger_marker(gray: &[u8], w: usize, h: usize) -> (bool, f32, 
                         inner_dark += 1;
                     }
                     if dx < bw / 2 {
-                        let mv = gray[(min_y + dy) * w + (min_x + bw - 1 - dx)] as i32;
+                        let mv = gray[py * w + (min_x + bw - 1 - dx)] as i32;
                         sym_diff += (v as i32 - mv).unsigned_abs();
                         sym_n += 1;
+                    }
+                    let gx = (v as i32 - gray[py * w + px.saturating_sub(1)] as i32).unsigned_abs();
+                    let gy = (v as i32 - gray[py.saturating_sub(1) * w + px] as i32).unsigned_abs();
+                    if gx + gy >= 22 {
+                        sharp_edges += 1;
                     }
                 }
             }
 
-            if inner_bright < 8 || inner_dark < 6 {
+            if inner_bright < 10 || inner_dark < 8 {
                 continue;
             }
             let bright_mean = inner_bright_sum as f32 / inner_bright as f32;
             let contrast = bright_mean - border_mean;
             let sym_err = sym_diff as f32 / sym_n.max(1) as f32;
-            let sym_norm = sym_err / contrast.max(28.0);
+            let sym_norm = sym_err / contrast.max(30.0);
             let inner_total = (inner_bright + inner_dark).max(1) as f32;
             let bright_frac = inner_bright as f32 / inner_total;
+            let edge_frac = sharp_edges as f32 / inner_px.max(1) as f32;
 
-            if contrast >= 28.0
+            if contrast >= 36.0
                 && bright_frac > 0.16
-                && bright_frac < 0.85
-                && sym_norm < 0.58
+                && bright_frac < 0.72
+                && sym_norm < 0.42
+                && edge_frac >= 0.06
             {
-                let score = contrast * 0.9 + (0.65 - sym_norm) * 70.0 + (95.0 - border_mean) * 0.4;
+                let score = contrast * 0.9 + (0.50 - sym_norm) * 90.0 + (82.0 - border_mean) * 0.4;
                 if score > best_score {
                     best_score = score;
                     best_cx = ((min_x as f32 + bw as f32 * 0.5) / w as f32) * 2.0 - 1.0;
@@ -774,7 +810,7 @@ fn detect_native_charger_marker(gray: &[u8], w: usize, h: usize) -> (bool, f32, 
         }
     }
 
-    (best_score > 68.0, best_cx, best_sz, best_dist)
+    (best_score > 78.0, best_cx, best_sz, best_dist)
 }
 
 /// Optional printable HTML page of `tag36h11` AprilTags (not required — tag-free visual memory works automatically!).
@@ -937,6 +973,30 @@ mod tests {
         assert!(cx.abs() < 0.15);
         assert!(sz > 0.08);
         assert!(dist > 80.0 && dist < 800.0);
+    }
+
+    #[test]
+    fn rejects_open_top_lift_frame_with_blurry_floor_glare() {
+        let (w, h) = (320, 240);
+        // Simulate Vector's black U-shaped lift framing a bright symmetric floor reflection
+        let mut gray = vec![55u8; w * h];
+        // Left, right, and bottom lift bars (open top!)
+        for y in 40..195 {
+            for x in 55..78 { gray[y * w + x] = 15; }
+            for x in 242..265 { gray[y * w + x] = 15; }
+        }
+        for y in 165..195 {
+            for x in 55..265 { gray[y * w + x] = 15; }
+        }
+        // Soft Gaussian-like floor glare in center
+        for y in 95..160 {
+            for x in 115..205 {
+                let d2 = ((x as f32 - 160.0).powi(2) + (y as f32 - 128.0).powi(2)) / 900.0;
+                gray[y * w + x] = (55.0 + 140.0 * (-d2).exp()).clamp(0.0, 255.0) as u8;
+            }
+        }
+        let (detected, _, _, _) = detect_native_charger_marker(&gray, w, h);
+        assert!(!detected, "lift frame + floor reflection must NOT trigger charger detection");
     }
 
     #[test]
