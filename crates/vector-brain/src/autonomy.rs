@@ -100,6 +100,7 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
     // Frontier bookkeeping
     let mut frontier_blacklist: Vec<(f32, f32, Instant)> = Vec::new();
     let mut roam_frontier: Option<(f32, f32)> = None;
+    let mut roam_phase = crate::map::ExplorePhase::Macro;
     let mut roam_frontier_aborts = 0u8;
     let mut no_frontier_since: Option<Instant> = None;
 
@@ -119,7 +120,7 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
     let mut roam_turn_dir = 1.0f32;
     let mut roam_state_until = Instant::now();
     let mut sweep_anchor_yaw = 0.0f32;
-    let mut next_sweep_at = Instant::now() + Duration::from_secs(6);
+    let mut next_sweep_at = Instant::now() + Duration::from_secs(14);
     let mut last_hazard_trip_at = Instant::now() - Duration::from_secs(10);
     let mut charger_rollout_start: Option<Instant> = None;
     let mut active_flashlight = FlashlightMode::Off;
@@ -860,34 +861,46 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                             continue;
                         }
 
-                        // Frontier-driven A* planning: if no active waypoints, pick best unexplored frontier!
+                        // Frontier-driven A* planning: two-phase Breadth-First Macro -> Fill-In!
                         let mut next_wp = state.nav_waypoints.read().await.front().copied();
                         if next_wp.is_none() {
                             frontier_blacklist.retain(|b| b.2 > now);
                             let avoid: Vec<(f32, f32)> = frontier_blacklist.iter().map(|b| (b.0, b.1)).collect();
                             // Plan under a map read lock only, then store the result: never hold
                             // nav_waypoints across map locking + A*
-                            let (target, plan) = {
+                            let (pick, plan) = {
                                 let map = state.map.read().await;
-                                match map.find_best_frontier_excluding(&avoid) {
-                                    Some((fx, fy)) => (Some((fx, fy)), map.try_plan_path_mm(fx, fy)),
+                                match map.find_best_frontier_detailed(&avoid) {
+                                    Some(p) => (Some(p), map.try_plan_path_mm(p.x_mm, p.y_mm)),
                                     None => (None, None),
                                 }
                             };
-                            match (target, plan) {
-                                (Some(f), Some(path)) => {
+                            match (pick, plan) {
+                                (Some(p), Some(path)) => {
+                                    let f = (p.x_mm, p.y_mm);
                                     state.map.write().await.active_frontier = Some(f);
-                                    let same = roam_frontier.map_or(false, |p| (p.0 - f.0).hypot(p.1 - f.1) < 250.0);
+                                    let same = roam_frontier.map_or(false, |prev| (prev.0 - f.0).hypot(prev.1 - f.1) < 250.0);
                                     if !same {
                                         roam_frontier_aborts = 0;
+                                        let dist_m = (f.0 - pose.x_mm).hypot(f.1 - pose.y_mm) / 1000.0;
+                                        let tag = match p.phase {
+                                            crate::map::ExplorePhase::Macro => "Macro explore",
+                                            crate::map::ExplorePhase::FillIn => "Fill-in explore",
+                                        };
+                                        state.log("map", format!(
+                                            "{} -> ({:.0}, {:.0}) mm ({:.1}m away, {}-cell opening)",
+                                            tag, f.0, f.1, dist_m, p.cells
+                                        )).await;
                                     }
+                                    roam_phase = p.phase;
                                     roam_frontier = Some(f);
                                     no_frontier_since = None;
                                     next_wp = path.first().copied();
                                     *state.nav_waypoints.write().await = path.into();
                                 }
-                                (Some(f), None) => {
+                                (Some(p), None) => {
                                     // No route: skip this frontier for a while and pick another next tick
+                                    let f = (p.x_mm, p.y_mm);
                                     blacklist_frontier(&mut frontier_blacklist, f, now + FRONTIER_UNREACHABLE_TTL);
                                     state.map.write().await.active_frontier = None;
                                     state.log("map", format!(
@@ -937,7 +950,7 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                             } else {
                                 let desired_yaw = dy.atan2(dx);
                                 let err = normalize_angle(desired_yaw - pose.yaw_rad);
-                                if err.abs() > 0.40 {
+                                if err.abs() > 0.44 {
                                     let s = err.signum();
                                     state.send_body_cmd(BodyCommand::SetMotors {
                                         left: -0.44 * s,
@@ -949,8 +962,8 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                                 } else {
                                     let turn = (err * 0.65).clamp(-0.22, 0.22);
                                     state.send_body_cmd(BodyCommand::SetMotors {
-                                        left: (0.46 - turn).clamp(-0.65, 0.65),
-                                        right: (0.46 + turn).clamp(-0.65, 0.65),
+                                        left: (0.48 - turn).clamp(-0.65, 0.65),
+                                        right: (0.48 + turn).clamp(-0.65, 0.65),
                                         lift: 0.0,
                                         head: 0.0,
                                         ttl_ms: 260,
@@ -1086,7 +1099,12 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                         let err = normalize_angle(sweep_anchor_yaw - pose.yaw_rad);
                         if err.abs() < 0.16 || now >= roam_state_until {
                             roam_sub = RoamSubState::Explore;
-                            next_sweep_at = now + Duration::from_secs(8);
+                            // Longer straight corridor legs in Macro phase; tighter sweeps during Fill-In
+                            let sweep_secs = match roam_phase {
+                                crate::map::ExplorePhase::Macro => 16,
+                                crate::map::ExplorePhase::FillIn => 10,
+                            };
+                            next_sweep_at = now + Duration::from_secs(sweep_secs);
                             state.set_face(Emotion::Neutral, None, (0.0, 0.0)).await;
                         } else {
                             let s = err.signum();

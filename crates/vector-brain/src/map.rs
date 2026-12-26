@@ -257,6 +257,31 @@ impl Default for SpatialMap {
     }
 }
 
+/// Exploration policy phase automatically chosen by the frontier planner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExplorePhase {
+    /// Breadth-first macro skeleton discovery: push boldly outward along wide open corridors
+    /// and unexplored compass sectors to sketch overall room dimensions & doorways fast.
+    Macro,
+    /// Detail / resolution fill-in: polish remaining small interior pockets & corners once
+    /// the coarse macro skeleton has no large open frontiers left.
+    FillIn,
+}
+
+/// Selected frontier target with cluster size and exploration phase metadata.
+#[derive(Debug, Clone, Copy)]
+pub struct FrontierPick {
+    pub x_mm: f32,
+    pub y_mm: f32,
+    pub cells: usize,
+    pub phase: ExplorePhase,
+}
+
+/// Minimum frontier cluster width (cells @ 50 mm/cell = 30 cm opening) treated as a
+/// breadth-first "macro" corridor/room opening rather than a local interior pocket.
+const MACRO_FRONTIER_MIN_CELLS: usize = 6;
+const FRONTIER_CLUSTER_MAX_CELLS: usize = 24;
+
 impl SpatialMap {
     fn sibling_path(path: &Path, suffix: &str) -> PathBuf {
         let mut s = path.as_os_str().to_owned();
@@ -965,11 +990,24 @@ impl SpatialMap {
         self.find_best_frontier_excluding(&[])
     }
 
-    /// Like `find_best_frontier`, but skips frontiers near any `blacklist_mm` point and strongly
-    /// prefers frontiers the planner can plausibly reach from the current pose.
+    /// Like `find_best_frontier`, but skips frontiers near any `blacklist_mm` point and uses a
+    /// two-phase **Breadth-First Macro → Fill-In** policy to sketch the coarse floorplan first.
     pub fn find_best_frontier_excluding(&self, blacklist_mm: &[(f32, f32)]) -> Option<(f32, f32)> {
+        self.find_best_frontier_detailed(blacklist_mm).map(|p| (p.x_mm, p.y_mm))
+    }
+
+    /// Two-phase breadth-first frontier planner:
+    /// 1. **Macro (breadth-first):** When any reachable wide opening (`>= 6` cells) exists, cast a
+    ///    wide net by rewarding frontier width, outward reach from the charger, forward heading
+    ///    momentum down open corridors, and unexplored compass sectors.
+    /// 2. **Fill-In (resolution):** Once no reachable macro frontiers remain, switch to local
+    ///    nearest-frontier cleanup to close small interior pockets and corners.
+    pub fn find_best_frontier_detailed(&self, blacklist_mm: &[(f32, f32)]) -> Option<FrontierPick> {
         let mut is_frontier = vec![false; GRID_W * GRID_H];
         let mut count = 0usize;
+        // Count already-explored free cells in 8 compass sectors (45 deg each) around the charger
+        // so Vector naturally casts a wide radial net into unexplored directions of the house.
+        let mut sector_explored = [0u32; 8];
 
         for y in 2..(GRID_H - 2) {
             for x in 2..(GRID_W - 2) {
@@ -977,6 +1015,12 @@ impl SpatialMap {
                 if self.grid[idx] >= -6 {
                     continue; // must be known-free
                 }
+                let (wx, wy) = Self::cell_to_world(x, y);
+                let ang = (wy - self.charger_pose.y_mm).atan2(wx - self.charger_pose.x_mm);
+                let sec = (((ang + std::f32::consts::PI) / std::f32::consts::TAU * 8.0).floor() as isize)
+                    .rem_euclid(8) as usize;
+                sector_explored[sec] += 1;
+
                 // Must have at least one unknown neighbor and no immediate wall neighbor
                 let neighbors = [
                     self.grid[idx - 1],
@@ -986,12 +1030,9 @@ impl SpatialMap {
                 ];
                 let touches_unknown = neighbors.iter().any(|&v| v == 0);
                 let touches_wall = neighbors.iter().any(|&v| v > 20);
-                if touches_unknown && !touches_wall {
-                    let (wx, wy) = Self::cell_to_world(x, y);
-                    if !self.is_in_hazard(wx, wy) {
-                        is_frontier[idx] = true;
-                        count += 1;
-                    }
+                if touches_unknown && !touches_wall && !self.is_in_hazard(wx, wy) {
+                    is_frontier[idx] = true;
+                    count += 1;
                 }
             }
         }
@@ -1002,11 +1043,17 @@ impl SpatialMap {
 
         let reach = self.reachable_mask();
 
-        // Cluster adjacent frontier cells via BFS and pick the best utility = size / (dist + 300)
+        // Cluster adjacent frontier cells within a 60° angular cone of the cluster seed around the
+        // robot so a 360° open ring splits into directional wedges (never collapsing its centroid
+        // onto the robot!) while straight doorways/corridors at ANY compass angle stay intact!
+        let cell_ang = |x: usize, y: usize| -> f32 {
+            let (wx, wy) = Self::cell_to_world(x, y);
+            (wy - self.pose.y_mm).atan2(wx - self.pose.x_mm)
+        };
         let mut visited = vec![false; GRID_W * GRID_H];
         let mut queue = VecDeque::new();
-        let mut best_score = 0.0f32;
-        let mut best_target = None;
+        let mut best_macro: Option<(f32, FrontierPick)> = None;
+        let mut best_fill: Option<(f32, FrontierPick)> = None;
 
         for sy in 2..(GRID_H - 2) {
             for sx in 2..(GRID_W - 2) {
@@ -1014,21 +1061,25 @@ impl SpatialMap {
                 if !is_frontier[sidx] || visited[sidx] {
                     continue;
                 }
+                let seed_ang = cell_ang(sx, sy);
                 visited[sidx] = true;
                 queue.clear();
                 queue.push_back((sx, sy));
-                let mut cluster: Vec<(usize, usize)> = Vec::with_capacity(16);
+                let mut cluster: Vec<(usize, usize)> = Vec::with_capacity(24);
 
                 while let Some((x, y)) = queue.pop_front() {
                     cluster.push((x, y));
-                    if cluster.len() >= 14 {
+                    if cluster.len() >= FRONTIER_CLUSTER_MAX_CELLS {
                         break;
                     }
                     for (dx, dy) in [(-1isize, 0), (1, 0), (0, -1), (0, 1)] {
                         let nx = (x as isize + dx) as usize;
                         let ny = (y as isize + dy) as usize;
                         let nidx = ny * GRID_W + nx;
-                        if is_frontier[nidx] && !visited[nidx] {
+                        if is_frontier[nidx]
+                            && !visited[nidx]
+                            && normalize_angle(cell_ang(nx, ny) - seed_ang).abs() <= 0.95
+                        {
                             visited[nidx] = true;
                             queue.push_back((nx, ny));
                         }
@@ -1041,7 +1092,7 @@ impl SpatialMap {
                 }
                 let mean_x = cluster.iter().map(|p| p.0 as f32).sum::<f32>() / n as f32;
                 let mean_y = cluster.iter().map(|p| p.1 as f32).sum::<f32>() / n as f32;
-                // Pick the actual frontier cell closest to this arc's centroid (never collapses inside a ring!)
+                // Pick the actual frontier cell closest to this arc's centroid (stays centered in doorways!)
                 let &(cx, cy) = cluster
                     .iter()
                     .min_by(|a, b| {
@@ -1051,13 +1102,15 @@ impl SpatialMap {
                     })
                     .unwrap();
                 let (wx, wy) = Self::cell_to_world(cx, cy);
-                let dist = ((wx - self.pose.x_mm).powi(2) + (wy - self.pose.y_mm).powi(2)).sqrt();
+                let dx = wx - self.pose.x_mm;
+                let dy = wy - self.pose.y_mm;
+                let dist = dx.hypot(dy);
                 if dist < 160.0 {
                     continue;
                 }
                 if blacklist_mm
                     .iter()
-                    .any(|b| ((b.0 - wx).powi(2) + (b.1 - wy).powi(2)).sqrt() < FRONTIER_BLACKLIST_RADIUS_MM)
+                    .any(|b| (b.0 - wx).hypot(b.1 - wy) < FRONTIER_BLACKLIST_RADIUS_MM)
                 {
                     continue;
                 }
@@ -1071,18 +1124,57 @@ impl SpatialMap {
                     }
                     any
                 });
-                let mut score = (n as f32).sqrt() / (dist + 350.0);
-                if !reachable {
-                    score *= 0.02;
+
+                // Phase 1 (Macro / Breadth-First): wide reachable openings cast a wide net outward!
+                if reachable && n >= MACRO_FRONTIER_MIN_CELLS && dist >= 220.0 {
+                    let dock_dist = (wx - self.charger_pose.x_mm).hypot(wy - self.charger_pose.y_mm);
+                    let ang_to_f = dy.atan2(dx);
+                    let align = normalize_angle(ang_to_f - self.pose.yaw_rad).cos(); // -1 behind .. +1 ahead
+                    let dock_ang = (wy - self.charger_pose.y_mm).atan2(wx - self.charger_pose.x_mm);
+                    let sec = (((dock_ang + std::f32::consts::PI) / std::f32::consts::TAU * 8.0).floor() as isize)
+                        .rem_euclid(8) as usize;
+                    let sector_novelty = 1.0 / (1.0 + sector_explored[sec] as f32 / 140.0);
+
+                    let size_gain = (n as f32).powf(0.85);
+                    let outward_gain = 1.0 + (dock_dist / 900.0).min(2.8);
+                    let momentum = 0.55 + 0.80 * ((align + 1.0) * 0.5);
+                    let novelty = 0.70 + 0.65 * sector_novelty;
+                    let dist_factor = 1.0 / (1.0 + dist / 3500.0);
+                    let macro_score = size_gain * outward_gain * momentum * novelty * dist_factor;
+
+                    if best_macro.map_or(true, |(s, _)| macro_score > s) {
+                        best_macro = Some((
+                            macro_score,
+                            FrontierPick {
+                                x_mm: wx,
+                                y_mm: wy,
+                                cells: n,
+                                phase: ExplorePhase::Macro,
+                            },
+                        ));
+                    }
                 }
-                if score > best_score {
-                    best_score = score;
-                    best_target = Some((wx, wy));
+
+                // Phase 2 (Fill-In / Resolution): local-nearest cleanup fallback
+                let mut fill_score = (n as f32).sqrt() / (dist + 400.0);
+                if !reachable {
+                    fill_score *= 0.02;
+                }
+                if best_fill.map_or(true, |(s, _)| fill_score > s) {
+                    best_fill = Some((
+                        fill_score,
+                        FrontierPick {
+                            x_mm: wx,
+                            y_mm: wy,
+                            cells: n,
+                            phase: ExplorePhase::FillIn,
+                        },
+                    ));
                 }
             }
         }
 
-        best_target
+        best_macro.or(best_fill).map(|(_, pick)| pick)
     }
 
     /// Resolve a room name, remembered object name, or AprilTag label to world `(x_mm, y_mm)`.
@@ -2233,5 +2325,47 @@ mod tests {
             "CCW pivot must produce positive yaw (+15..25 deg in 180ms), got {:.2} deg",
             yaw_deg
         );
+    }
+
+    #[test]
+    fn macro_frontier_prefers_distant_wide_corridor_over_nearby_small_pocket() {
+        let mut map = SpatialMap::default();
+        // Carve an explored hallway from x=-400..+1600mm (cx=92..132), y=-250..+250mm (cy=95..105),
+        // walled on top (cy=94), bottom (cy=106), and left (cx=91) EXCEPT a tiny 3-cell pocket
+        // behind Vector at cx=91 (y=99..101), while the far right end (cx=132, y=95..105) is a
+        // wide 11-cell open corridor 1.6m ahead!
+        for cy in 94..=106 {
+            for cx in 91..=132 {
+                let wall = cy == 94 || cy == 106 || (cx == 91 && !(99..=101).contains(&cy));
+                map.grid[cy * GRID_W + cx] = if wall { 80 } else { -40 };
+            }
+        }
+        map.pose = Pose2D { x_mm: 0.0, y_mm: 0.0, yaw_rad: 0.0 };
+
+        let pick = map.find_best_frontier_detailed(&[]).expect("expected macro frontier");
+        assert_eq!(pick.phase, ExplorePhase::Macro);
+        assert!(
+            pick.x_mm > 1200.0,
+            "breadth-first Macro phase must pick distant wide corridor (+1600mm), got ({:.0}, {:.0}) [{} cells]",
+            pick.x_mm, pick.y_mm, pick.cells
+        );
+    }
+
+    #[test]
+    fn frontier_finder_falls_back_to_fill_in_when_no_macro_frontiers_remain() {
+        let mut map = SpatialMap::default();
+        // Fully walled room except one small 4-cell gap (2 interior non-wall-adjacent frontier cells)
+        for cy in 96..=104 {
+            for cx in 92..=108 {
+                let on_border = cy == 96 || cy == 104 || cx == 92 || cx == 108;
+                let pocket = cx == 92 && (98..=101).contains(&cy);
+                map.grid[cy * GRID_W + cx] = if on_border && !pocket { 80 } else { -40 };
+            }
+        }
+        map.pose = Pose2D { x_mm: 150.0, y_mm: 0.0, yaw_rad: 0.0 };
+
+        let pick = map.find_best_frontier_detailed(&[]).expect("expected fill-in frontier");
+        assert_eq!(pick.phase, ExplorePhase::FillIn);
+        assert!(pick.x_mm < -200.0, "Fill-In phase should clean up remaining small pocket, got ({:.0}, {:.0})", pick.x_mm, pick.y_mm);
     }
 }
