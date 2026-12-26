@@ -19,6 +19,10 @@ const FRAME_KEEP_ALIVE: u16 = 0x6B61; // "ak" - 4B RX
 
 const VOLT_SCALE: f32 = 0.00136719;
 
+/// Deadman: the control state must be refreshed by the main loop at least this often,
+/// otherwise the Spine thread transmits zero motor outputs (LEDs are kept).
+const CTRL_DEADMAN: Duration = Duration::from_millis(60);
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 struct SpineMotorStatus {
@@ -114,6 +118,8 @@ fn expected_rx_size(frame_type: u16) -> Option<usize> {
 #[derive(Debug, Clone, Default)]
 pub struct SpineSnapshot {
     pub valid: bool,
+    /// Receive time of the last good (CRC-checked) dataframe.
+    pub rx_at: Option<Instant>,
     pub seq: u32,
     pub rx_frames: u64,
     pub tx_frames: u64,
@@ -134,12 +140,31 @@ pub struct SpineSnapshot {
     pub mic_rms: f32,
 }
 
+impl SpineSnapshot {
+    /// True when a good dataframe was received no longer than `max_age` before `now`.
+    pub fn is_fresh(&self, now: Instant, max_age: Duration) -> bool {
+        self.valid
+            && matches!(self.rx_at, Some(t) if now.saturating_duration_since(t) <= max_age)
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct ControlState {
     /// Raw Spine PWM values [left_wheel, right_wheel, lift, head]
     motors: [i16; 4],
     /// [back_r,g,b, mid_r,g,b, front_r,g,b, front_r,g,b, 0,0,0,0]
     leds: [u8; 16],
+    /// Last time the main loop wrote/confirmed `motors` (deadman freshness stamp).
+    refreshed_at: Option<Instant>,
+}
+
+/// Motor outputs to transmit: the commanded values while the control state is fresh,
+/// zeros once the main loop has not refreshed it within `CTRL_DEADMAN` (or never has).
+fn deadman_motors(motors: [i16; 4], refreshed_at: Option<Instant>, now: Instant) -> [i16; 4] {
+    match refreshed_at {
+        Some(t) if now.saturating_duration_since(t) <= CTRL_DEADMAN => motors,
+        _ => [0; 4],
+    }
 }
 
 pub struct SpineBus {
@@ -199,6 +224,9 @@ impl SpineBus {
 
     /// Set normalized motors: left/right wheels [-1..1], lift [-1..1], head [-1..1].
     /// Matches Anki HAL::MotorSetPower (MOTOR_LEFT=0 +1, MOTOR_RIGHT=1 -1, MOTOR_LIFT=2 +1, MOTOR_HEAD=3 +1, scale=32767).
+    ///
+    /// Also refreshes the deadman stamp: callers must call this every control tick (even with an
+    /// unchanged command), otherwise the Spine thread zeroes the motors after `CTRL_DEADMAN`.
     pub fn set_motors_normalized(&self, left: f32, right: f32, lift: f32, head: f32) {
         let clamp_pwm = |v: f32, scale: f32| -> i16 {
             (v.clamp(-1.0, 1.0) * scale).round().clamp(-32767.0, 32767.0) as i16
@@ -209,10 +237,13 @@ impl SpineBus {
         let hd = clamp_pwm(head, 32767.0);
         let mut c = self.ctrl.lock().unwrap();
         c.motors = [lw, rw, lf, hd];
+        c.refreshed_at = Some(Instant::now());
     }
 
     pub fn stop_motors(&self) {
-        self.ctrl.lock().unwrap().motors = [0; 4];
+        let mut c = self.ctrl.lock().unwrap();
+        c.motors = [0; 4];
+        c.refreshed_at = None;
     }
 
     /// Set backpack RGB LEDs [front, middle, back].
@@ -345,6 +376,7 @@ fn spine_thread(
     let mut crc_errors = 0u64;
     let mut nack_count = 0u64;
     let mut last_ack = 0i32;
+    let mut deadman_active = false;
 
     // 1-pole DC blocker state for 16 kHz mono mic signal
     let mut dc_prev_x = 0.0f32;
@@ -361,7 +393,18 @@ fn spine_thread(
     while !stop.load(Ordering::Relaxed) {
         // 200 Hz TX control frame (every 5 ms, matching Anki HAL::Step & syscon MOTOR_SERVICE_COUNTDOWN=4)
         if last_tx.elapsed() >= Duration::from_millis(5) {
-            let state = *ctrl.lock().unwrap();
+            let mut state = *ctrl.lock().unwrap();
+            // Deadman: never keep resending a motor command the main loop stopped confirming.
+            let live = deadman_motors(state.motors, state.refreshed_at, Instant::now());
+            let tripped = live != state.motors;
+            if tripped && !deadman_active {
+                eprintln!(
+                    "[spine] deadman: control state not refreshed for >{} ms, zeroing motors",
+                    CTRL_DEADMAN.as_millis()
+                );
+            }
+            deadman_active = tripped;
+            state.motors = live;
             send_ctrl(fd, tx_seq, state);
             tx_seq = tx_seq.wrapping_add(1);
             tx_count += 1;
@@ -478,6 +521,7 @@ fn spine_thread(
 
                 let mut s = snapshot.lock().unwrap();
                 s.valid = true;
+                s.rx_at = Some(Instant::now());
                 s.seq = df.seq;
                 s.rx_frames = rx_count;
                 s.tx_frames = tx_count;
@@ -521,5 +565,58 @@ fn spine_thread(
     let _ = std::io::stderr().flush();
     unsafe {
         libc::close(fd);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deadman_passes_fresh_command() {
+        let t0 = Instant::now();
+        let m = [100, -200, 300, -400];
+        assert_eq!(deadman_motors(m, Some(t0), t0), m);
+        assert_eq!(deadman_motors(m, Some(t0), t0 + Duration::from_millis(59)), m);
+        assert_eq!(deadman_motors(m, Some(t0), t0 + CTRL_DEADMAN), m);
+        // Stamp slightly in the "future" (taken after `now`) still counts as fresh
+        assert_eq!(deadman_motors(m, Some(t0 + Duration::from_millis(3)), t0), m);
+    }
+
+    #[test]
+    fn deadman_zeroes_stale_or_unstamped_command() {
+        let t0 = Instant::now();
+        let m = [100, -200, 300, -400];
+        assert_eq!(deadman_motors(m, Some(t0), t0 + Duration::from_millis(61)), [0; 4]);
+        assert_eq!(deadman_motors(m, Some(t0), t0 + Duration::from_secs(5)), [0; 4]);
+        assert_eq!(deadman_motors(m, None, t0), [0; 4]);
+    }
+
+    #[test]
+    fn default_control_state_is_stopped() {
+        let c = ControlState::default();
+        assert_eq!(c.motors, [0; 4]);
+        assert!(c.refreshed_at.is_none());
+    }
+
+    #[test]
+    fn snapshot_freshness() {
+        let t0 = Instant::now();
+        let max_age = Duration::from_millis(100);
+        let mut s = SpineSnapshot::default();
+        assert!(!s.is_fresh(t0, max_age), "never received");
+        s.valid = true;
+        s.rx_at = Some(t0);
+        assert!(s.is_fresh(t0, max_age));
+        assert!(s.is_fresh(t0 + Duration::from_millis(100), max_age));
+        assert!(!s.is_fresh(t0 + Duration::from_millis(101), max_age));
+        s.valid = false;
+        assert!(!s.is_fresh(t0, max_age));
+    }
+
+    #[test]
+    fn crc32_matches_anki_variant() {
+        // IEEE CRC32 of "123456789" is 0xCBF43926; Anki omits the final XOR.
+        assert_eq!(anki_crc32(b"123456789"), 0xCBF4_3926 ^ 0xFFFF_FFFF);
     }
 }

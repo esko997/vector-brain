@@ -163,6 +163,9 @@ pub fn set_backlight(level: u8) {
     }
 }
 
+/// Force a real LCD write at least every this many identical (skipped) frames (~1 s at 60 Hz).
+const LCD_MAX_SKIPPED_FRAMES: u32 = 60;
+
 pub struct VectorLcd {
     pub kind: PanelKind,
     spi: File,
@@ -171,6 +174,10 @@ pub struct VectorLcd {
     reset_midas: SysfsGpio,
     reset_santek: SysfsGpio,
     tx_scratch: Vec<u8>,
+    /// True when the panel is known to show exactly `tx_scratch` (lets identical frames be skipped).
+    frame_synced: bool,
+    /// Identical frames skipped since the last real SPI write (bounded by a periodic refresh).
+    skipped_frames: u32,
 }
 
 impl VectorLcd {
@@ -214,6 +221,8 @@ impl VectorLcd {
             reset_midas,
             reset_santek,
             tx_scratch: vec![0u8; pixel_bytes],
+            frame_synced: false,
+            skipped_frames: 0,
         };
 
         // Hardware reset pulse
@@ -358,6 +367,7 @@ impl VectorLcd {
     }
 
     pub fn clear(&mut self) {
+        self.frame_synced = false;
         self.tx_scratch.fill(0);
         self.spi_write(true, &[0x2C]);
         let mut offset = 0;
@@ -374,11 +384,13 @@ impl VectorLcd {
     pub fn draw_rgb565(&mut self, pixels: &[u16]) {
         let expected = self.kind.width() * self.kind.height();
         let n = pixels.len().min(expected);
+        let mut changed = false;
         match self.kind {
             PanelKind::Midas => {
                 // Midas panel expects big-endian RGB565 bytes
                 for i in 0..n {
                     let b = pixels[i].to_be_bytes();
+                    changed |= self.tx_scratch[i * 2] != b[0] || self.tx_scratch[i * 2 + 1] != b[1];
                     self.tx_scratch[i * 2] = b[0];
                     self.tx_scratch[i * 2 + 1] = b[1];
                 }
@@ -386,11 +398,20 @@ impl VectorLcd {
             PanelKind::Santek => {
                 for i in 0..n {
                     let b = pixels[i].to_le_bytes();
+                    changed |= self.tx_scratch[i * 2] != b[0] || self.tx_scratch[i * 2 + 1] != b[1];
                     self.tx_scratch[i * 2] = b[0];
                     self.tx_scratch[i * 2 + 1] = b[1];
                 }
             }
         }
+        // Skip the (slow, blocking) SPI write when the frame is byte-identical to what the panel
+        // already shows; still refresh once in a while in case the panel lost its contents.
+        if !changed && self.frame_synced && self.skipped_frames < LCD_MAX_SKIPPED_FRAMES {
+            self.skipped_frames += 1;
+            return;
+        }
+        self.skipped_frames = 0;
+        self.frame_synced = n == expected;
         self.spi_write(true, &[0x2C]);
         self.dnc.set(true);
         let len = n * 2;

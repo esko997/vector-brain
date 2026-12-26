@@ -111,6 +111,8 @@ fn run_daemon(esn: &str, hw: u32, brain_url: &str, cam_fps: u8) -> Result<()> {
     eprintln!("[body] BMI160 IMU OK (chip_id=0x{:02x})", imu_dev.chip_id);
 
     let cam = VectorCamera::start(cam_fps)?;
+    // No JPEG capture/encode until the brain is actually connected
+    cam.set_consumer_active(false);
     eprintln!("[body] Camera IPC started ({} FPS)", cam_fps);
 
     let hello = BodyEvent::Hello {
@@ -141,6 +143,8 @@ fn run_daemon(esn: &str, hw: u32, brain_url: &str, cam_fps: u8) -> Result<()> {
     let mut last_cam_seq = 0u64;
     let mut last_trip = SafetyTrip::None;
     let mut was_connected = false;
+    let mut last_session = link.session_id();
+    let mut last_imu = vector_proto::ImuSample::default();
 
     let mut prev_touched = false;
     let mut touch_start = Instant::now();
@@ -157,22 +161,34 @@ fn run_daemon(esn: &str, hw: u32, brain_url: &str, cam_fps: u8) -> Result<()> {
         last_tick = tick_start;
 
         let connected = link.is_connected();
+        let session = link.session_id();
+        // Disconnect edge (also when a whole drop + reconnect happened between two ticks)
+        if was_connected && (!connected || session != last_session) {
+            was_connected = false;
+            guardian.emergency_stop();
+            spine.stop_motors();
+            cam.set_consumer_active(false);
+            if !connected {
+                // Discard commands still queued from the dead session so nothing (e.g. a stale
+                // SetMotors) is applied after the stop. After a reconnect, `try_recv` already
+                // filters out frames of the old session.
+                while link.try_recv().is_some() {}
+            }
+            face_state.emotion = Emotion::Sleepy;
+            face_state.overlay_text = Some("OFFLINE".to_string());
+            spine.set_leds([120, 60, 0], [60, 30, 0], [30, 15, 0]);
+        }
         if connected {
             guardian.mark_brain_activity();
             if !was_connected {
                 was_connected = true;
+                last_session = session;
+                cam.set_consumer_active(true);
                 face_state.overlay_text = None;
                 face_state.emotion = Emotion::Happy;
                 audio.play_chirp(ChirpPreset::Ack);
                 spine.set_leds([0, 200, 120], [0, 150, 90], [0, 80, 50]);
             }
-        } else if was_connected {
-            was_connected = false;
-            guardian.emergency_stop();
-            spine.stop_motors();
-            face_state.emotion = Emotion::Sleepy;
-            face_state.overlay_text = Some("OFFLINE".to_string());
-            spine.set_leds([120, 60, 0], [60, 30, 0], [30, 15, 0]);
         }
 
         // 1. Process all inbound commands & speaker PCM from brain
@@ -189,15 +205,18 @@ fn run_daemon(esn: &str, hw: u32, brain_url: &str, cam_fps: u8) -> Result<()> {
                         head,
                         ttl_ms,
                     } => {
-                        guardian.set_motor_request(
-                            MotorRequest {
-                                left,
-                                right,
-                                lift,
-                                head,
-                            },
-                            ttl_ms,
-                        );
+                        // Never (re-)arm the motors from a link that is down
+                        if connected {
+                            guardian.set_motor_request(
+                                MotorRequest {
+                                    left,
+                                    right,
+                                    lift,
+                                    head,
+                                },
+                                ttl_ms,
+                            );
+                        }
                     }
                     BodyCommand::SetLeds {
                         front,
@@ -278,15 +297,10 @@ fn run_daemon(esn: &str, hw: u32, brain_url: &str, cam_fps: u8) -> Result<()> {
                         quiet_mode,
                         low_battery_volts,
                     } => {
-                        if let Some(t) = cliff_thresholds {
-                            guardian.config.cliff_thresholds = t;
-                        }
-                        if let Some(q) = quiet_mode {
-                            guardian.config.quiet_mode = q;
-                        }
-                        if let Some(v) = low_battery_volts {
-                            guardian.config.low_battery_volts = v;
-                        }
+                        // Values are clamped to safe ranges before being applied and persisted
+                        guardian
+                            .config
+                            .apply_update(cliff_thresholds, quiet_mode, low_battery_volts);
                         guardian.config.save();
                     }
                     BodyCommand::SetCamera { enabled, fps } => {
@@ -303,10 +317,17 @@ fn run_daemon(esn: &str, hw: u32, brain_url: &str, cam_fps: u8) -> Result<()> {
 
         // 2. Read Spine + IMU & evaluate <20ms local safety reflexes
         let snap = spine.snapshot();
-        let imu_sample = imu_dev.read_sample().unwrap_or_default();
+        // A failed IMU read stays `None` so the guardian can tell it apart from |a| = 0
+        let imu_read = imu_dev.read_sample().ok();
+        if let Some(s) = imu_read {
+            last_imu = s;
+        }
+        let imu_sample = last_imu;
         let touched = guardian.is_touched(snap.touch_raw);
-        let (safe_m, trip) = guardian.evaluate(&snap, &imu_sample, tick_start);
+        let (safe_m, trip) = guardian.evaluate(&snap, imu_read.as_ref(), tick_start);
 
+        // Written every tick (even when unchanged): this also refreshes the Spine thread's deadman
+        // stamp, without which it transmits zero motor outputs.
         spine.set_motors_normalized(safe_m.left, safe_m.right, safe_m.lift, safe_m.head);
 
         if trip != last_trip {
@@ -428,6 +449,16 @@ fn run_daemon(esn: &str, hw: u32, brain_url: &str, cam_fps: u8) -> Result<()> {
     Ok(())
 }
 
+/// Hold a motor command for `dur`, re-sending it like the main loop does so the Spine
+/// thread's deadman (which zeroes motors when the command is not refreshed) stays satisfied.
+fn hold_motors(spine: &SpineBus, left: f32, right: f32, lift: f32, head: f32, dur: Duration) {
+    let end = Instant::now() + dur;
+    while Instant::now() < end {
+        spine.set_motors_normalized(left, right, lift, head);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 fn run_motor_test() -> Result<()> {
     let spine = SpineBus::start()?;
     spine.set_leds([0, 255, 120], [0, 120, 255], [255, 80, 0]);
@@ -440,8 +471,7 @@ fn run_motor_test() -> Result<()> {
     );
 
     // Gentle head nod up then down (safe even on charger)
-    spine.set_motors_normalized(0.0, 0.0, 0.0, 0.55);
-    std::thread::sleep(Duration::from_millis(320));
+    hold_motors(&spine, 0.0, 0.0, 0.0, 0.55, Duration::from_millis(320));
     let s1 = spine.snapshot();
     eprintln!(
         "[motor-test] after head +0.55: tx={} nack={} enc=[L:{}, R:{}, Lift:{}, Head:{}] (dHead={})",
@@ -450,8 +480,7 @@ fn run_motor_test() -> Result<()> {
         s1.encoders[3].pos - s0.encoders[3].pos
     );
 
-    spine.set_motors_normalized(0.0, 0.0, 0.0, -0.55);
-    std::thread::sleep(Duration::from_millis(320));
+    hold_motors(&spine, 0.0, 0.0, 0.0, -0.55, Duration::from_millis(320));
     spine.stop_motors();
     let s2 = spine.snapshot();
     eprintln!(
@@ -462,8 +491,7 @@ fn run_motor_test() -> Result<()> {
     );
 
     // Gentle lift raise then lower
-    spine.set_motors_normalized(0.0, 0.0, 0.60, 0.0);
-    std::thread::sleep(Duration::from_millis(320));
+    hold_motors(&spine, 0.0, 0.0, 0.60, 0.0, Duration::from_millis(320));
     let s3 = spine.snapshot();
     eprintln!(
         "[motor-test] after lift +0.60: tx={} nack={} enc=[L:{}, R:{}, Lift:{}, Head:{}] (dLift={})",
@@ -472,8 +500,7 @@ fn run_motor_test() -> Result<()> {
         s3.encoders[2].pos - s2.encoders[2].pos
     );
 
-    spine.set_motors_normalized(0.0, 0.0, -0.55, 0.0);
-    std::thread::sleep(Duration::from_millis(320));
+    hold_motors(&spine, 0.0, 0.0, -0.55, 0.0, Duration::from_millis(320));
     spine.stop_motors();
     let s4 = spine.snapshot();
     eprintln!(
@@ -534,8 +561,9 @@ fn run_probe(esn: &str) -> Result<()> {
         last_tick = now;
 
         let snap = spine.snapshot();
-        let imu_sample = imu_dev.read_sample().unwrap_or_default();
-        let (_safe_motors, trip) = guardian.evaluate(&snap, &imu_sample, now);
+        let imu_read = imu_dev.read_sample().ok();
+        let imu_sample = imu_read.unwrap_or_default();
+        let (_safe_motors, trip) = guardian.evaluate(&snap, imu_read.as_ref(), now);
         spine.stop_motors();
 
         mic_scratch.clear();
@@ -545,7 +573,7 @@ fn run_probe(esn: &str) -> Result<()> {
         if let Some((seq, jpeg, meta)) = cam.take_newer_jpeg(last_cam_seq) {
             last_cam_seq = seq;
             if !saved_jpg && seq >= 7 {
-                if std::fs::write("/data/dev/probe.jpg", &jpeg).is_ok() {
+                if std::fs::write("/data/dev/probe.jpg", &jpeg[..]).is_ok() {
                     saved_jpg = true;
                     eprintln!(
                         "[probe] Saved /data/dev/probe.jpg ({} bytes, raw {}x{} bpr={} fmt={}, out {}x{}, luma={:.1}, exp={}ms gain={:.2})",

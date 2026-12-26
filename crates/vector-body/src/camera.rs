@@ -101,7 +101,7 @@ pub struct CameraFrameMeta {
 
 struct SharedFrame {
     seq: u64,
-    jpeg: Vec<u8>,
+    jpeg: Arc<[u8]>,
     meta: CameraFrameMeta,
 }
 
@@ -109,6 +109,8 @@ pub struct VectorCamera {
     latest: Arc<Mutex<Option<SharedFrame>>>,
     enabled: Arc<AtomicBool>,
     target_fps: Arc<AtomicU8>,
+    /// False while nobody consumes frames (brain disconnected): capture/encode is paused.
+    consumer_active: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
@@ -118,17 +120,19 @@ impl VectorCamera {
         let latest = Arc::new(Mutex::new(None));
         let enabled = Arc::new(AtomicBool::new(initial_fps > 0));
         let target_fps = Arc::new(AtomicU8::new(initial_fps.max(1)));
+        let consumer_active = Arc::new(AtomicBool::new(true));
         let stop = Arc::new(AtomicBool::new(false));
 
         let latest_t = Arc::clone(&latest);
         let enabled_t = Arc::clone(&enabled);
         let fps_t = Arc::clone(&target_fps);
+        let consumer_t = Arc::clone(&consumer_active);
         let stop_t = Arc::clone(&stop);
 
         let handle = thread::Builder::new()
             .name("anki-camera".to_string())
             .spawn(move || {
-                if let Err(e) = camera_thread(latest_t, enabled_t, fps_t, stop_t) {
+                if let Err(e) = camera_thread(latest_t, enabled_t, fps_t, consumer_t, stop_t) {
                     eprintln!("vector-camera thread exited: {:#}", e);
                 }
             })?;
@@ -137,9 +141,16 @@ impl VectorCamera {
             latest,
             enabled,
             target_fps,
+            consumer_active,
             stop,
             handle: Some(handle),
         })
+    }
+
+    /// Pause (false) / resume (true) capture + JPEG encoding independently of the brain's
+    /// `SetCamera` stream setting, e.g. while the brain link is down.
+    pub fn set_consumer_active(&self, active: bool) {
+        self.consumer_active.store(active, Ordering::Relaxed);
     }
 
     pub fn set_stream(&self, enabled: bool, fps: u8) {
@@ -148,11 +159,12 @@ impl VectorCamera {
     }
 
     /// Returns `(seq, jpeg_bytes, meta)` if newer than `last_seq`.
-    pub fn take_newer_jpeg(&self, last_seq: u64) -> Option<(u64, Vec<u8>, CameraFrameMeta)> {
+    /// The JPEG is shared (`Arc`), not copied.
+    pub fn take_newer_jpeg(&self, last_seq: u64) -> Option<(u64, Arc<[u8]>, CameraFrameMeta)> {
         let guard = self.latest.lock().unwrap();
         let f = guard.as_ref()?;
         if f.seq > last_seq {
-            Some((f.seq, f.jpeg.clone(), f.meta.clone()))
+            Some((f.seq, Arc::clone(&f.jpeg), f.meta.clone()))
         } else {
             None
         }
@@ -387,6 +399,7 @@ fn camera_thread(
     latest: Arc<Mutex<Option<SharedFrame>>>,
     enabled: Arc<AtomicBool>,
     target_fps: Arc<AtomicU8>,
+    consumer_active: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
 ) -> Result<()> {
     // Drive camera PWDN pin low so sensor is awake
@@ -474,7 +487,11 @@ fn camera_thread(
         // Capture & debayer at target FPS when enabled and mapped
         let fps = target_fps.load(Ordering::Relaxed).clamp(1, 15) as u64;
         let frame_interval = Duration::from_millis(1000 / fps);
-        if running && enabled.load(Ordering::Relaxed) && last_capture.elapsed() >= frame_interval {
+        if running
+            && enabled.load(Ordering::Relaxed)
+            && consumer_active.load(Ordering::Relaxed)
+            && last_capture.elapsed() >= frame_interval
+        {
             if let Some(ref ion) = mapped {
                 if let Some(meta) = try_grab_frame(
                     ion,
@@ -503,7 +520,7 @@ fn camera_thread(
 
                     *latest.lock().unwrap() = Some(SharedFrame {
                         seq,
-                        jpeg: jpeg_buf.clone(),
+                        jpeg: Arc::from(&jpeg_buf[..]),
                         meta,
                     });
                     last_capture = Instant::now();
@@ -552,8 +569,9 @@ fn try_grab_frame(
         return None;
     }
 
+    // Only the debayer reads the shared ION buffer, so the slot lock is held just for that.
     let offset = header.frame_offsets[w_slot] as usize;
-    let res = if offset + FRAME_DATA_OFFSET <= ion.size {
+    let grabbed = if offset + FRAME_DATA_OFFSET <= ion.size {
         let fh = unsafe {
             ptr::read_unaligned(ion.ptr.add(offset) as *const AnkiCameraFrameHeader)
         };
@@ -567,8 +585,6 @@ fn try_grab_frame(
             let raw = unsafe {
                 std::slice::from_raw_parts(ion.ptr.add(offset + FRAME_DATA_OFFSET), raw_len)
             };
-            let out_w = (fh.width / 2) as u16;
-            let out_h = (fh.height / 2) as u16;
             let mean_luma = debayer_raw10_half(
                 raw,
                 fh.width as usize,
@@ -576,24 +592,7 @@ fn try_grab_frame(
                 fh.bytes_per_row as usize,
                 rgb_buf,
             );
-            jpeg_buf.clear();
-            let enc = Encoder::new(&mut *jpeg_buf, 75);
-            if enc.encode(rgb_buf, out_w, out_h, ColorType::Rgb).is_ok() {
-                Some(CameraFrameMeta {
-                    frame_id: fh.frame_id,
-                    raw_width: fh.width,
-                    raw_height: fh.height,
-                    bytes_per_row: fh.bytes_per_row,
-                    format: fh.format,
-                    out_width: out_w,
-                    out_height: out_h,
-                    mean_luma,
-                    exposure_ms,
-                    gain,
-                })
-            } else {
-                None
-            }
+            Some((fh, mean_luma))
         } else {
             None
         }
@@ -601,9 +600,30 @@ fn try_grab_frame(
         None
     };
 
-    // Always release slot lock back to 0!
+    // Always release slot lock back to 0! (before the slow JPEG encode, which only reads rgb_buf)
     header.frame_locks[w_slot].store(0, Ordering::Release);
-    res
+
+    let (fh, mean_luma) = grabbed?;
+    let out_w = (fh.width / 2) as u16;
+    let out_h = (fh.height / 2) as u16;
+    jpeg_buf.clear();
+    let enc = Encoder::new(&mut *jpeg_buf, 75);
+    if enc.encode(rgb_buf, out_w, out_h, ColorType::Rgb).is_ok() {
+        Some(CameraFrameMeta {
+            frame_id: fh.frame_id,
+            raw_width: fh.width,
+            raw_height: fh.height,
+            bytes_per_row: fh.bytes_per_row,
+            format: fh.format,
+            out_width: out_w,
+            out_height: out_h,
+            mean_luma,
+            exposure_ms,
+            gain,
+        })
+    } else {
+        None
+    }
 }
 
 /// Fast 2x2 half-resolution MIPI RAW10 BGGR debayer with lightweight grey-world AWB.
