@@ -2,6 +2,8 @@
   "apiVersion": "switchyard/v1alpha3",
   "kind": "Application",
   "id": "vector-brain",
+  "revision": 1,
+  "role": "template",
   "name": "Vector Brain",
   "purpose": "Rust LAN spatial/voice/autonomy brain, live web cockpit, tag36h11 SLAM mapper, visual docking controller, and MCP server for unlocked Vector 2.0 robots. Supply a read-only release directory containing the SHA-256-verified static binary and a private data directory holding spatial_map.json and optional Familiar token/CA cert.",
   "parameters": [
