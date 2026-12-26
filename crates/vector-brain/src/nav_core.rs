@@ -340,6 +340,7 @@ pub struct DockingController {
     search_dir: f32,
     retry_shift_dir: f32,
     retry_anchor_yaw: f32,
+    last_attempt_axis_err: Option<f32>,
 }
 
 impl Default for DockingController {
@@ -360,6 +361,7 @@ impl Default for DockingController {
             search_dir: 1.0,
             retry_shift_dir: 1.0,
             retry_anchor_yaw: 0.0,
+            last_attempt_axis_err: None,
         }
     }
 }
@@ -373,6 +375,7 @@ impl DockingController {
         self.approach_lost_since_ms = None;
         self.search_relocates = 0;
         self.search_dir = 1.0;
+        self.last_attempt_axis_err = None;
         self.retry_shift_dir = 1.0;
         self.retry_anchor_yaw = 0.0;
     }
@@ -423,7 +426,7 @@ impl DockingController {
         // (AprilTag ID 0 always bypasses; bearing gate automatically relaxes after 5.5s or on
         // vantage relocate so kidnapped/carried robots still recover across 360°!)
         let charger_seen = if vis.charger_detected && vision_fresh {
-            if vis.charger_source == "apriltag" {
+            if vis.charger_source == "apriltag" || vis.charger_source == "charger_cnn" {
                 true
             } else {
                 let tof_contradicts = telem.prox.filtered_range_mm().map_or(false, |d| d > 380)
@@ -696,9 +699,9 @@ impl DockingController {
                 let partial_contact = telem.charger_volts > 0.8 && !telem.on_charger;
                 let rail_snag = !partial_contact
                     && now_ms.saturating_sub(self.stage_since_ms) > 650
-                    && (now_ms.saturating_sub(self.rev_progress_at_ms) > 900
+                    && (now_ms.saturating_sub(self.rev_progress_at_ms) > 950
                         || telem.safety_trip == SafetyTrip::Stall);
-                let timed_out = now_ms.saturating_sub(self.stage_since_ms) > 3800;
+                let timed_out = now_ms.saturating_sub(self.stage_since_ms) > 5600;
 
                 if rail_snag || timed_out {
                     self.retries += 1;
@@ -716,17 +719,26 @@ impl DockingController {
                     } else {
                         // Capture the snag heading directly (immune to accumulated gyro yaw drift!)
                         // and pick lateral shift direction: +1.0 curves RIGHT (-yaw -> -Y).
+                        // If the previous shift strictly reduced |axis_err| by >= 6 deg, keep
+                        // shifting in the SAME direction instead of blindly oscillating back!
                         self.retry_anchor_yaw = pose.yaw_rad;
+                        let snag_yaw_err = normalize_angle(pose.yaw_rad - charger_pose.yaw_rad);
+                        let abs_err = snag_yaw_err.abs();
                         if self.retries == 1 {
-                            let snag_yaw_err = normalize_angle(pose.yaw_rad - charger_pose.yaw_rad);
-                            self.retry_shift_dir = if snag_yaw_err.abs() > 0.06 {
+                            self.retry_shift_dir = if abs_err > 0.06 {
                                 snag_yaw_err.signum()
                             } else {
                                 1.0
                             };
                         } else {
-                            self.retry_shift_dir = -self.retry_shift_dir;
+                            let improved = self
+                                .last_attempt_axis_err
+                                .map_or(false, |prev| abs_err + 0.10 < prev);
+                            if !improved {
+                                self.retry_shift_dir = -self.retry_shift_dir;
+                            }
                         }
+                        self.last_attempt_axis_err = Some(abs_err);
                         act.log = Some((
                             "dock",
                             format!(
@@ -746,8 +758,8 @@ impl DockingController {
                     let yaw_err = normalize_angle(self.spin_target_yaw - pose.yaw_rad);
                     let yaw_corr = (yaw_err * 0.45).clamp(-0.10, 0.10);
                     act.motors = Some((
-                        (-0.41 - yaw_corr).clamp(-0.54, -0.31),
-                        (-0.41 + yaw_corr).clamp(-0.54, -0.31),
+                        (-0.45 - yaw_corr).clamp(-0.56, -0.33),
+                        (-0.45 + yaw_corr).clamp(-0.56, -0.33),
                         0.0,
                         0.0,
                         240,
