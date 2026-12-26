@@ -16,6 +16,8 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
@@ -34,12 +36,15 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.esko997.vectorbrain.protocol.CapabilitiesResponse
+import io.github.esko997.vectorbrain.protocol.DockStats
 import io.github.esko997.vectorbrain.protocol.LogEntry
+import io.github.esko997.vectorbrain.protocol.MappingSchedule
 import io.github.esko997.vectorbrain.ui.theme.CockpitColors
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -50,14 +55,35 @@ import java.util.Locale
 fun AutonomyAndVoiceCard(
     currentMode: String,
     capabilities: CapabilitiesResponse,
+    schedule: MappingSchedule,
+    dockStats: DockStats,
     askingInFlight: Boolean,
     lastReply: String?,
     onSetMode: (String) -> Unit,
+    onToggleSchedule: () -> Unit,
+    onSaveSchedule: (enabled: Boolean, startHour: Int, endHour: Int, intervalMins: Int, maxRunMins: Int, silentNightMode: Boolean) -> Unit,
     onAsk: (String) -> Unit,
     onSay: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     var prompt by remember { mutableStateOf("") }
+    var editScheduleExpanded by remember { mutableStateOf(false) }
+    var startHourDraft by remember { mutableStateOf(schedule.startHour.toString()) }
+    var endHourDraft by remember { mutableStateOf(schedule.endHour.toString()) }
+    var intervalDraft by remember { mutableStateOf(schedule.intervalMins.toString()) }
+    var maxRunDraft by remember { mutableStateOf(schedule.maxRunMins.toString()) }
+    var silentDraft by remember { mutableStateOf(schedule.silentNightMode) }
+
+    // Keep editor drafts hydrated with server state whenever the editor isn't actively open
+    LaunchedEffect(schedule, editScheduleExpanded) {
+        if (!editScheduleExpanded) {
+            startHourDraft = schedule.startHour.toString()
+            endHourDraft = schedule.endHour.toString()
+            intervalDraft = schedule.intervalMins.toString()
+            maxRunDraft = schedule.maxRunMins.toString()
+            silentDraft = schedule.silentNightMode
+        }
+    }
 
     Surface(
         modifier = modifier.fillMaxWidth(),
@@ -87,6 +113,122 @@ fun AutonomyAndVoiceCard(
                         active = currentMode == m.id,
                         onClick = { onSetMode(m.id) },
                     )
+                }
+            }
+
+            if (capabilities.features.scheduledMapping || capabilities.features.dockStats) {
+                val dockStageSuffix = if (dockStats.lastStage.isNotBlank()) " · ${dockStats.lastStage}" else ""
+                val dockTone = when {
+                    dockStats.lastResult == "failed" -> PillTone.Warn
+                    dockStats.successes > 0 -> PillTone.Ok
+                    else -> PillTone.Neutral
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "SCHEDULED NIGHTLY MAPPING",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        letterSpacing = 0.8.sp,
+                        color = CockpitColors.Muted,
+                    )
+                    StatusPill(
+                        text = "Dock: ${dockStats.successes}/${dockStats.attempts}$dockStageSuffix",
+                        tone = dockTone,
+                    )
+                }
+
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    val toggleLabel = when {
+                        schedule.isPaused -> "Auto Map: PAUSED"
+                        schedule.enabled -> "Auto Map: ON"
+                        else -> "Auto Map: OFF"
+                    }
+                    CockpitActionButton(
+                        text = toggleLabel,
+                        active = schedule.enabled && !schedule.isPaused,
+                        danger = schedule.isPaused,
+                        onClick = onToggleSchedule,
+                    )
+                    CockpitActionButton(
+                        text = if (editScheduleExpanded) "Hide" else "Configure",
+                        active = editScheduleExpanded,
+                        onClick = { editScheduleExpanded = !editScheduleExpanded },
+                    )
+                }
+
+                val silentTag = if (schedule.silentNightMode) "Silent" else "Audible"
+                val activeTag = if (dockStats.activeRunScheduled) " · ACTIVE RUN" else ""
+                Text(
+                    text = "${"%02d".format(schedule.startHour)}:00–${"%02d".format(schedule.endHour)}:00 · every ${schedule.intervalMins}m · max ${schedule.maxRunMins}m · $silentTag · runs: ${schedule.completedRuns}$activeTag",
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = if (dockStats.activeRunScheduled) CockpitColors.Accent else CockpitColors.Muted,
+                )
+
+                if (editScheduleExpanded) {
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = CockpitColors.PanelInner,
+                        border = BorderStroke(1.dp, CockpitColors.BorderSubtle),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                ScheduleNumberField("Start Hr", startHourDraft, { startHourDraft = it }, Modifier.weight(1f))
+                                ScheduleNumberField("End Hr", endHourDraft, { endHourDraft = it }, Modifier.weight(1f))
+                                ScheduleNumberField("Every (m)", intervalDraft, { intervalDraft = it }, Modifier.weight(1f))
+                                ScheduleNumberField("Max (m)", maxRunDraft, { maxRunDraft = it }, Modifier.weight(1f))
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Checkbox(
+                                        checked = silentDraft,
+                                        onCheckedChange = { silentDraft = it },
+                                        colors = CheckboxDefaults.colors(
+                                            checkedColor = CockpitColors.Accent,
+                                            uncheckedColor = CockpitColors.Muted,
+                                            checkmarkColor = CockpitColors.Bg,
+                                        ),
+                                    )
+                                    Text(
+                                        text = "Silent night mode",
+                                        color = CockpitColors.Text,
+                                        fontSize = 12.sp,
+                                    )
+                                }
+                                CockpitActionButton(
+                                    text = "Save Schedule",
+                                    primary = true,
+                                    onClick = {
+                                        val sh = (startHourDraft.toIntOrNull() ?: schedule.startHour).coerceIn(0, 23)
+                                        val eh = (endHourDraft.toIntOrNull() ?: schedule.endHour).coerceIn(0, 23)
+                                        val iv = (intervalDraft.toIntOrNull() ?: schedule.intervalMins).coerceIn(20, 720)
+                                        val mr = (maxRunDraft.toIntOrNull() ?: schedule.maxRunMins).coerceIn(2, 25)
+                                        onSaveSchedule(schedule.enabled, sh, eh, iv, mr, silentDraft)
+                                        editScheduleExpanded = false
+                                    },
+                                )
+                            }
+                        }
+                    }
                 }
             }
 
@@ -161,6 +303,31 @@ fun AutonomyAndVoiceCard(
             }
         }
     }
+}
+
+@Composable
+private fun ScheduleNumberField(
+    label: String,
+    value: String,
+    onChange: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    OutlinedTextField(
+        value = value,
+        onValueChange = { next -> onChange(next.filter { it.isDigit() }.take(3)) },
+        label = { Text(label, fontSize = 10.sp) },
+        singleLine = true,
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+        colors = OutlinedTextFieldDefaults.colors(
+            focusedContainerColor = CockpitColors.Bg,
+            unfocusedContainerColor = CockpitColors.Bg,
+            focusedBorderColor = CockpitColors.Accent,
+            unfocusedBorderColor = CockpitColors.Border,
+            focusedTextColor = CockpitColors.Text,
+            unfocusedTextColor = CockpitColors.Text,
+        ),
+        modifier = modifier,
+    )
 }
 
 @OptIn(ExperimentalLayoutApi::class)

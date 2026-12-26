@@ -24,11 +24,13 @@ class VectorModelsTest {
                 "safety_trip": "none", "cam_luma": 62.5, "flashlight": "off",
                 "cliff_mask": 0, "cliff_gray_mask": 2
               },
-              "vision": {"charger_detected": true, "charger_cx_norm": 0.1, "charger_size_norm": 0.25, "charger_source": "visual"},
+              "vision": {"charger_detected": true, "charger_cx_norm": 0.1, "charger_size_norm": 0.25, "charger_dist_mm": 420.0, "charger_source": "visual"},
               "flashlight_policy": "visor",
               "quiet_enabled": true,
               "quiet_now": false,
               "map_revision": 7,
+              "schedule": {"enabled": true, "start_hour": 23, "end_hour": 6, "interval_mins": 90, "max_run_mins": 8, "min_launch_volts": 4.0, "silent_night_mode": true, "last_run_ms": 0, "consecutive_dock_failures": 2, "completed_runs": 5},
+              "dock_stats": {"attempts": 6, "successes": 5, "last_stage": "docked", "last_result": "ok", "last_duration_ms": 14200, "active_run_scheduled": true},
               "logs": [{"ts_ms": 1700000000000, "kind": "mode", "message": "Switched mode"}]
             }
         """.trimIndent()
@@ -39,6 +41,13 @@ class VectorModelsTest {
         assertEquals("visor", parsed.flashlightPolicy)
         assertEquals(7L, parsed.mapRevision)
         assertEquals(2, parsed.telemetry.cliffGrayMask)
+        assertEquals(420f, parsed.vision.chargerDistMm, 1e-3f)
+        assertTrue(parsed.schedule.enabled)
+        assertTrue(parsed.schedule.isPaused)
+        assertEquals(5, parsed.schedule.completedRuns)
+        assertEquals(6, parsed.dockStats.attempts)
+        assertEquals("docked", parsed.dockStats.lastStage)
+        assertTrue(parsed.dockStats.activeRunScheduled)
         assertEquals(1, parsed.logs.size)
     }
 
@@ -73,5 +82,12 @@ class VectorModelsTest {
         val wsEv = VectorJson.decodeFromString<CockpitWsEvent>("""{"type":"map_updated","revision":42}""")
         assertEquals("map_updated", wsEv.type)
         assertEquals(42L, wsEv.revision)
+
+        val schedEv = VectorJson.decodeFromString<CockpitWsEvent>(
+            """{"type":"schedule","schedule":{"enabled":true,"start_hour":22,"end_hour":7,"interval_mins":60,"max_run_mins":10},"dock_stats":{"attempts":3,"successes":3,"last_stage":"charging"}}""",
+        )
+        assertEquals("schedule", schedEv.type)
+        assertEquals(60, schedEv.schedule?.intervalMins)
+        assertEquals(3, schedEv.dockStats?.successes)
     }
 }

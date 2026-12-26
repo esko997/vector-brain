@@ -44,7 +44,8 @@ fun CameraCard(
     val badgeOk: Boolean
     when {
         vision.chargerDetected -> {
-            badgeText = "CHARGER (${vision.chargerSource.ifBlank { "vis" }})"
+            val distStr = if (vision.chargerDistMm > 0f) " ${"%.2f".format(vision.chargerDistMm / 1000f)}m" else ""
+            badgeText = "CHARGER$distStr (${vision.chargerSource.ifBlank { "vis" }})"
             badgeOk = true
         }
         vision.detectedTags.isNotEmpty() -> {
@@ -138,7 +139,12 @@ fun CameraCard(
                             typeface = android.graphics.Typeface.MONOSPACE
                             isAntiAlias = true
                         }
-                        drawContext.canvas.nativeCanvas.drawText("CHARGER", left, (top - 8f).coerceAtLeast(18f), paint)
+                        val chargerLabel = if (vision.chargerDistMm > 0f) {
+                            "CHARGER ${"%.2f".format(vision.chargerDistMm / 1000f)}m"
+                        } else {
+                            "CHARGER"
+                        }
+                        drawContext.canvas.nativeCanvas.drawText(chargerLabel, left, (top - 8f).coerceAtLeast(18f), paint)
                     }
                     for (t in vision.detectedTags) {
                         val tx = (t.cxNorm * 0.5f + 0.5f) * w

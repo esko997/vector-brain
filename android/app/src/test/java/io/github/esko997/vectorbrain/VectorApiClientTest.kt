@@ -51,5 +51,29 @@ class VectorApiClientTest {
         val flReq = server.takeRequest()
         assertEquals("/api/flashlight", flReq.path)
         assertTrue(flReq.body.readUtf8().contains("\"cycle\":true"))
+
+        server.enqueue(
+            MockResponse()
+                .setHeader("Content-Type", "application/json")
+                .setBody("""{"ok":true,"schedule":{"enabled":true,"start_hour":23,"end_hour":6,"interval_mins":90,"max_run_mins":8,"silent_night_mode":true,"consecutive_dock_failures":0,"completed_runs":1},"dock_stats":{"attempts":2,"successes":2,"last_stage":"docked"}}"""),
+        )
+        val sched = client.updateSchedule(
+            baseUrl = base,
+            enabled = true,
+            startHour = 23,
+            endHour = 6,
+            intervalMins = 90,
+            maxRunMins = 8,
+            silentNightMode = true,
+            resetFailures = true,
+        ).getOrThrow()
+        assertTrue(sched.ok)
+        assertTrue(sched.schedule.enabled)
+        assertEquals(2, sched.dockStats.successes)
+        val schedReq = server.takeRequest()
+        assertEquals("/api/schedule", schedReq.path)
+        val schedBody = schedReq.body.readUtf8()
+        assertTrue(schedBody.contains("\"interval_mins\":90"))
+        assertTrue(schedBody.contains("\"reset_failures\":true"))
     }
 }

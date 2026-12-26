@@ -20,7 +20,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Chat
+import androidx.compose.material.icons.automirrored.rounded.Chat
 import androidx.compose.material.icons.rounded.FlashlightOn
 import androidx.compose.material.icons.rounded.Gamepad
 import androidx.compose.material.icons.rounded.Map
@@ -75,7 +75,7 @@ fun CockpitScreen(viewModel: CockpitViewModel) {
         listOf(
             CompactTab("Drive", Icons.Rounded.Gamepad),
             CompactTab("Map", Icons.Rounded.Map),
-            CompactTab("Voice", Icons.Rounded.Chat),
+            CompactTab("Voice", Icons.AutoMirrored.Rounded.Chat),
             CompactTab("Sensors", Icons.Rounded.Sensors),
         )
     }
@@ -436,9 +436,13 @@ private fun ExpandedFoldCockpit(
                 0 -> AutonomyAndVoiceCard(
                     currentMode = state.status.mode,
                     capabilities = state.capabilities,
+                    schedule = state.status.schedule,
+                    dockStats = state.status.dockStats,
                     askingInFlight = state.askingInFlight,
                     lastReply = state.lastReply,
                     onSetMode = viewModel::setMode,
+                    onToggleSchedule = viewModel::toggleSchedule,
+                    onSaveSchedule = viewModel::saveSchedule,
                     onAsk = viewModel::askVector,
                     onSay = viewModel::sayVector,
                 )
@@ -508,9 +512,13 @@ private fun CompactCoverCockpit(
                 AutonomyAndVoiceCard(
                     currentMode = state.status.mode,
                     capabilities = state.capabilities,
+                    schedule = state.status.schedule,
+                    dockStats = state.status.dockStats,
                     askingInFlight = state.askingInFlight,
                     lastReply = state.lastReply,
                     onSetMode = viewModel::setMode,
+                    onToggleSchedule = viewModel::toggleSchedule,
+                    onSaveSchedule = viewModel::saveSchedule,
                     onAsk = viewModel::askVector,
                     onSay = viewModel::sayVector,
                 )
@@ -519,9 +527,13 @@ private fun CompactCoverCockpit(
                 AutonomyAndVoiceCard(
                     currentMode = state.status.mode,
                     capabilities = state.capabilities,
+                    schedule = state.status.schedule,
+                    dockStats = state.status.dockStats,
                     askingInFlight = state.askingInFlight,
                     lastReply = state.lastReply,
                     onSetMode = viewModel::setMode,
+                    onToggleSchedule = viewModel::toggleSchedule,
+                    onSaveSchedule = viewModel::saveSchedule,
                     onAsk = viewModel::askVector,
                     onSay = viewModel::sayVector,
                 )

@@ -80,6 +80,7 @@ data class VisionOverlay(
     @SerialName("charger_detected") val chargerDetected: Boolean = false,
     @SerialName("charger_cx_norm") val chargerCxNorm: Float = 0f,
     @SerialName("charger_size_norm") val chargerSizeNorm: Float = 0f,
+    @SerialName("charger_dist_mm") val chargerDistMm: Float = 0f,
     @SerialName("charger_source") val chargerSource: String = "",
     @SerialName("detected_tags") val detectedTags: List<DetectedTagUi> = emptyList(),
     @SerialName("visual_reloc_kf") val visualRelocKf: Int? = null,
@@ -97,6 +98,32 @@ data class LogEntry(
 )
 
 @Serializable
+data class MappingSchedule(
+    val enabled: Boolean = false,
+    @SerialName("start_hour") val startHour: Int = 23,
+    @SerialName("end_hour") val endHour: Int = 6,
+    @SerialName("interval_mins") val intervalMins: Int = 90,
+    @SerialName("max_run_mins") val maxRunMins: Int = 8,
+    @SerialName("min_launch_volts") val minLaunchVolts: Float = 4.0f,
+    @SerialName("silent_night_mode") val silentNightMode: Boolean = true,
+    @SerialName("last_run_ms") val lastRunMs: Long = 0,
+    @SerialName("consecutive_dock_failures") val consecutiveDockFailures: Int = 0,
+    @SerialName("completed_runs") val completedRuns: Int = 0,
+) {
+    val isPaused: Boolean get() = consecutiveDockFailures >= 2
+}
+
+@Serializable
+data class DockStats(
+    val attempts: Int = 0,
+    val successes: Int = 0,
+    @SerialName("last_stage") val lastStage: String = "",
+    @SerialName("last_result") val lastResult: String = "",
+    @SerialName("last_duration_ms") val lastDurationMs: Long = 0,
+    @SerialName("active_run_scheduled") val activeRunScheduled: Boolean = false,
+)
+
+@Serializable
 data class StatusResponse(
     val robot: RobotInfo = RobotInfo(),
     val mode: String = "idle",
@@ -107,6 +134,8 @@ data class StatusResponse(
     @SerialName("quiet_enabled") val quietEnabled: Boolean = false,
     @SerialName("quiet_now") val quietNow: Boolean = false,
     @SerialName("map_revision") val mapRevision: Long = 0,
+    val schedule: MappingSchedule = MappingSchedule(),
+    @SerialName("dock_stats") val dockStats: DockStats = DockStats(),
     val logs: List<LogEntry> = emptyList(),
 )
 
@@ -136,6 +165,8 @@ data class FeatureFlags(
     @SerialName("keepout_lines") val keepoutLines: Boolean = true,
     @SerialName("clear_hazards") val clearHazards: Boolean = true,
     @SerialName("quiet_hours") val quietHours: Boolean = true,
+    @SerialName("scheduled_mapping") val scheduledMapping: Boolean = true,
+    @SerialName("dock_stats") val dockStats: Boolean = true,
     val ask: Boolean = true,
     val say: Boolean = true,
 )
@@ -286,6 +317,13 @@ data class OkResponse(
 )
 
 @Serializable
+data class ScheduleResponse(
+    val ok: Boolean = true,
+    val schedule: MappingSchedule = MappingSchedule(),
+    @SerialName("dock_stats") val dockStats: DockStats = DockStats(),
+)
+
+@Serializable
 data class CockpitWsEvent(
     val type: String = "",
     val entry: LogEntry? = null,
@@ -294,5 +332,7 @@ data class CockpitWsEvent(
     @SerialName("quiet_enabled") val quietEnabled: Boolean? = null,
     @SerialName("quiet_now") val quietNow: Boolean? = null,
     val revision: Long? = null,
+    val schedule: MappingSchedule? = null,
+    @SerialName("dock_stats") val dockStats: DockStats? = null,
     val raw: JsonElement? = null,
 )

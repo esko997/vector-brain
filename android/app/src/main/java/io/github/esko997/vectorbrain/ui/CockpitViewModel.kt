@@ -266,6 +266,16 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
                 ev.revision?.let { lastKnownMapRevision = it }
                 viewModelScope.launch { refreshMapOnce(url) }
             }
+            "schedule" -> {
+                _ui.update { cur ->
+                    cur.copy(
+                        status = cur.status.copy(
+                            schedule = ev.schedule ?: cur.status.schedule,
+                            dockStats = ev.dockStats ?: cur.status.dockStats,
+                        ),
+                    )
+                }
+            }
         }
     }
 
@@ -415,6 +425,64 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
                         ),
                     )
                 }
+            }
+        }
+    }
+
+    fun toggleSchedule() {
+        val url = _ui.value.serverUrl.ifBlank { return }
+        val curSched = _ui.value.status.schedule
+        val targetEnabled = if (curSched.isPaused) true else !curSched.enabled
+        viewModelScope.launch {
+            api.updateSchedule(
+                baseUrl = url,
+                enabled = targetEnabled,
+                resetFailures = true,
+            ).onSuccess { resp ->
+                _ui.update { cur ->
+                    cur.copy(
+                        status = cur.status.copy(
+                            schedule = resp.schedule,
+                            dockStats = resp.dockStats,
+                        ),
+                    )
+                }
+                showToast(if (resp.schedule.enabled) "Auto Map enabled" else "Auto Map disabled")
+            }
+        }
+    }
+
+    fun saveSchedule(
+        enabled: Boolean,
+        startHour: Int,
+        endHour: Int,
+        intervalMins: Int,
+        maxRunMins: Int,
+        silentNightMode: Boolean,
+    ) {
+        val url = _ui.value.serverUrl.ifBlank { return }
+        viewModelScope.launch {
+            api.updateSchedule(
+                baseUrl = url,
+                enabled = enabled,
+                startHour = startHour,
+                endHour = endHour,
+                intervalMins = intervalMins,
+                maxRunMins = maxRunMins,
+                silentNightMode = silentNightMode,
+                resetFailures = true,
+            ).onSuccess { resp ->
+                _ui.update { cur ->
+                    cur.copy(
+                        status = cur.status.copy(
+                            schedule = resp.schedule,
+                            dockStats = resp.dockStats,
+                        ),
+                    )
+                }
+                showToast(
+                    "Schedule saved (${"%02d".format(resp.schedule.startHour)}:00–${"%02d".format(resp.schedule.endHour)}:00, every ${resp.schedule.intervalMins}m)",
+                )
             }
         }
     }

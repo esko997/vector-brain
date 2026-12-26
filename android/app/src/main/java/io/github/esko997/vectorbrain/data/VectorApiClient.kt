@@ -5,6 +5,7 @@ import io.github.esko997.vectorbrain.protocol.CapabilitiesResponse
 import io.github.esko997.vectorbrain.protocol.CockpitWsEvent
 import io.github.esko997.vectorbrain.protocol.MapSummary
 import io.github.esko997.vectorbrain.protocol.OkResponse
+import io.github.esko997.vectorbrain.protocol.ScheduleResponse
 import io.github.esko997.vectorbrain.protocol.StatusResponse
 import io.github.esko997.vectorbrain.protocol.VectorJson
 import kotlinx.coroutines.Dispatchers
@@ -184,6 +185,34 @@ class VectorApiClient(
         baseUrl,
         "/api/quiet",
         buildJsonObject { put("toggle", JsonPrimitive(true)) },
+    )
+
+    suspend fun fetchSchedule(baseUrl: String): Result<ScheduleResponse> =
+        getJson(baseUrl, "/api/schedule")
+
+    suspend fun updateSchedule(
+        baseUrl: String,
+        enabled: Boolean? = null,
+        startHour: Int? = null,
+        endHour: Int? = null,
+        intervalMins: Int? = null,
+        maxRunMins: Int? = null,
+        minLaunchVolts: Float? = null,
+        silentNightMode: Boolean? = null,
+        resetFailures: Boolean = false,
+    ): Result<ScheduleResponse> = postJson(
+        baseUrl,
+        "/api/schedule",
+        buildJsonObject {
+            enabled?.let { put("enabled", JsonPrimitive(it)) }
+            startHour?.let { put("start_hour", JsonPrimitive(it.coerceIn(0, 23))) }
+            endHour?.let { put("end_hour", JsonPrimitive(it.coerceIn(0, 23))) }
+            intervalMins?.let { put("interval_mins", JsonPrimitive(it.coerceIn(20, 720))) }
+            maxRunMins?.let { put("max_run_mins", JsonPrimitive(it.coerceIn(2, 25))) }
+            minLaunchVolts?.let { put("min_launch_volts", JsonPrimitive(it.coerceIn(3.85f, 4.20f))) }
+            silentNightMode?.let { put("silent_night_mode", JsonPrimitive(it)) }
+            if (resetFailures) put("reset_failures", JsonPrimitive(true))
+        },
     )
 
     fun openCockpitWebSocket(
