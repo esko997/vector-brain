@@ -1,4 +1,4 @@
-use vector_proto::{Emotion, FaceState};
+use vector_proto::{Emotion, FaceState, FlashlightMode};
 
 #[inline]
 pub fn rgb565(r: u8, g: u8, b: u8) -> u16 {
@@ -242,6 +242,21 @@ impl FaceRenderer {
     }
 
     pub fn render(&mut self, state: &FaceState, dt: f32, audio_rms: f32) -> &[u16] {
+        self.render_with_flashlight(state, dt, audio_rms, FlashlightMode::Off)
+    }
+
+    pub fn render_with_flashlight(
+        &mut self,
+        state: &FaceState,
+        dt: f32,
+        audio_rms: f32,
+        flashlight: FlashlightMode,
+    ) -> &[u16] {
+        if flashlight == FlashlightMode::FullWhite {
+            self.time_s += dt.clamp(0.001, 0.1);
+            self.buffer.fill(0xFFFF);
+            return &self.buffer;
+        }
         let dt = dt.clamp(0.001, 0.1);
         self.time_s += dt;
 
@@ -386,6 +401,14 @@ impl FaceRenderer {
                     base_b.min(255.0) as u8,
                 );
                 self.draw_text(4, self.height.saturating_sub(9), text, col);
+            }
+        }
+
+        // Visor Flashlight Mode: invert buffer so 85%+ of the IPS display blasts pure white
+        // floodlight right above the camera lens while dark expressive pupils keep Vector alive!
+        if flashlight == FlashlightMode::Visor {
+            for px in &mut self.buffer {
+                *px = !*px;
             }
         }
 

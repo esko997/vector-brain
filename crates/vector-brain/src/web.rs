@@ -1,5 +1,5 @@
 use crate::mcp;
-use crate::state::{now_ms, AutonomyMode, BrainState};
+use crate::state::{now_ms, AutonomyMode, BrainState, FlashlightPolicy};
 use crate::vision;
 use crate::voice::process_user_prompt;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -12,7 +12,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use tokio::sync::mpsc;
-use vector_proto::{frame_tag, BodyCommand, BodyEvent, ChirpPreset, Emotion};
+use vector_proto::{frame_tag, BodyCommand, BodyEvent, ChirpPreset, Emotion, FlashlightMode};
 
 const COCKPIT_HTML: &str = include_str!("cockpit.html");
 
@@ -32,6 +32,8 @@ pub fn router(state: Arc<BrainState>) -> Router {
         .route("/api/say", post(api_say))
         .route("/api/notify", post(api_notify))
         .route("/api/calibrate-cliffs", post(api_calibrate_cliffs))
+        .route("/api/hazards/clear", post(api_clear_hazards))
+        .route("/api/flashlight", post(api_flashlight))
         .route("/api/quiet", post(api_quiet))
         .route("/api/apriltags.html", get(api_apriltags_html))
         .route("/mcp", post(api_mcp))
@@ -54,12 +56,14 @@ async fn api_status(State(state): State<Arc<BrainState>>) -> Json<Value> {
     let vision = state.vision.read().await.clone();
     let logs: Vec<_> = state.logs.read().await.iter().cloned().collect();
     let cfg = state.cfg.read().await.clone();
+    let fl_policy = *state.flashlight_policy.read().await;
     Json(json!({
         "robot": robot,
         "mode": mode,
         "pose": pose,
         "telemetry": telemetry,
         "vision": vision,
+        "flashlight_policy": fl_policy,
         "quiet_enabled": cfg.quiet_enabled,
         "quiet_now": cfg.is_quiet_hours_now(),
         "logs": logs
@@ -208,6 +212,47 @@ async fn api_calibrate_cliffs(State(state): State<Arc<BrainState>>) -> Json<Valu
     let ok = state.send_body_cmd(BodyCommand::CalibrateCliffs).await;
     state.log("safety", "Requested dark-floor cliff calibration").await;
     Json(json!({ "ok": ok }))
+}
+
+async fn api_clear_hazards(State(state): State<Arc<BrainState>>) -> Json<Value> {
+    state.map.write().await.hazards.clear();
+    state.save_map().await;
+    state.log("map", "Cleared saved hazard keep-out zones").await;
+    Json(json!({ "ok": true }))
+}
+
+async fn api_flashlight(
+    State(state): State<Arc<BrainState>>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    let policy = if body["cycle"].as_bool().unwrap_or(false) {
+        let cur = *state.flashlight_policy.read().await;
+        match cur {
+            FlashlightPolicy::Auto => FlashlightPolicy::Visor,
+            FlashlightPolicy::Visor => FlashlightPolicy::FullWhite,
+            FlashlightPolicy::FullWhite => FlashlightPolicy::Off,
+            FlashlightPolicy::Off => FlashlightPolicy::Auto,
+        }
+    } else {
+        match body["policy"].as_str().unwrap_or("auto") {
+            "off" => FlashlightPolicy::Off,
+            "visor" => FlashlightPolicy::Visor,
+            "full_white" => FlashlightPolicy::FullWhite,
+            _ => FlashlightPolicy::Auto,
+        }
+    };
+    *state.flashlight_policy.write().await = policy;
+    let immediate = match policy {
+        FlashlightPolicy::Off => Some(FlashlightMode::Off),
+        FlashlightPolicy::Visor => Some(FlashlightMode::Visor),
+        FlashlightPolicy::FullWhite => Some(FlashlightMode::FullWhite),
+        FlashlightPolicy::Auto => None,
+    };
+    if let Some(m) = immediate {
+        state.send_body_cmd(BodyCommand::SetFlashlight { mode: m }).await;
+    }
+    state.log("light", format!("Flashlight policy -> {:?}", policy)).await;
+    Json(json!({ "ok": true, "policy": policy }))
 }
 
 async fn api_quiet(

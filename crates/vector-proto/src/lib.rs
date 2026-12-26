@@ -99,11 +99,22 @@ pub enum SafetyTrip {
     Thermal,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum FlashlightMode {
+    #[default]
+    Off,
+    /// Bright pure-white LCD background (20/20 backlight) with dark expressive pupils
+    Visor,
+    /// 100% solid white LCD (20/20 backlight) + bright white backpack LEDs for max floodlight
+    FullWhite,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct TelemetryFrame {
     pub seq: u32,
     pub timestamp_ms: u64,
-    /// [right_wheel, left_wheel, lift, head]
+    /// [left_wheel, right_wheel, lift, head]
     pub encoders: [MotorEncoder; 4],
     /// 4 IR cliff sensors [FL, FR, BL, BR]
     pub cliffs: [u16; 4],
@@ -118,6 +129,14 @@ pub struct TelemetryFrame {
     pub imu: ImuSample,
     pub safety_trip: SafetyTrip,
     pub emotion: Emotion,
+    /// Latest mean camera luminance [0..255] before digital boost (for auto-flashlight & dark-room mode)
+    #[serde(default)]
+    pub cam_luma: f32,
+    #[serde(default)]
+    pub flashlight: FlashlightMode,
+    /// Bitmask of currently tripped cliffs: bit0=FL, bit1=FR, bit2=BL, bit3=BR
+    #[serde(default)]
+    pub cliff_mask: u8,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -183,6 +202,10 @@ pub enum BodyCommand {
     SetCamera {
         enabled: bool,
         fps: u8,
+    },
+    /// Control LCD/LED low-light flashlight mode
+    SetFlashlight {
+        mode: FlashlightMode,
     },
     EmergencyStop,
 }

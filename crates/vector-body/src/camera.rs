@@ -157,6 +157,16 @@ impl VectorCamera {
             None
         }
     }
+
+    /// Returns the most recent raw mean luminance [0..255] (before digital boost) for auto-flashlight.
+    pub fn latest_luma(&self) -> f32 {
+        self.latest
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|f| f.meta.mean_luma)
+            .unwrap_or(60.0)
+    }
 }
 
 impl Drop for VectorCamera {
@@ -475,17 +485,17 @@ fn camera_thread(
                     gain,
                 ) {
                     seq += 1;
-                    // Smooth proportional auto-exposure every 250 ms (target mean luma ~105)
+                    // Smooth proportional auto-exposure every 250 ms (target mean luma ~105, extended low-light ceiling)
                     if last_ae.elapsed() >= Duration::from_millis(250) {
-                        let luma = meta.mean_luma.max(3.0);
-                        let ratio = (105.0 / luma).powf(0.55).clamp(0.60, 2.2);
-                        let total_ev = ((exposure_ms * gain) * ratio).clamp(2.0, 520.0);
-                        if total_ev <= 64.0 {
-                            exposure_ms = total_ev.clamp(2.0, 64.0);
+                        let luma = meta.mean_luma.max(2.0);
+                        let ratio = (105.0 / luma).powf(0.55).clamp(0.60, 2.3);
+                        let total_ev = ((exposure_ms * gain) * ratio).clamp(2.0, 1080.0);
+                        if total_ev <= 90.0 {
+                            exposure_ms = total_ev.clamp(2.0, 90.0);
                             gain = 1.0;
                         } else {
-                            exposure_ms = 64.0;
-                            gain = (total_ev / 64.0).clamp(1.0, 8.0);
+                            exposure_ms = 90.0;
+                            gain = (total_ev / 90.0).clamp(1.0, 12.0);
                         }
                         send_exposure(fd, exposure_ms.round() as u16, gain);
                         last_ae = Instant::now();

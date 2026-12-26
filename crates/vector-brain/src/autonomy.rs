@@ -1,9 +1,9 @@
 use crate::map::normalize_angle;
-use crate::state::{now_ms, AutonomyMode, BrainState};
+use crate::state::{now_ms, AutonomyMode, BrainState, FlashlightPolicy};
 use crate::vision::{self, VisualFingerprint};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use vector_proto::{BodyCommand, ChirpPreset, Emotion, SafetyTrip};
+use vector_proto::{BodyCommand, ChirpPreset, Emotion, FlashlightMode, SafetyTrip};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DockStage {
@@ -49,6 +49,8 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
     let mut next_sweep_at = Instant::now() + Duration::from_secs(6);
     let mut last_hazard_trip_at = Instant::now() - Duration::from_secs(10);
     let mut charger_rollout_start: Option<Instant> = None;
+    let mut active_flashlight = FlashlightMode::Off;
+    let mut cliff_escape_fwd = false;
 
     // Full 360° scan state
     let mut scan360_accum_rad = 0.0f32;
@@ -98,20 +100,24 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                     for t in &vres.tags {
                         map.observe_apriltag(t.id, t.dist_mm, t.bearing_rad, ts);
                     }
-                    // Wide-FOV vision obstacle projection (catches chair legs/baseboards across 112° FOV)
-                    if !telem.on_charger && telem.safety_trip != SafetyTrip::PickedUp {
+                    // Dark-room vision guard: below cam_luma < 14 (pitch dark without flashlight),
+                    // skip noisy monocular floor projection & visual keyframes and trust active IR ToF + IMU!
+                    let vision_usable = telem.cam_luma >= 14.0 || telem.flashlight != FlashlightMode::Off;
+                    if vision_usable && !telem.on_charger && telem.safety_trip != SafetyTrip::PickedUp {
                         map.project_vision_obstacles(&vres.obstacle_rays_mm);
                     }
                     // Tag-free visual keyframe place recognition & memory recording
-                    let allow_record = !telem.on_charger && telem.safety_trip == SafetyTrip::None;
-                    if let Some((kf_id, score)) = map.process_visual_keyframe(
-                        &vres.fingerprint,
-                        telem.prox.raw_range_mm,
-                        ts,
-                        allow_record,
-                    ) {
-                        reloc_kf = Some(kf_id);
-                        reloc_score = score;
+                    let allow_record = vision_usable && !telem.on_charger && telem.safety_trip == SafetyTrip::None;
+                    if vision_usable {
+                        if let Some((kf_id, score)) = map.process_visual_keyframe(
+                            &vres.fingerprint,
+                            telem.prox.raw_range_mm,
+                            ts,
+                            allow_record,
+                        ) {
+                            reloc_kf = Some(kf_id);
+                            reloc_score = score;
+                        }
                     }
                 }
 
@@ -154,6 +160,50 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
         let cfg = state.cfg.read().await.clone();
         let mode = *state.mode.read().await;
         let quiet = cfg.is_quiet_hours_now();
+        let fl_policy = *state.flashlight_policy.read().await;
+
+        // Auto / Manual Flashlight Mode controller (hysteresis: on < 26 luma, off > 46 luma)
+        let desired_fl = match fl_policy {
+            FlashlightPolicy::Off => FlashlightMode::Off,
+            FlashlightPolicy::Visor => FlashlightMode::Visor,
+            FlashlightPolicy::FullWhite => FlashlightMode::FullWhite,
+            FlashlightPolicy::Auto => {
+                let active_nav = matches!(
+                    mode,
+                    AutonomyMode::CuriousRoam
+                        | AutonomyMode::Scan360
+                        | AutonomyMode::ReturningHome
+                        | AutonomyMode::VisualDocking
+                        | AutonomyMode::Navigating
+                );
+                if quiet || !active_nav {
+                    FlashlightMode::Off
+                } else if mode == AutonomyMode::VisualDocking && telem.cam_luma < 35.0 {
+                    FlashlightMode::FullWhite
+                } else if telem.cam_luma < 26.0 {
+                    FlashlightMode::Visor
+                } else if telem.cam_luma > 46.0 {
+                    FlashlightMode::Off
+                } else {
+                    active_flashlight
+                }
+            }
+        };
+        if desired_fl != active_flashlight {
+            active_flashlight = desired_fl;
+            state
+                .send_body_cmd(BodyCommand::SetFlashlight { mode: active_flashlight })
+                .await;
+            state
+                .log(
+                    "light",
+                    format!(
+                        "Flashlight -> {:?} (luma={:.1}, policy={:?})",
+                        active_flashlight, telem.cam_luma, fl_policy
+                    ),
+                )
+                .await;
+        }
 
         // 4. Poll Familiar SIDE2 attention every 25s (honoring quiet hours)
         if !quiet
@@ -322,6 +372,9 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                     roam_sub = RoamSubState::BackAway;
                     roam_state_until = now + Duration::from_millis(550);
                     roam_turn_dir = if (now_ms() / 1000) % 2 == 0 { 1.0 } else { -1.0 };
+                    // If ONLY a rear cliff tripped (not front), pull forward away from the rear edge instead of reversing!
+                    let rear_only = (telem.cliff_mask & 0b1100) != 0 && (telem.cliff_mask & 0b0011) == 0 && !too_close;
+                    cliff_escape_fwd = rear_only;
                     state.nav_waypoints.write().await.clear();
                     state.map.write().await.active_frontier = None;
                     state.set_face(Emotion::Curious, None, (roam_turn_dir * 0.5, 0.0)).await;
@@ -432,14 +485,16 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                         }
                     }
                     RoamSubState::BackAway => {
+                        let spd = if cliff_escape_fwd { 0.45 } else { -0.45 };
                         state.send_body_cmd(BodyCommand::SetMotors {
-                            left: -0.45,
-                            right: -0.45,
+                            left: spd,
+                            right: spd,
                             lift: 0.0,
                             head: 0.0,
                             ttl_ms: 250,
                         }).await;
                         if now >= roam_state_until {
+                            cliff_escape_fwd = false;
                             roam_sub = RoamSubState::PivotClear;
                             roam_state_until = now + Duration::from_millis(800);
                         }
@@ -719,7 +774,29 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
 }
 
 async fn run_vlm_curiosity(state: Arc<BrainState>) {
+    // If dim & auto-flashlight allowed, briefly pulse FullWhite floodlight so VLM sees a crisp frame!
+    let telem = state.telemetry.read().await.clone();
+    let policy = *state.flashlight_policy.read().await;
+    let quiet = state.cfg.read().await.is_quiet_hours_now();
+    let mut pulsed = false;
+    if !quiet && policy == FlashlightPolicy::Auto && telem.cam_luma < 32.0 {
+        state
+            .send_body_cmd(BodyCommand::SetFlashlight {
+                mode: FlashlightMode::FullWhite,
+            })
+            .await;
+        pulsed = true;
+        tokio::time::sleep(Duration::from_millis(650)).await;
+    }
+
     let jpeg = state.latest_jpeg.read().await.1.clone();
+    if pulsed {
+        state
+            .send_body_cmd(BodyCommand::SetFlashlight {
+                mode: telem.flashlight,
+            })
+            .await;
+    }
     if jpeg.is_empty() {
         return;
     }

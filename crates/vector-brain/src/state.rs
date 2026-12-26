@@ -25,6 +25,16 @@ pub enum AutonomyMode {
     Alerting,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum FlashlightPolicy {
+    #[default]
+    Auto,
+    Off,
+    Visor,
+    FullWhite,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LogEntry {
     pub ts_ms: u64,
@@ -84,6 +94,7 @@ pub struct BrainState {
     pub telemetry: RwLock<TelemetryFrame>,
     pub latest_jpeg: RwLock<(u64, Vec<u8>)>,
     pub mode: RwLock<AutonomyMode>,
+    pub flashlight_policy: RwLock<FlashlightPolicy>,
     pub nav_waypoints: RwLock<VecDeque<(f32, f32)>>,
     pub map: RwLock<SpatialMap>,
     pub vision: RwLock<VisionOverlay>,
@@ -112,6 +123,7 @@ impl BrainState {
             telemetry: RwLock::new(TelemetryFrame::default()),
             latest_jpeg: RwLock::new((0, Vec::new())),
             mode: RwLock::new(AutonomyMode::Idle),
+            flashlight_policy: RwLock::new(FlashlightPolicy::Auto),
             nav_waypoints: RwLock::new(VecDeque::new()),
             map: RwLock::new(map),
             vision: RwLock::new(VisionOverlay::default()),

@@ -73,8 +73,10 @@ input[type="range"] { flex: 1; accent-color: var(--accent); }
     <span id="modePill" class="pill">idle</span>
   </h1>
   <div class="btn-row">
-    <a class="btn" href="/api/apriltags.html" target="_blank">Print AprilTags</a>
+    <button id="flBtn" onclick="cycleFlashlight()">Light: auto</button>
     <button onclick="calibrateCliffs()">Calibrate Dark Floor</button>
+    <button onclick="clearHazards()">Clear Hazards</button>
+    <a class="btn" href="/api/apriltags.html" target="_blank">AprilTags (Opt)</a>
     <button id="quietBtn" onclick="toggleQuiet()">Quiet Hours</button>
     <button class="danger" onclick="estop()">E-STOP</button>
   </div>
@@ -142,7 +144,7 @@ input[type="range"] { flex: 1; accent-color: var(--accent); }
       <div class="stat"><div class="k">Charger</div><div class="v" id="stChg">--</div></div>
       <div class="stat"><div class="k">Temp</div><div class="v" id="stTemp">--</div></div>
       <div class="stat"><div class="k">ToF Prox</div><div class="v" id="stProx">--</div></div>
-      <div class="stat"><div class="k">Touch</div><div class="v" id="stTouch">--</div></div>
+      <div class="stat"><div class="k">Cam Light</div><div class="v" id="stLuma">--</div></div>
       <div class="stat"><div class="k">Pose (m)</div><div class="v" id="stPose">0, 0</div></div>
     </div>
 
@@ -216,6 +218,11 @@ function emote(emotion, chirp) {
 }
 function setMode(mode) { postJson('/api/mode', { mode }); }
 function calibrateCliffs() { postJson('/api/calibrate-cliffs', {}); }
+function clearHazards() { postJson('/api/hazards/clear', {}).then(pollMap); }
+async function cycleFlashlight() {
+  const res = await postJson('/api/flashlight', { cycle: true });
+  if (res.policy) document.getElementById('flBtn').textContent = 'Light: ' + res.policy;
+}
 async function toggleQuiet() {
   const res = await postJson('/api/quiet', { toggle: true });
   document.getElementById('quietBtn').classList.toggle('active', !!res.quiet_enabled);
@@ -422,8 +429,13 @@ async function pollStatus() {
     document.getElementById('stChg').textContent = t.on_charger ? `CHARGING (${t.charger_volts.toFixed(1)}V)` : 'Off dock';
     document.getElementById('stTemp').textContent = t.body_temp_c + ' °C';
     document.getElementById('stProx').textContent = t.prox.raw_range_mm + ' mm';
-    document.getElementById('stTouch').textContent = t.touch_raw + (t.touched ? ' (TOUCH)' : '');
+    document.getElementById('stLuma').textContent = `${(t.cam_luma||0).toFixed(0)} (${t.flashlight||'off'})`;
     document.getElementById('stPose').textContent = `${(s.pose.x_mm/1000).toFixed(2)}, ${(s.pose.y_mm/1000).toFixed(2)}`;
+    if (s.flashlight_policy) {
+      const fb = document.getElementById('flBtn');
+      fb.textContent = 'Light: ' + s.flashlight_policy;
+      fb.classList.toggle('active', s.flashlight_policy !== 'off');
+    }
     const tp = document.getElementById('tripPill');
     tp.textContent = t.safety_trip;
     tp.className = 'pill ' + (t.safety_trip === 'none' ? 'ok' : 'warn');

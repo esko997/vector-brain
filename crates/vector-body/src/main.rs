@@ -19,7 +19,10 @@ use spine::SpineBus;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use vector_proto::{BodyCommand, BodyEvent, ChirpPreset, Emotion, FaceState, SafetyTrip, TelemetryFrame};
+use vector_proto::{
+    BodyCommand, BodyEvent, ChirpPreset, Emotion, FaceState, FlashlightMode, SafetyTrip,
+    TelemetryFrame,
+};
 
 static RUNNING: AtomicBool = AtomicBool::new(true);
 
@@ -128,6 +131,8 @@ fn run_daemon(esn: &str, hw: u32, brain_url: &str, cam_fps: u8) -> Result<()> {
         overlay_text: Some("CONNECTING...".to_string()),
         brightness: None,
     };
+    let mut flashlight = FlashlightMode::Off;
+    let mut normal_brightness: u8 = 12;
 
     let frame_period = Duration::from_micros(16_667); // 60 Hz LCD + local safety loop
     let mut last_tick = Instant::now();
@@ -203,12 +208,30 @@ fn run_daemon(esn: &str, hw: u32, brain_url: &str, cam_fps: u8) -> Result<()> {
                     }
                     BodyCommand::SetFace(fs) => {
                         if let Some(b) = fs.brightness {
-                            lcd.set_brightness(b);
+                            normal_brightness = b;
+                            if flashlight == FlashlightMode::Off {
+                                lcd.set_brightness(b);
+                            }
                         }
                         if fs.emotion != face_state.emotion {
                             face.trigger_blink();
                         }
                         face_state = fs;
+                    }
+                    BodyCommand::SetFlashlight { mode } => {
+                        flashlight = mode;
+                        match mode {
+                            FlashlightMode::Off => {
+                                lcd.set_brightness(normal_brightness);
+                            }
+                            FlashlightMode::Visor => {
+                                lcd.set_brightness(20);
+                            }
+                            FlashlightMode::FullWhite => {
+                                lcd.set_brightness(20);
+                                spine.set_leds([255, 255, 255], [255, 255, 255], [255, 255, 255]);
+                            }
+                        }
                     }
                     BodyCommand::PlayChirp { preset } => {
                         if !guardian.config.quiet_mode {
@@ -336,6 +359,9 @@ fn run_daemon(esn: &str, hw: u32, brain_url: &str, cam_fps: u8) -> Result<()> {
                     imu: imu_sample,
                     safety_trip: trip,
                     emotion: face_state.emotion,
+                    cam_luma: cam.latest_luma(),
+                    flashlight,
+                    cliff_mask: guardian.cliff_mask,
                 };
                 link.send(OutboundFrame::Event(BodyEvent::Telemetry(telem)));
                 last_telem = tick_start;
@@ -365,7 +391,7 @@ fn run_daemon(esn: &str, hw: u32, brain_url: &str, cam_fps: u8) -> Result<()> {
         if audio.is_playing() && render_state.emotion == Emotion::Neutral {
             render_state.emotion = Emotion::Speaking;
         }
-        let pixels = face.render(&render_state, dt, audio.current_rms());
+        let pixels = face.render_with_flashlight(&render_state, dt, audio.current_rms(), flashlight);
         lcd.draw_rgb565(pixels);
 
         let spent = tick_start.elapsed();

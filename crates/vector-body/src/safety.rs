@@ -21,8 +21,10 @@ pub struct SafetyConfig {
 impl Default for SafetyConfig {
     fn default() -> Self {
         Self {
-            cliff_thresholds: [18, 18, 18, 18],
-            cliff_baseline: [120, 120, 120, 120],
+            // Vector 2.0 real mid-air cliff readings are ~19..79; dark wood floors are 130..310+.
+            // Conservative air-drop defaults prevent false trips on dark hardwood seams while stopping on real edges.
+            cliff_thresholds: [60, 75, 55, 45],
+            cliff_baseline: [400, 400, 400, 400],
             low_battery_volts: 3.65,
             max_body_temp_c: 62,
             quiet_mode: false,
@@ -34,7 +36,11 @@ impl SafetyConfig {
     pub fn load() -> Self {
         if Path::new(SAFETY_CONFIG_PATH).exists() {
             if let Ok(text) = fs::read_to_string(SAFETY_CONFIG_PATH) {
-                if let Ok(cfg) = serde_json::from_str::<Self>(&text) {
+                if let Ok(mut cfg) = serde_json::from_str::<Self>(&text) {
+                    // Clamp any legacy over-high thresholds (e.g. calibrated on bright wood) below real floor grain!
+                    for t in &mut cfg.cliff_thresholds {
+                        *t = (*t).clamp(15, 95);
+                    }
                     return cfg;
                 }
             }
@@ -66,6 +72,8 @@ pub struct SafetyGuardian {
     stall_anchor_enc: [i32; 2],
     pub last_trip: SafetyTrip,
     pub last_trip_detail: String,
+    pub cliff_mask: u8,
+    cliff_debounce: [u8; 4],
     touch_baseline: f32,
 }
 
@@ -81,6 +89,8 @@ impl SafetyGuardian {
             stall_anchor_enc: [0; 2],
             last_trip: SafetyTrip::None,
             last_trip_detail: String::new(),
+            cliff_mask: 0,
+            cliff_debounce: [0; 4],
             touch_baseline: 0.0,
         }
     }
@@ -104,12 +114,13 @@ impl SafetyGuardian {
         self.last_brain_rx.elapsed().as_secs_f32()
     }
 
-    /// Calibrate cliff thresholds to 45% of current floor readings (safe for dark hardwood floors/rugs).
+    /// Calibrate cliff thresholds safely for dark floors/rugs.
+    /// Capped at 95 max so calibrating on a bright plank NEVER causes false trips on adjacent dark wood grain!
     pub fn calibrate_cliffs(&mut self, current_cliffs: [u16; 4]) -> ([u16; 4], [u16; 4]) {
         let mut thresh = [0u16; 4];
         for i in 0..4 {
-            let t = ((current_cliffs[i] as f32) * 0.45).round() as u16;
-            thresh[i] = t.clamp(12, 400);
+            let t = ((current_cliffs[i] as f32) * 0.42).round() as u16;
+            thresh[i] = t.clamp(15, 95);
         }
         self.config.cliff_baseline = current_cliffs;
         self.config.cliff_thresholds = thresh;
@@ -153,10 +164,23 @@ impl SafetyGuardian {
             detail = format!("body_temp={}C > {}C", spine.body_temp_c, self.config.max_body_temp_c);
         }
 
-        // 2. Pickup / severe tilt detection from IMU accel + all-4-cliff drop
+        // 2. Debounced IR cliff evaluation (2 consecutive 16ms frames = ~32ms, eliminates 1-frame noise while still <5mm stop)
+        let mut mask = 0u8;
+        for i in 0..4 {
+            if spine.cliffs[i] < self.config.cliff_thresholds[i] {
+                self.cliff_debounce[i] = self.cliff_debounce[i].saturating_add(1).min(10);
+            } else {
+                self.cliff_debounce[i] = 0;
+            }
+            if self.cliff_debounce[i] >= 2 {
+                mask |= 1 << i;
+            }
+        }
+        self.cliff_mask = mask;
+
+        // 3. Pickup / severe tilt detection from IMU accel + all-4-cliff drop
         let accel_mag = (imu.accel_g[0].powi(2) + imu.accel_g[1].powi(2) + imu.accel_g[2].powi(2)).sqrt();
-        // Vector's BMI160 gravity axis may be Z or X depending on board mounting; check deviation from 1g
-        let all_cliffs_open = (0..4).all(|i| spine.cliffs[i] < self.config.cliff_thresholds[i]);
+        let all_cliffs_open = mask == 0b1111;
         let shock_or_freefall = accel_mag > 0.1 && (accel_mag < 0.55 || accel_mag > 1.75);
         if all_cliffs_open || shock_or_freefall {
             out.left = 0.0;
@@ -164,18 +188,19 @@ impl SafetyGuardian {
             trip = SafetyTrip::PickedUp;
             detail = format!("picked_up cliffs={:?} |a|={:.2}g", spine.cliffs, accel_mag);
         } else {
-            // 3. Individual cliff sensors: front = [0, 1], rear = [2, 3]
-            let front_cliff = spine.cliffs[0] < self.config.cliff_thresholds[0]
-                || spine.cliffs[1] < self.config.cliff_thresholds[1];
-            let back_cliff = spine.cliffs[2] < self.config.cliff_thresholds[2]
-                || spine.cliffs[3] < self.config.cliff_thresholds[3];
+            // Directional cliff blocking:
+            // - Front cliffs (FL=bit0, FR=bit1) block NET FORWARD drive, but ALLOW reversing and pivoting!
+            // - Rear cliffs (BL=bit2, BR=bit3) block NET REVERSE drive, but ALLOW pulling forward and pivoting!
+            let front_cliff = (mask & 0b0011) != 0;
+            let back_cliff = (mask & 0b1100) != 0;
+            let net_fwd = out.left + out.right;
 
-            if front_cliff && (out.left > 0.0 || out.right > 0.0) {
+            if front_cliff && net_fwd > 0.05 {
                 out.left = 0.0;
                 out.right = 0.0;
                 trip = SafetyTrip::Cliff;
                 detail = format!("front cliff {:?}", spine.cliffs);
-            } else if back_cliff && (out.left < 0.0 || out.right < 0.0) {
+            } else if back_cliff && net_fwd < -0.05 {
                 out.left = 0.0;
                 out.right = 0.0;
                 trip = SafetyTrip::Cliff;

@@ -1,8 +1,8 @@
-use crate::state::{AutonomyMode, BrainState};
+use crate::state::{AutonomyMode, BrainState, FlashlightPolicy};
 use base64::Engine;
 use serde_json::{json, Value};
 use std::sync::Arc;
-use vector_proto::{BodyCommand, ChirpPreset, Emotion, FaceState};
+use vector_proto::{BodyCommand, ChirpPreset, Emotion, FaceState, FlashlightMode};
 
 pub fn tools_list() -> Value {
     json!({
@@ -96,6 +96,22 @@ pub fn tools_list() -> Value {
                         "speak": { "type": "string" }
                     },
                     "required": ["title"]
+                }
+            },
+            {
+                "name": "vector_world",
+                "description": "Get Vector's natural-language spatial world model summary (pose, mapped dimensions, rooms, remembered objects, hazards, visual keyframes).",
+                "inputSchema": { "type": "object", "properties": {} }
+            },
+            {
+                "name": "vector_flashlight",
+                "description": "Set Vector's low-light LCD/LED flashlight policy: auto, visor (bright white screen with dark eyes), full_white (max floodlight), or off.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "policy": { "type": "string", "enum": ["auto", "visor", "full_white", "off"] }
+                    },
+                    "required": ["policy"]
                 }
             }
         ]
@@ -262,6 +278,30 @@ async fn call_tool(state: Arc<BrainState>, name: &str, args: Value) -> Value {
                 tokio::spawn(async move { st.speak_text(&text, Emotion::Alert).await });
             }
             json!({ "content": [{ "type": "text", "text": format!("Notification sent: {}", title) }] })
+        }
+        "vector_world" => {
+            let summary = state.map.read().await.world_context_prompt();
+            json!({ "content": [{ "type": "text", "text": summary }] })
+        }
+        "vector_flashlight" => {
+            let p = args["policy"].as_str().unwrap_or("auto");
+            let policy = match p {
+                "off" => FlashlightPolicy::Off,
+                "visor" => FlashlightPolicy::Visor,
+                "full_white" => FlashlightPolicy::FullWhite,
+                _ => FlashlightPolicy::Auto,
+            };
+            *state.flashlight_policy.write().await = policy;
+            let immediate = match policy {
+                FlashlightPolicy::Off => Some(FlashlightMode::Off),
+                FlashlightPolicy::Visor => Some(FlashlightMode::Visor),
+                FlashlightPolicy::FullWhite => Some(FlashlightMode::FullWhite),
+                FlashlightPolicy::Auto => None,
+            };
+            if let Some(m) = immediate {
+                state.send_body_cmd(BodyCommand::SetFlashlight { mode: m }).await;
+            }
+            json!({ "content": [{ "type": "text", "text": format!("Flashlight policy set to {:?}", policy) }] })
         }
         _ => json!({ "isError": true, "content": [{ "type": "text", "text": format!("Unknown tool: {}", name) }] }),
     }
