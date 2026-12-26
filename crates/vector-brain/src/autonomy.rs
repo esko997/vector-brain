@@ -138,6 +138,8 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
     let mut nav_started_at = Instant::now();
     let mut nav_wp_since = Instant::now();
     let mut nav_blocked_since: Option<Instant> = None;
+    let mut nav_detour_until: Option<Instant> = None;
+    let mut nav_detour_dir = 1.0f32;
     let mut nav_replans = 0u8;
 
     // Automatic return-home attempts (low battery / quiet hours)
@@ -313,17 +315,20 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                 let mut map = state.map.write().await;
                 map.record_hazard("cliff", 65.0, 145.0, now_ms());
                 if both_front {
-                    let line = map.stamp_cliff_barrier_ahead(70.0, 130.0);
-                    drop(map);
-                    state
-                        .log(
-                            "map",
-                            format!(
-                                "Confirmed multi-sensor cliff edge -> stamped virtual barrier #{}",
-                                line.id
-                            ),
-                        )
-                        .await;
+                    if let Some(line) = map.stamp_cliff_barrier_ahead(70.0, 130.0) {
+                        drop(map);
+                        state
+                            .log(
+                                "map",
+                                format!(
+                                    "Confirmed multi-sensor cliff edge -> stamped virtual barrier #{}",
+                                    line.id
+                                ),
+                            )
+                            .await;
+                    } else {
+                        drop(map);
+                    }
                 } else {
                     drop(map);
                     state.log("map", "Learned cliff hazard keep-out zone on map").await;
@@ -1147,55 +1152,18 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                     nav_replans = 0;
                     if cur_goal.is_none() {
                         if returning {
-                            // Plan to on-axis Pre-Dock Staging Point (260mm directly in front of dock)
-                            // so Vector arrives straight on-axis instead of diagonally! Fallback to charger_pose.
-                            let (plan, home) = {
-                                let map = state.map.read().await;
-                                let staging = map.pre_dock_staging_mm(260.0);
-                                let p = map
-                                    .try_plan_path_mm(staging.0, staging.1)
-                                    .or_else(|| map.try_plan_path_mm(map.charger_pose.x_mm, map.charger_pose.y_mm));
-                                (p, map.charger_pose)
-                            };
-                            match plan {
-                                Some(path) => {
-                                    nav_goal = path.last().copied();
-                                    *state.nav_waypoints.write().await = path.into();
-                                }
-                                None => {
-                                    if (pose.x_mm - home.x_mm).hypot(pose.y_mm - home.y_mm) < 750.0 {
-                                        state.log("dock", "Near dock staging zone -> entering visual docking").await;
-                                        state.set_mode(AutonomyMode::VisualDocking).await;
-                                        dock_stage = DockStage::PrePosture;
-                                        dock_stage_since = now;
-                                        dock_started_at = now;
-                                        dock_retries = 0;
-                                        dock_active_attempt = false;
-                                    } else {
-                                        home_fail_count = home_fail_count.saturating_add(1);
-                                        home_backoff_until = now + home_backoff(home_fail_count);
-                                        if scheduled_run_deadline.take().is_some() {
-                                            let mut sched = state.schedule.write().await;
-                                            sched.consecutive_dock_failures = sched.consecutive_dock_failures.saturating_add(1);
-                                            drop(sched);
-                                            state.save_schedule().await;
-                                        }
-                                        {
-                                            let mut ds = state.dock_stats.write().await;
-                                            ds.last_result = "no_route_home".to_string();
-                                            ds.active_run_scheduled = false;
-                                        }
-                                        state.broadcast_schedule().await;
-                                        stop_with_report(
-                                            &state,
-                                            "nav",
-                                            "No route back to the charger — staying put".to_string(),
-                                            "NO ROUTE HOME",
-                                        ).await;
-                                    }
-                                    continue;
-                                }
-                            }
+                            // 4-tier rock-solid homing: A* staging -> A* dock -> relaxed A* -> breadcrumbs -> bearing homing!
+                            let (path, strategy) = state.map.read().await.plan_home_path_mm();
+                            let n = path.len();
+                            nav_goal = path.last().copied();
+                            *state.nav_waypoints.write().await = path.into();
+                            nav_detour_until = None;
+                            state
+                                .log(
+                                    "dock",
+                                    format!("Returning home via {} ({} waypoints)", strategy, n),
+                                )
+                                .await;
                         } else {
                             stop_with_report(
                                 &state,
@@ -1221,6 +1189,48 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                         "NAV TIMEOUT",
                     ).await;
                     continue;
+                }
+
+                // Active reactive obstacle detour during ReturningHome (pivot around unexpected chair leg/wall)
+                if let Some(until) = nav_detour_until {
+                    if now < until {
+                        let rem_ms = until.duration_since(now).as_millis();
+                        if rem_ms > 550 {
+                            // First 550ms: pivot away from the blocking object
+                            state.send_body_cmd(BodyCommand::SetMotors {
+                                left: 0.42 * nav_detour_dir,
+                                right: -0.42 * nav_detour_dir,
+                                lift: 0.0,
+                                head: 0.0,
+                                ttl_ms: 220,
+                            }).await;
+                        } else {
+                            // Next 550ms: step forward clear of obstacle (unless ToF still sees obstacle)
+                            let clear = !(telem.prox.signal_rate_mcps > 1200 && telem.prox.raw_range_mm < 115);
+                            if clear {
+                                state.send_body_cmd(BodyCommand::SetMotors {
+                                    left: 0.40,
+                                    right: 0.40,
+                                    lift: 0.0,
+                                    head: 0.0,
+                                    ttl_ms: 220,
+                                }).await;
+                            } else {
+                                state.send_body_cmd(BodyCommand::SetMotors {
+                                    left: 0.42 * nav_detour_dir,
+                                    right: -0.42 * nav_detour_dir,
+                                    lift: 0.0,
+                                    head: 0.0,
+                                    ttl_ms: 220,
+                                }).await;
+                            }
+                        }
+                        continue;
+                    } else {
+                        nav_detour_until = None;
+                        nav_blocked_since = None;
+                        nav_wp_since = now;
+                    }
                 }
 
                 let next_wp = state.nav_waypoints.read().await.front().copied();
@@ -1261,7 +1271,25 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                                 continue;
                             }
                             // Bounded replanning around what the ToF has painted into the map by now
-                            let plan = if nav_replans < MAX_NAV_REPLANS {
+                            if returning && nav_replans < MAX_NAV_REPLANS {
+                                let (path, strategy) = state.map.read().await.plan_home_path_mm();
+                                nav_replans += 1;
+                                nav_wp_since = now;
+                                nav_blocked_since = None;
+                                nav_goal = path.last().copied();
+                                *state.nav_waypoints.write().await = path.into();
+                                // Also execute a short local pivot-and-step detour if physically blocked!
+                                if blocked {
+                                    nav_detour_dir = if nav_replans % 2 == 1 { 1.0 } else { -1.0 };
+                                    nav_detour_until = Some(now + Duration::from_millis(1100));
+                                }
+                                state.log("dock", format!(
+                                    "Return route blocked — replanned via {} ({}/{})",
+                                    strategy, nav_replans, MAX_NAV_REPLANS
+                                )).await;
+                                continue;
+                            }
+                            let plan = if !returning && nav_replans < MAX_NAV_REPLANS {
                                 state.map.read().await.try_plan_path_mm(goal.0, goal.1)
                             } else {
                                 None

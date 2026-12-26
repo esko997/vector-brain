@@ -225,8 +225,8 @@ async fn api_mode(
         "curious_roam" | "roam" => AutonomyMode::CuriousRoam,
         "scan_360" | "scan" => AutonomyMode::Scan360,
         "returning_home" | "home" => {
-            let path = state.map.read().await.plan_path_mm(0.0, 0.0);
-            *state.nav_waypoints.write().await = path.into();
+            // Let autonomy.rs run the 4-tier home planner (A* staging -> relaxed A* -> breadcrumbs -> bearing)
+            state.nav_waypoints.write().await.clear();
             AutonomyMode::ReturningHome
         }
         "visual_docking" | "dock" => AutonomyMode::VisualDocking,

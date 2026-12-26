@@ -205,6 +205,9 @@ pub struct SpatialMap {
     pub visual_keyframes: Vec<VisualKeyframe>,
     #[serde(default)]
     pub charger_keyframes: Vec<VisualFingerprint>,
+    /// Driven-floor topological breadcrumbs [(x_mm, y_mm)] for guaranteed return-home backtracking
+    #[serde(default)]
+    pub breadcrumbs: Vec<(f32, f32)>,
     #[serde(default)]
     next_kf_id: u32,
     #[serde(skip)]
@@ -241,6 +244,7 @@ impl Default for SpatialMap {
             next_keepout_id: 1,
             visual_keyframes: Vec::new(),
             charger_keyframes: Vec::new(),
+            breadcrumbs: Vec::new(),
             next_kf_id: 1,
             active_frontier: None,
             last_enc: None,
@@ -284,6 +288,13 @@ impl SpatialMap {
         m.last_enc = None;
         m.last_ts_ms = None;
         m.active_frontier = None;
+        // Purge any legacy auto-learned cliff barrier accidentally stamped over the charger dock
+        let cp = m.charger_pose;
+        m.keepout_lines.retain(|l| {
+            !l.auto_learned
+                || dist_point_to_segment(cp.x_mm, cp.y_mm, l.x1_mm, l.y1_mm, l.x2_mm, l.y2_mm)
+                    >= HAZARD_DOCK_KEEP_CLEAR_MM
+        });
         m.prune_expired_hazards(unix_ms());
         Ok(m)
     }
@@ -431,22 +442,52 @@ impl SpatialMap {
             return;
         }
 
-        // Mark robot footprint as free
+        // Mark Vector's physical footprint (3x3 cells = 120x120mm) as proven free floor!
         if let Some((rx, ry)) = Self::world_to_cell(self.pose.x_mm, self.pose.y_mm) {
-            self.adjust_cell(rx, ry, -8);
+            self.adjust_cell(rx, ry, -10);
+            for dy in -1isize..=1 {
+                for dx in -1isize..=1 {
+                    if dx == 0 && dy == 0 {
+                        continue;
+                    }
+                    let nx = rx as isize + dx;
+                    let ny = ry as isize + dy;
+                    if nx >= 0 && ny >= 0 && (nx as usize) < GRID_W && (ny as usize) < GRID_H {
+                        self.adjust_cell(nx as usize, ny as usize, -4);
+                    }
+                }
+            }
+        }
+
+        // Record guaranteed-traversable topological breadcrumb every 150mm of driven floor travel
+        if !t.on_charger {
+            let need_crumb = match self.breadcrumbs.last() {
+                None => true,
+                Some(&(bx, by)) => (self.pose.x_mm - bx).hypot(self.pose.y_mm - by) >= 150.0,
+            };
+            if need_crumb {
+                if self.breadcrumbs.is_empty() {
+                    self.breadcrumbs.push((self.charger_pose.x_mm, self.charger_pose.y_mm));
+                }
+                if self.breadcrumbs.len() >= 320 {
+                    // Keep index 0 (charger anchor) and drop oldest non-anchor breadcrumb
+                    self.breadcrumbs.remove(1);
+                }
+                self.breadcrumbs.push((self.pose.x_mm, self.pose.y_mm));
+            }
         }
 
         // Raycast metric ToF laser sensor (high weight: laser ground truth)
         let range_mm = t.prox.raw_range_mm as f32;
         if t.prox.signal_rate_mcps > 1500 && range_mm >= 35.0 && range_mm <= 850.0 {
             let hit = range_mm < 650.0;
-            self.raycast_angle(self.pose.yaw_rad, range_mm.min(650.0), hit, -5, 18);
+            self.raycast_angle(self.pose.yaw_rad, range_mm.min(650.0), hit, -5, 18, 100);
         }
     }
 
     /// Gently project wide-FOV monocular floor-obstacle rays into the 2D occupancy grid.
-    /// Uses lighter weights than ToF so laser ground truth always dominates while wide vision catches chair legs!
-    /// `rays_mm` are ranges along each column's bearing (see `vision::scan_floor_obstacles`).
+    /// Capped at +14 (below OCC_THRESH=20) so hardwood plank seams and dark-room grain NEVER create
+    /// fake impassable hard walls — only the metric 940nm ToF laser can paint hard walls!
     pub fn project_vision_obstacles(&mut self, rays_mm: &[Option<f32>; 16]) {
         if self.picked_up {
             return;
@@ -460,7 +501,7 @@ impl SpatialMap {
             let bearing = -(cx_norm * CAM_HFOV_RAD * 0.5);
             let world_angle = self.pose.yaw_rad + bearing;
             let mark_hit = dist < 850.0;
-            self.raycast_angle(world_angle, dist.min(850.0), mark_hit, -1, 5);
+            self.raycast_angle(world_angle, dist.min(850.0), mark_hit, -1, 4, 14);
         }
     }
 
@@ -469,7 +510,25 @@ impl SpatialMap {
         self.grid[idx] = self.grid[idx].saturating_add(delta).clamp(-100, 100);
     }
 
-    fn raycast_angle(&mut self, angle_rad: f32, dist_mm: f32, mark_hit: bool, free_delta: i8, hit_delta: i8) {
+    fn adjust_cell_capped(&mut self, cx: usize, cy: usize, delta: i8, max_pos: i8) {
+        let idx = cy * GRID_W + cx;
+        let cur = self.grid[idx];
+        if delta > 0 && cur >= max_pos {
+            return;
+        }
+        let next = cur.saturating_add(delta).clamp(-100, max_pos.max(cur));
+        self.grid[idx] = next;
+    }
+
+    fn raycast_angle(
+        &mut self,
+        angle_rad: f32,
+        dist_mm: f32,
+        mark_hit: bool,
+        free_delta: i8,
+        hit_delta: i8,
+        hit_cap: i8,
+    ) {
         let steps = (dist_mm / (CELL_MM * 0.5)).ceil() as usize;
         let cos = angle_rad.cos();
         let sin = angle_rad.sin();
@@ -485,7 +544,7 @@ impl SpatialMap {
             let wx = self.pose.x_mm + dist_mm * cos;
             let wy = self.pose.y_mm + dist_mm * sin;
             if let Some((cx, cy)) = Self::world_to_cell(wx, wy) {
-                self.adjust_cell(cx, cy, hit_delta);
+                self.adjust_cell_capped(cx, cy, hit_delta, hit_cap);
             }
         }
     }
@@ -758,9 +817,14 @@ impl SpatialMap {
 
     /// Automatically stamp a perpendicular virtual cliff boundary line in front of Vector
     /// when a confirmed multi-sensor stair/ledge edge is encountered.
-    pub fn stamp_cliff_barrier_ahead(&mut self, forward_offset_mm: f32, half_width_mm: f32) -> KeepOutLine {
+    /// Never stamps inside the charger dock keep-clear zone so the dock can never be walled off!
+    pub fn stamp_cliff_barrier_ahead(&mut self, forward_offset_mm: f32, half_width_mm: f32) -> Option<KeepOutLine> {
         let cx = self.pose.x_mm + forward_offset_mm * self.pose.yaw_rad.cos();
         let cy = self.pose.y_mm + forward_offset_mm * self.pose.yaw_rad.sin();
+        let dock_d = (cx - self.charger_pose.x_mm).hypot(cy - self.charger_pose.y_mm);
+        if dock_d < HAZARD_DOCK_KEEP_CLEAR_MM {
+            return None;
+        }
         // Skip duplicating if an existing keep-out line is already right here
         if let Some(existing) = self
             .keepout_lines
@@ -768,11 +832,11 @@ impl SpatialMap {
             .find(|l| dist_point_to_segment(cx, cy, l.x1_mm, l.y1_mm, l.x2_mm, l.y2_mm) < 140.0)
             .cloned()
         {
-            return existing;
+            return Some(existing);
         }
         let perp_x = -self.pose.yaw_rad.sin();
         let perp_y = self.pose.yaw_rad.cos();
-        self.add_keepout_line(
+        Some(self.add_keepout_line(
             "Cliff Edge".to_string(),
             cx - perp_x * half_width_mm,
             cy - perp_y * half_width_mm,
@@ -780,7 +844,7 @@ impl SpatialMap {
             cy + perp_y * half_width_mm,
             150.0,
             true,
-        )
+        ))
     }
 
     pub fn is_near_keepout_line(&self, x_mm: f32, y_mm: f32) -> bool {
@@ -1346,6 +1410,150 @@ impl SpatialMap {
         self.try_plan_path_mm(goal_x_mm, goal_y_mm).unwrap_or_default()
     }
 
+    /// Relaxed A* fallback for Return-Home when noisy floor speckles or tight doorways block the
+    /// inflated grid: no inflation, treats uncertain cells (<= 65) as extra cost rather than walls,
+    /// while STILL strictly respecting user-drawn `KeepOutLine` barriers!
+    fn try_plan_relaxed_mm(&self, goal_x_mm: f32, goal_y_mm: f32) -> Option<Vec<(f32, f32)>> {
+        let start = Self::world_to_cell(self.pose.x_mm, self.pose.y_mm)?;
+        let goal = Self::world_to_cell(goal_x_mm, goal_y_mm)?;
+        if start == goal {
+            return Some(vec![(goal_x_mm, goal_y_mm)]);
+        }
+
+        let mut occ = vec![false; GRID_W * GRID_H];
+        let infl = vec![false; GRID_W * GRID_H];
+        let mut hazard = vec![0i32; GRID_W * GRID_H];
+
+        for y in 0..GRID_H {
+            for x in 0..GRID_W {
+                let v = self.grid[y * GRID_W + x];
+                if v > 65 {
+                    occ[y * GRID_W + x] = true;
+                } else if v > OCC_THRESH {
+                    hazard[y * GRID_W + x] += 60;
+                }
+            }
+        }
+        // User-drawn no-go barriers remain strictly hard-blocked
+        for line in &self.keepout_lines {
+            if line.auto_learned {
+                continue;
+            }
+            let min_x = line.x1_mm.min(line.x2_mm) - line.margin_mm;
+            let max_x = line.x1_mm.max(line.x2_mm) + line.margin_mm;
+            let min_y = line.y1_mm.min(line.y2_mm) - line.margin_mm;
+            let max_y = line.y1_mm.max(line.y2_mm) + line.margin_mm;
+            let cx0 = ((min_x / CELL_MM).floor() as isize + (GRID_W as isize / 2)).clamp(0, GRID_W as isize - 1) as usize;
+            let cx1 = ((max_x / CELL_MM).ceil() as isize + (GRID_W as isize / 2)).clamp(0, GRID_W as isize - 1) as usize;
+            let cy0 = ((min_y / CELL_MM).floor() as isize + (GRID_H as isize / 2)).clamp(0, GRID_H as isize - 1) as usize;
+            let cy1 = ((max_y / CELL_MM).ceil() as isize + (GRID_H as isize / 2)).clamp(0, GRID_H as isize - 1) as usize;
+            for cy in cy0..=cy1 {
+                for cx in cx0..=cx1 {
+                    let (wx, wy) = Self::cell_to_world(cx, cy);
+                    if dist_point_to_segment(wx, wy, line.x1_mm, line.y1_mm, line.x2_mm, line.y2_mm) <= line.margin_mm {
+                        occ[cy * GRID_W + cx] = true;
+                    }
+                }
+            }
+        }
+
+        let pg = PlanGrid { occ, infl, hazard };
+        let cells = self.astar_cells(&pg, start, goal)?;
+        let mut out = Vec::new();
+        for (i, &(cx, cy)) in cells.iter().enumerate().skip(1) {
+            if i % 5 == 0 || i + 1 == cells.len() {
+                out.push(Self::cell_to_world(cx, cy));
+            }
+        }
+        Some(out)
+    }
+
+    /// Shortest path through Vector's own proven driven breadcrumbs back to the dock staging point.
+    fn try_plan_breadcrumbs_home(&self, staging: (f32, f32)) -> Option<Vec<(f32, f32)>> {
+        if self.breadcrumbs.len() < 2 {
+            return None;
+        }
+        let n = self.breadcrumbs.len();
+        let start_idx = self
+            .breadcrumbs
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| {
+                let da = (a.0 - self.pose.x_mm).hypot(a.1 - self.pose.y_mm);
+                let db = (b.0 - self.pose.x_mm).hypot(b.1 - self.pose.y_mm);
+                da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|(i, _)| i)?;
+        let goal_idx = self
+            .breadcrumbs
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| {
+                let da = (a.0 - staging.0).hypot(a.1 - staging.1);
+                let db = (b.0 - staging.0).hypot(b.1 - staging.1);
+                da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|(i, _)| i)?;
+
+        // BFS over breadcrumb graph (sequential neighbors + nearby < 280mm shortcuts)
+        let mut prev = vec![usize::MAX; n];
+        let mut visited = vec![false; n];
+        let mut q = VecDeque::new();
+        visited[start_idx] = true;
+        q.push_back(start_idx);
+
+        while let Some(u) = q.pop_front() {
+            if u == goal_idx {
+                let mut rev = Vec::new();
+                let mut cur = u;
+                while cur != start_idx && cur != usize::MAX {
+                    rev.push(self.breadcrumbs[cur]);
+                    cur = prev[cur];
+                }
+                rev.reverse();
+                rev.push(staging);
+                return Some(rev);
+            }
+            let (ux, uy) = self.breadcrumbs[u];
+            for v in 0..n {
+                if visited[v] {
+                    continue;
+                }
+                let seq_neighbor = u.abs_diff(v) == 1;
+                let (vx, vy) = self.breadcrumbs[v];
+                let d = (ux - vx).hypot(uy - vy);
+                if seq_neighbor || d <= 280.0 {
+                    visited[v] = true;
+                    prev[v] = u;
+                    q.push_back(v);
+                }
+            }
+        }
+        None
+    }
+
+    /// 4-tier rock-solid Return-Home planner:
+    /// 1. Clean inflated A* to on-axis Pre-Dock Staging Point (260mm in front of dock) or dock
+    /// 2. Relaxed soft-cost A* (handles noisy floor speckles while respecting user No-Go walls)
+    /// 3. Topological breadcrumb backtrack along Vector's own proven driven footsteps
+    /// 4. Direct bearing homing to staging point (uses live ToF obstacle avoidance along the way)
+    pub fn plan_home_path_mm(&self) -> (Vec<(f32, f32)>, &'static str) {
+        let staging = self.pre_dock_staging_mm(260.0);
+        if let Some(p) = self.try_plan_path_mm(staging.0, staging.1) {
+            return (p, "astar_staging");
+        }
+        if let Some(p) = self.try_plan_path_mm(self.charger_pose.x_mm, self.charger_pose.y_mm) {
+            return (p, "astar_dock");
+        }
+        if let Some(p) = self.try_plan_relaxed_mm(staging.0, staging.1) {
+            return (p, "astar_relaxed");
+        }
+        if let Some(p) = self.try_plan_breadcrumbs_home(staging) {
+            return (p, "breadcrumbs");
+        }
+        (vec![staging], "bearing_homing")
+    }
+
     pub fn summary(&self) -> MapSummary {
         let mut min_x = GRID_W;
         let mut max_x = 0usize;
@@ -1880,5 +2088,45 @@ mod tests {
         map.save_charger_template(fp.clone());
         map.save_charger_template(fp.clone());
         assert_eq!(map.charger_keyframes.len(), 1, "identical dock templates should deduplicate");
+    }
+
+    #[test]
+    fn monocular_vision_never_creates_hard_walls_and_home_planner_uses_fallbacks() {
+        let mut map = SpatialMap::default();
+        // Repeatedly project noisy monocular rays -> must stay capped below OCC_THRESH (20)
+        let rays = [Some(300.0f32); 16];
+        for _ in 0..20 {
+            map.project_vision_obstacles(&rays);
+        }
+        assert!(
+            map.grid.iter().all(|&v| v <= OCC_THRESH),
+            "monocular vision must never create hard walls > OCC_THRESH"
+        );
+
+        // Enclose charger + staging with soft speckles (40) -> Tier 2 relaxed A* kicks in!
+        map.pose = Pose2D { x_mm: -600.0, y_mm: -600.0, yaw_rad: 0.5 };
+        map.breadcrumbs = vec![(0.0, 0.0), (-200.0, -200.0), (-400.0, -400.0), (-600.0, -600.0)];
+        for cy in 94..=108 {
+            for cx in 94..=110 {
+                map.grid[cy * GRID_W + cx] = 40;
+            }
+        }
+        let (path, strategy) = map.plan_home_path_mm();
+        assert!(!path.is_empty(), "home planner must produce a relaxed fallback route");
+        assert_eq!(strategy, "astar_relaxed");
+
+        // Enclose with hard walls (90) -> Tier 3 topological breadcrumbs kick in!
+        for cy in 94..=108 {
+            for cx in 94..=110 {
+                map.grid[cy * GRID_W + cx] = 90;
+            }
+        }
+        let (path_bc, strategy_bc) = map.plan_home_path_mm();
+        assert!(!path_bc.is_empty(), "breadcrumb fallback must return a route home");
+        assert_eq!(strategy_bc, "breadcrumbs");
+
+        // Auto-learned cliff barriers must never be stamped over the charger dock
+        map.pose = Pose2D { x_mm: -50.0, y_mm: 0.0, yaw_rad: 0.0 };
+        assert!(map.stamp_cliff_barrier_ahead(50.0, 120.0).is_none());
     }
 }

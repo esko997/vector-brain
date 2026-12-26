@@ -387,8 +387,7 @@ async fn call_tool(state: Arc<BrainState>, name: &str, args: Value) -> Value {
                 "curious_roam" | "roam" => AutonomyMode::CuriousRoam,
                 "scan_360" | "scan" => AutonomyMode::Scan360,
                 "returning_home" | "home" => {
-                    let path = state.map.read().await.plan_path_mm(0.0, 0.0);
-                    *state.nav_waypoints.write().await = path.into();
+                    state.nav_waypoints.write().await.clear();
                     AutonomyMode::ReturningHome
                 }
                 "visual_docking" | "dock" => AutonomyMode::VisualDocking,
