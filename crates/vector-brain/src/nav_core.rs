@@ -419,13 +419,15 @@ impl DockingController {
         let pose = map.pose;
         let charger_pose = map.charger_pose;
         let charger_seen = vis.charger_detected && vision_fresh;
-        // Real Vector 2.0 BMI160 is tilted ~+14° (+0.24 rad) relative to the camera horizon,
-        // and the head motor has ~0.45 PWM static friction. Pulse +-0.58 so the head reliably
-        // clears the lowered lift and looks dead-level straight ahead at the charger icon!
-        let head_err = 0.24 - head_pitch_rad;
-        let head_level_cmd = if head_err.abs() > 0.09 {
-            if (now_ms % 250) < 110 {
-                0.58 * head_err.signum()
+        // Real Vector 2.0 BMI160 is tilted ~+17° (+0.30 rad) relative to the camera horizon,
+        // and the head motor has ~0.45 PWM stiction. Use a wide ±10° deadband with a slow
+        // 100ms ON / 500ms OFF ±0.50 nudge so the head settles cleanly and stays rock-steady
+        // without bang-bang bobbing during Searching/Approaching!
+        let head_err = 0.28 - head_pitch_rad;
+        let head_period = if self.stage == DockStage::PrePosture { 240 } else { 600 };
+        let head_level_cmd = if head_err.abs() > 0.16 {
+            if (now_ms % head_period) < 100 {
+                0.52 * head_err.signum()
             } else {
                 0.0
             }
@@ -437,8 +439,8 @@ impl DockingController {
             DockStage::PrePosture => {
                 act.face = Some((Emotion::Docking, Some("LEVELING".to_string()), (0.0, 0.0)));
                 act.motors = Some((0.0, 0.0, -0.70, head_level_cmd, 250));
-                if (head_err.abs() <= 0.11 && now_ms.saturating_sub(self.stage_since_ms) >= 450)
-                    || now_ms.saturating_sub(self.stage_since_ms) >= 1200
+                if (head_err.abs() <= 0.16 && now_ms.saturating_sub(self.stage_since_ms) >= 450)
+                    || now_ms.saturating_sub(self.stage_since_ms) >= 1300
                 {
                     let bear = (charger_pose.y_mm - pose.y_mm).atan2(charger_pose.x_mm - pose.x_mm);
                     let err = normalize_angle(bear - pose.yaw_rad);

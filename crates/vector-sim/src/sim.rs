@@ -190,8 +190,8 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
         let tof_mm = (tof_raw + rng.signed() * 6.0).clamp(25.0, 1200.0) as u16;
 
         // Render synthetic camera @ 5 Hz (every 2 ticks) — exact same rate as real Vector!
-        // Real Vector 2.0 BMI160 is mounted +0.24 rad tilted relative to camera optical axis.
-        let cam_pitch = head_pitch - 0.24;
+        // Real Vector 2.0 BMI160 is mounted +0.28 rad tilted relative to camera optical axis.
+        let cam_pitch = head_pitch - 0.28;
         let mut cam_luma = world.ambient_luma;
         if tick % 2 == 0 {
             let (rgb, gray, luma) = render_camera(
