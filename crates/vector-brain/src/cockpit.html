@@ -128,6 +128,7 @@ input[type="range"] { flex: 1; accent-color: var(--accent); }
       <span style="display:flex;gap:5px">
         <button id="drawKeepoutBtn" style="padding:3px 7px;font-size:11px" onclick="toggleDrawKeepout()">Draw No-Go Wall</button>
         <button style="padding:3px 7px;font-size:11px" onclick="clearKeepouts()">Clear Walls</button>
+        <button style="padding:3px 7px;font-size:11px" onclick="relocateCharger()" title="Place Vector on charger in new location first; resets 2D map to new (0,0) dock origin">Relocate Dock</button>
       </span>
     </div>
 
@@ -162,7 +163,13 @@ input[type="range"] { flex: 1; accent-color: var(--accent); }
   <section class="card">
     <h2><span>Live Telemetry</span><span id="tripPill" class="pill ok">safe</span></h2>
     <div class="stats">
-      <div class="stat"><div class="k">Battery</div><div class="v" id="stBatt">--</div></div>
+      <div class="stat">
+        <div class="k">Battery <span id="stBattEta" style="float:right;color:var(--muted)">--</span></div>
+        <div class="v" id="stBatt">--</div>
+        <div style="height:6px;background:#1a2433;border-radius:3px;margin-top:5px;overflow:hidden">
+          <div id="stBattBar" style="height:100%;width:0%;background:var(--accent);transition:width .25s,background .25s"></div>
+        </div>
+      </div>
       <div class="stat"><div class="k">Charger</div><div class="v" id="stChg">--</div></div>
       <div class="stat"><div class="k">Temp</div><div class="v" id="stTemp">--</div></div>
       <div class="stat"><div class="k">ToF Prox</div><div class="v" id="stProx">--</div></div>
@@ -247,6 +254,10 @@ function setMode(mode) { postJson('/api/mode', { mode }); }
 function calibrateCliffs(stage='dark_floor') { postJson('/api/calibrate-cliffs', { stage }); }
 function clearHazards() { postJson('/api/hazards/clear', {}).then(pollMap); }
 function clearKeepouts() { postJson('/api/keepouts/clear', {}).then(pollMap); }
+function relocateCharger() {
+  if (!confirm('Place Vector on the charger in its new spot first.\nReset the 2D floorplan, keyframes, and No-Go walls to this new (0,0) dock origin?')) return;
+  postJson('/api/map/reset', { scope: 'full' }).then(pollMap);
+}
 function toggleDrawKeepout() {
   drawKeepoutMode = !drawKeepoutMode;
   keepoutDragStart = null;
@@ -573,7 +584,20 @@ async function pollStatus() {
     cp.className = 'pill ' + (s.robot.connected ? 'ok' : 'bad');
     document.getElementById('modePill').textContent = s.mode;
     const t = s.telemetry;
-    document.getElementById('stBatt').textContent = t.battery_volts.toFixed(2) + ' V';
+    const b = s.battery;
+    if (b) {
+      document.getElementById('stBatt').textContent = `${b.percent}% (${b.volts.toFixed(2)}V)`;
+      document.getElementById('stBattEta').textContent = b.on_charger
+        ? (b.state === 'full' ? 'FULL' : 'CHG')
+        : `~${b.est_runtime_mins}m`;
+      const bar = document.getElementById('stBattBar');
+      bar.style.width = `${b.percent}%`;
+      bar.style.background = b.state === 'critical' ? 'var(--danger)'
+        : b.state === 'low' ? 'var(--warn)'
+        : b.on_charger ? 'var(--blue)' : 'var(--accent)';
+    } else {
+      document.getElementById('stBatt').textContent = t.battery_volts.toFixed(2) + ' V';
+    }
     document.getElementById('stChg').textContent = t.on_charger ? `CHARGING (${t.charger_volts.toFixed(1)}V)` : 'Off dock';
     document.getElementById('stTemp').textContent = t.body_temp_c + ' °C';
     document.getElementById('stProx').textContent = t.prox.raw_range_mm + ' mm';

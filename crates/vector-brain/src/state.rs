@@ -39,6 +39,75 @@ pub enum FlashlightPolicy {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatteryStatus {
+    pub volts: f32,
+    /// Estimated 1S LiPo state of charge [0..=100]
+    pub percent: u8,
+    /// "full" | "charging" | "healthy" | "low" | "critical"
+    pub state: String,
+    /// Rough active roaming minutes remaining (~40m nominal at 100% on 600mAh Vector 2.0 cell)
+    pub est_runtime_mins: u16,
+    pub on_charger: bool,
+    pub return_volts: f32,
+}
+
+/// Estimate Vector 2.0 1S 600 mAh LiPo percentage & health from pack voltage.
+/// Compensates for ~0.10 V charging IR rise so percentage stays smooth on/off the charger.
+pub fn estimate_battery_status(volts: f32, on_charger: bool, return_volts: f32) -> BatteryStatus {
+    let eff_v = if on_charger { volts - 0.10 } else { volts };
+    const CURVE: [(f32, f32); 8] = [
+        (3.50, 0.0),
+        (3.62, 10.0),
+        (3.68, 20.0),
+        (3.73, 35.0),
+        (3.80, 50.0),
+        (3.89, 70.0),
+        (3.98, 85.0),
+        (4.12, 100.0),
+    ];
+    let pct_f = if volts < 2.0 {
+        0.0
+    } else if eff_v <= CURVE[0].0 {
+        0.0
+    } else if eff_v >= CURVE[CURVE.len() - 1].0 {
+        100.0
+    } else {
+        let mut p = 0.0;
+        for w in CURVE.windows(2) {
+            let (v0, p0) = w[0];
+            let (v1, p1) = w[1];
+            if eff_v >= v0 && eff_v <= v1 {
+                let t = (eff_v - v0) / (v1 - v0);
+                p = p0 + t * (p1 - p0);
+                break;
+            }
+        }
+        p
+    };
+    let percent = pct_f.round().clamp(0.0, 100.0) as u8;
+    let state = if on_charger && percent >= 98 {
+        "full"
+    } else if on_charger {
+        "charging"
+    } else if (volts > 2.0 && volts <= return_volts - 0.06) || percent <= 12 {
+        "critical"
+    } else if (volts > 2.0 && volts <= return_volts) || percent <= 25 {
+        "low"
+    } else {
+        "healthy"
+    };
+    let est_runtime_mins = ((percent as f32) * 0.40).round() as u16;
+    BatteryStatus {
+        volts,
+        percent,
+        state: state.to_string(),
+        est_runtime_mins,
+        on_charger,
+        return_volts,
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LogEntry {
     pub ts_ms: u64,
     pub kind: String,
@@ -809,5 +878,24 @@ mod tests {
             } => assert_eq!(low_battery_volts, None),
             other => panic!("unexpected {:?}", other),
         }
+    }
+
+    #[test]
+    fn battery_gauge_estimates_soc_and_charge_compensation() {
+        let full = estimate_battery_status(4.22, true, 3.65);
+        assert_eq!(full.percent, 100);
+        assert_eq!(full.state, "full");
+
+        // Charging voltage rise compensation: 3.90V on charger should read lower % than 3.90V off charger
+        let on_chg = estimate_battery_status(3.90, true, 3.65);
+        let off_chg = estimate_battery_status(3.90, false, 3.65);
+        assert_eq!(on_chg.state, "charging");
+        assert!(on_chg.percent < off_chg.percent);
+
+        let low = estimate_battery_status(3.66, false, 3.68);
+        assert_eq!(low.state, "low");
+        let crit = estimate_battery_status(3.55, false, 3.68);
+        assert_eq!(crit.state, "critical");
+        assert!(crit.est_runtime_mins <= 5);
     }
 }

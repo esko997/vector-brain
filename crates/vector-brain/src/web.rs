@@ -1,7 +1,8 @@
 use crate::mcp;
+use crate::map::SpatialMap;
 use crate::state::{
-    now_ms, sanitize_body_command, AutonomyMode, BodyLink, BrainState, ControlQueue,
-    FlashlightPolicy,
+    estimate_battery_status, now_ms, sanitize_body_command, AutonomyMode, BodyLink, BrainState,
+    ControlQueue, FlashlightPolicy,
 };
 use crate::vision;
 use crate::voice::process_user_prompt;
@@ -40,6 +41,7 @@ pub fn router(state: Arc<BrainState>) -> Router {
         .route("/api/capabilities", get(api_capabilities))
         .route("/api/snapshot.jpg", get(api_snapshot))
         .route("/api/map", get(api_map))
+        .route("/api/map/reset", post(api_map_reset))
         .route("/api/world", get(api_world))
         .route("/api/command", post(api_command))
         .route("/api/mode", post(api_mode))
@@ -71,7 +73,10 @@ async fn api_status(State(state): State<Arc<BrainState>>) -> Json<Value> {
     let robot = state.robot.read().await.clone();
     let telemetry = state.telemetry.read().await.clone();
     let mode = *state.mode.read().await;
-    let pose = state.map.read().await.pose;
+    let (pose, dist_home_m) = {
+        let m = state.map.read().await;
+        (m.pose, m.distance_to_charger_mm() / 1000.0)
+    };
     let vision = state.vision.read().await.clone();
     let logs: Vec<_> = state.logs.read().await.iter().cloned().collect();
     let cfg = state.cfg.read().await.clone();
@@ -79,11 +84,14 @@ async fn api_status(State(state): State<Arc<BrainState>>) -> Json<Value> {
     let map_revision = state.current_map_revision();
     let schedule = state.schedule.read().await.clone();
     let dock_stats = state.dock_stats.read().await.clone();
+    let return_volts = (cfg.low_battery_volts + (dist_home_m * 0.04).min(0.14)).clamp(3.65, 3.82);
+    let battery = estimate_battery_status(telemetry.battery_volts, telemetry.on_charger, return_volts);
     Json(json!({
         "robot": robot,
         "mode": mode,
         "pose": pose,
         "telemetry": telemetry,
+        "battery": battery,
         "vision": vision,
         "flashlight_policy": fl_policy,
         "quiet_enabled": cfg.quiet_enabled,
@@ -129,6 +137,8 @@ pub fn capabilities_payload() -> Value {
             "quiet_hours": true,
             "scheduled_mapping": true,
             "dock_stats": true,
+            "battery_gauge": true,
+            "map_reset": true,
             "ask": true,
             "say": true
         }
@@ -157,6 +167,39 @@ async fn api_snapshot(State(state): State<Arc<BrainState>>) -> Response {
 async fn api_map(State(state): State<Arc<BrainState>>) -> Json<Value> {
     let summary = state.map.read().await.summary();
     Json(serde_json::to_value(summary).unwrap_or_default())
+}
+
+async fn api_map_reset(
+    State(state): State<Arc<BrainState>>,
+    body: Option<Json<Value>>,
+) -> Json<Value> {
+    let scope = body
+        .as_ref()
+        .and_then(|b| b["scope"].as_str())
+        .unwrap_or("full");
+    if scope == "dock_templates" {
+        state.map.write().await.charger_keyframes.clear();
+        state.save_map().await;
+        state
+            .log(
+                "dock",
+                "Cleared visual charger templates — Vector will re-learn the dock on next rollout",
+            )
+            .await;
+        return Json(json!({ "ok": true, "scope": "dock_templates" }));
+    }
+    // Full charger relocation reset: clear map/keyframes/hazards/barriers and anchor (0,0,0) here,
+    // preserving cliff calibration and mapping schedule.
+    state.nav_waypoints.write().await.clear();
+    *state.map.write().await = SpatialMap::default();
+    state.save_map().await;
+    state
+        .log(
+            "map",
+            "Relocated charger: reset 2D map, keyframes, and barriers to new (0,0) dock origin",
+        )
+        .await;
+    Json(json!({ "ok": true, "scope": "full" }))
 }
 
 async fn api_world(State(state): State<Arc<BrainState>>) -> Json<Value> {
@@ -725,6 +768,8 @@ mod tests {
         assert_eq!(caps["features"]["two_point_cliff_calib"], true);
         assert_eq!(caps["features"]["scheduled_mapping"], true);
         assert_eq!(caps["features"]["dock_stats"], true);
+        assert_eq!(caps["features"]["battery_gauge"], true);
+        assert_eq!(caps["features"]["map_reset"], true);
     }
 
     #[tokio::test]
