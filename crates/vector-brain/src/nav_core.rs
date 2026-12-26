@@ -350,6 +350,8 @@ pub struct DockingController {
     align_maneuvers: u8,
     search_relocates: u8,
     search_dir: f32,
+    search_swept_rad: f32,
+    search_last_yaw: Option<f32>,
     retry_shift_dir: f32,
     retry_anchor_yaw: f32,
     last_attempt_axis_err: Option<f32>,
@@ -378,6 +380,8 @@ impl Default for DockingController {
             align_maneuvers: 0,
             search_relocates: 0,
             search_dir: 1.0,
+            search_swept_rad: 0.0,
+            search_last_yaw: None,
             retry_shift_dir: 1.0,
             retry_anchor_yaw: 0.0,
             last_attempt_axis_err: None,
@@ -399,6 +403,8 @@ impl DockingController {
         self.align_maneuvers = 0;
         self.search_relocates = 0;
         self.search_dir = 1.0;
+        self.search_swept_rad = 0.0;
+        self.search_last_yaw = None;
         self.last_attempt_axis_err = None;
         self.retry_shift_dir = 1.0;
         self.retry_anchor_yaw = 0.0;
@@ -526,10 +532,24 @@ impl DockingController {
             }
             DockStage::Searching => {
                 act.face = Some((Emotion::Docking, Some("FINDING DOCK".to_string()), (0.0, 0.0)));
+                let elapsed = now_ms.saturating_sub(self.stage_since_ms);
+                if elapsed < 200 || self.search_last_yaw.is_none() {
+                    self.search_swept_rad = 0.0;
+                    self.search_last_yaw = Some(pose.yaw_rad);
+                } else if let Some(prev_y) = self.search_last_yaw {
+                    self.search_swept_rad += normalize_angle(pose.yaw_rad - prev_y).abs();
+                    self.search_last_yaw = Some(pose.yaw_rad);
+                }
+
+                let full_360_done = self.search_swept_rad >= std::f32::consts::TAU + 0.30
+                    || elapsed > 22_000
+                    || (elapsed > 9000 && self.search_swept_rad < 0.70);
+
                 if charger_seen {
                     self.stage = DockStage::Approaching;
                     self.stage_since_ms = now_ms;
                     self.approach_lost_since_ms = None;
+                    self.search_last_yaw = None;
                     act.dock_stage = Some(self.stage.as_str());
                     act.log = Some((
                         "dock",
@@ -538,21 +558,23 @@ impl DockingController {
                             vis.charger_source, vis.charger_cx_norm, vis.charger_dist_mm
                         ),
                     ));
-                } else if now_ms.saturating_sub(self.stage_since_ms) > 12_800 && self.search_relocates < 4 {
-                    // Finished a full monotonic 360° blur-free step-scan without seeing the dock:
-                    // relocate systematically across the front of the charger!
+                } else if full_360_done && self.search_relocates < 4 {
+                    // Finished a true gyro-verified 360° step-scan (or snagged mid-spin) without
+                    // seeing the dock: relocate to a clearer vantage!
                     self.search_relocates += 1;
+                    self.search_last_yaw = None;
                     self.stage = DockStage::RetryPullout;
                     self.stage_since_ms = now_ms;
                     act.dock_stage = Some(self.stage.as_str());
                     act.log = Some((
                         "dock",
                         format!(
-                            "360° scan missed dock -> relocating to clearer vantage ({}/4)",
+                            "360° scan ({:.0}deg) missed dock -> relocating to clearer vantage ({}/4)",
+                            self.search_swept_rad.to_degrees(),
                             self.search_relocates
                         ),
                     ));
-                } else if now_ms.saturating_sub(self.stage_since_ms) > 20_000 {
+                } else if full_360_done || elapsed > 26_000 {
                     act.log = Some(("dock", "Dock not found in 360 scan; pausing".to_string()));
                     act.stop_motors = true;
                     act.next_mode = Some(AutonomyMode::Idle);
@@ -561,18 +583,16 @@ impl DockingController {
                     act.face = Some((Emotion::Curious, Some("NO DOCK SEEN".to_string()), (0.0, 0.0)));
                     self.reset();
                 } else {
-                    // STILL-FIRST latency & blur-safe pulsed step-scan (720ms cycle):
-                    // 1) If a single-frame glimpse of the charger arrived (`vis.charger_glimpse`),
-                    //    FREEZE IMMEDIATELY so Frame #2 confirms the lock without spinning past it!
-                    // 2) Wait 580ms DEAD STILL FIRST (> 200ms post-turn crisp frame + 300ms camera
-                    //    latency = 500ms -> 80ms margin so Frame #1 ALWAYS arrives before turning!),
-                    //    then fire a 140ms step turn (~23 deg).
-                    let phase_ms = now_ms.saturating_sub(self.stage_since_ms) % 720;
+                    // STILL-FIRST latency & blur-safe pulsed step-scan (800ms cycle):
+                    // 1) Freeze immediately on single-frame glimpse (`vis.charger_glimpse`) so Frame #2 confirms!
+                    // 2) Wait 600ms DEAD STILL FIRST (> 200ms post-turn frame + 300ms camera lag),
+                    //    then fire a 200ms @ +-0.50*batt_boost pulse (~18-20 deg on real skid-steer hardwood!).
+                    let phase_ms = elapsed % 800;
                     if vis.charger_glimpse && vision_fresh {
                         act.motors = Some((0.0, 0.0, 0.0, head_level_cmd, 220));
-                    } else if phase_ms >= 580 {
-                        let spd = (0.45 * batt_boost).min(0.60);
-                        act.motors = Some((-spd * self.search_dir, spd * self.search_dir, 0.0, head_level_cmd, 150));
+                    } else if phase_ms >= 600 {
+                        let spd = (0.50 * batt_boost).min(0.64);
+                        act.motors = Some((-spd * self.search_dir, spd * self.search_dir, 0.0, head_level_cmd, 210));
                     } else {
                         act.motors = Some((0.0, 0.0, 0.0, head_level_cmd, 220));
                     }
@@ -762,20 +782,18 @@ impl DockingController {
                         act.motors = Some((0.0, 0.0, 0.0, head_level_cmd, 220));
                     }
                 } else if close_enough || cx.abs() > 0.34 {
-                    // Latency-safe 720ms pivot cycle (100-130ms turn + 590-620ms dead still) anchored
-                    // to `stage_since_ms` so BOTH Crisp Frame #1 & #2 clear the 300ms camera pipe
-                    // and update `cx` BEFORE the next pulse!
-                    let pulse_ms = if cx.abs() > 0.55 { 130 } else { 100 };
-                    let phase_ms = now_ms.saturating_sub(self.stage_since_ms) % 720;
+                    // Latency-safe 800ms pivot cycle calibrated for real rubber-tread skid-steer!
+                    let pulse_ms = if cx.abs() > 0.55 { 190 } else if cx.abs() >= 0.36 { 140 } else { 110 };
+                    let phase_ms = now_ms.saturating_sub(self.stage_since_ms) % 800;
                     if phase_ms < pulse_ms {
                         if cx.abs() < 0.36 {
                             let p = (0.48 * batt_boost).min(0.60);
                             let (ml, mr) = if cx > 0.0 { (0.0, -p) } else { (-p, 0.0) };
-                            act.motors = Some((ml, mr, 0.0, head_level_cmd, 100));
+                            act.motors = Some((ml, mr, 0.0, head_level_cmd, 110));
                         } else {
                             let s = cx.signum();
-                            let p = (0.44 * batt_boost).min(0.58);
-                            act.motors = Some((p * s, -p * s, 0.0, head_level_cmd, 140));
+                            let p = (0.48 * batt_boost).min(0.62);
+                            act.motors = Some((p * s, -p * s, 0.0, head_level_cmd, pulse_ms as u32 + 10));
                         }
                     } else {
                         act.motors = Some((0.0, 0.0, 0.0, head_level_cmd, 220));

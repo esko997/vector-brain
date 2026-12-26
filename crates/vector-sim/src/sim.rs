@@ -10,7 +10,9 @@ use vector_brain::vision;
 use vector_proto::{FlashlightMode, ImuSample, MotorEncoder, ProxSample, SafetyTrip, TelemetryFrame};
 
 const WHEEL_MM_PER_TICK: f32 = 0.1269;
-const WHEELBASE_MM: f32 = 48.0;
+/// Effective skid-steer wheelbase on real Vector 2.0 rubber treads (~1.9x geometric 48mm width,
+/// empirically measured at ~85-95 deg/s @ +-0.45 PWM on hardwood!).
+const WHEELBASE_MM: f32 = 90.0;
 /// Vector max tread speed at normalized command 1.0 (~185 mm/s)
 const MAX_WHEEL_MM_S: f32 = 185.0;
 
