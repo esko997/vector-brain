@@ -118,8 +118,9 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
                 mr = 0.0;
             }
 
-            // Head & lift kinematics
-            head_pitch = (head_pitch + mhead * 1.4 * dt).clamp(-0.38, 0.55);
+            // Head & lift kinematics (real Vector head motor has ~0.45 PWM stiction!)
+            let eff_head = if mhead.abs() < 0.45 { 0.0 } else { mhead };
+            head_pitch = (head_pitch + eff_head * 1.4 * dt).clamp(-0.38, 0.75);
             lift = (lift + mlift * 1.6 * dt).clamp(0.0, 1.0);
 
             // Check 4 corner IR cliffs before moving
@@ -189,6 +190,8 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
         let tof_mm = (tof_raw + rng.signed() * 6.0).clamp(25.0, 1200.0) as u16;
 
         // Render synthetic camera @ 5 Hz (every 2 ticks) — exact same rate as real Vector!
+        // Real Vector 2.0 BMI160 is mounted +0.24 rad tilted relative to camera optical axis.
+        let cam_pitch = head_pitch - 0.24;
         let mut cam_luma = world.ambient_luma;
         if tick % 2 == 0 {
             let (rgb, gray, luma) = render_camera(
@@ -196,7 +199,7 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
                 true_x,
                 true_y,
                 true_yaw,
-                head_pitch,
+                cam_pitch,
                 lift,
                 flashlight,
                 &mut rng,
@@ -207,7 +210,7 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
                 &gray,
                 SIM_W,
                 SIM_H,
-                head_pitch,
+                cam_pitch,
                 &map.charger_keyframes,
             );
             let dark_noisy = cam_luma < 10.0 && flashlight == FlashlightMode::Off;

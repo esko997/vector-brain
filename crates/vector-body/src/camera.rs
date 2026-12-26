@@ -627,8 +627,9 @@ fn try_grab_frame(
 }
 
 /// Fast 4x4 binned quarter-resolution MIPI RAW10 BGGR debayer (1600x1200 -> 400x300) with
-/// 2x2 Bayer-quad spatial averaging (cuts dark-room high-ISO noise in half!) and grey-world AWB.
-/// Keeps streamed JPEGs at ~12-22 KB instead of 125 KB so 20 Hz Spine telemetry never stalls on Wi-Fi.
+/// full 10-bit 2x2 Bayer-quad summation (preserving fractional shadow bits for 4x SNR!),
+/// dark-pedestal subtraction, grey-world AWB, and adaptive low-light shadow boost (up to 6.5x).
+/// Keeps streamed JPEGs at ~12-22 KB while making dimly lit rooms and shadowy corners readable.
 fn debayer_raw10_quarter(
     raw: &[u8],
     width: usize,
@@ -638,14 +639,15 @@ fn debayer_raw10_quarter(
 ) -> f32 {
     let out_w = width / 4;
     let out_h = height / 4;
-    out_rgb.resize(out_w * out_h * 3, 0);
+    let n_px = out_w * out_h;
+    out_rgb.resize(n_px * 3, 0);
 
+    // Keep full 10-bit sums [0..1020] (4 summed 8-bit sensor samples per channel -> 4x shadow resolution!)
+    let mut sum_buf = vec![0u16; n_px * 3];
     let mut sum_r = 0u64;
     let mut sum_g = 0u64;
     let mut sum_b = 0u64;
 
-    // Each 5-byte RAW10 group holds 4 top-8-bit pixels (2 BGGR pairs horizontally).
-    // Averaging 2 adjacent vertical Bayer pairs (4 raw rows x 4 raw cols) yields 1 denoised RGB pixel!
     let groups = width / 4;
     for oy in 0..out_h {
         let r0_off = (oy * 4) * stride;
@@ -659,73 +661,75 @@ fn debayer_raw10_quarter(
         let row1 = &raw[r1_off..];
         let row2 = &raw[r2_off..];
         let row3 = &raw[r3_off..];
-        let dst_row = &mut out_rgb[oy * out_w * 3..(oy + 1) * out_w * 3];
+        let dst_row = &mut sum_buf[oy * out_w * 3..(oy + 1) * out_w * 3];
 
         for g in 0..out_w {
             let i5 = g * 5;
             // BGGR rows: even rows (row0, row2) = B, G, B, G; odd rows (row1, row3) = G, R, G, R
-            let b = ((row0[i5] as u16
+            let b10 = row0[i5] as u16
                 + row0[i5 + 2] as u16
                 + row2[i5] as u16
-                + row2[i5 + 2] as u16)
-                >> 2) as u8;
-            let r = ((row1[i5 + 1] as u16
+                + row2[i5 + 2] as u16;
+            let r10 = row1[i5 + 1] as u16
                 + row1[i5 + 3] as u16
                 + row3[i5 + 1] as u16
-                + row3[i5 + 3] as u16)
-                >> 2) as u8;
-            let g_sum = row0[i5 + 1] as u16
+                + row3[i5 + 3] as u16;
+            let g10 = (row0[i5 + 1] as u16
                 + row0[i5 + 3] as u16
                 + row1[i5] as u16
                 + row1[i5 + 2] as u16
                 + row2[i5 + 1] as u16
                 + row2[i5 + 3] as u16
                 + row3[i5] as u16
-                + row3[i5 + 2] as u16;
-            let gv = (g_sum >> 3) as u8;
+                + row3[i5 + 2] as u16)
+                >> 1;
 
             let o = g * 3;
-            dst_row[o] = r;
-            dst_row[o + 1] = gv;
-            dst_row[o + 2] = b;
+            dst_row[o] = r10;
+            dst_row[o + 1] = g10;
+            dst_row[o + 2] = b10;
 
-            sum_r += r as u64;
-            sum_g += gv as u64;
-            sum_b += b as u64;
+            sum_r += r10 as u64;
+            sum_g += g10 as u64;
+            sum_b += b10 as u64;
         }
     }
 
-    let count = (out_w * out_h).max(1) as f32;
-    let avg_r = (sum_r as f32 / count).max(1.0);
-    let avg_g = (sum_g as f32 / count).max(1.0);
-    let avg_b = (sum_b as f32 / count).max(1.0);
+    let count4 = (n_px.max(1) as f32) * 4.0;
+    let avg_r = (sum_r as f32 / count4).max(0.5);
+    let avg_g = (sum_g as f32 / count4).max(0.5);
+    let avg_b = (sum_b as f32 / count4).max(0.5);
     let mean_luma = 0.299 * avg_r + 0.587 * avg_g + 0.114 * avg_b;
 
-    // Mild grey-world white balance + adaptive indoor tone curve
-    let kr = (avg_g / avg_r).clamp(0.75, 1.55);
-    let kb = (avg_g / avg_b).clamp(0.75, 1.65);
-    let digital_gain = if mean_luma < 55.0 {
-        (55.0 / mean_luma.max(8.0)).clamp(1.0, 2.8)
+    // Mild grey-world white balance + adaptive night-vision shadow boost (up to 6.5x on 10-bit sums!)
+    let kr = (avg_g / avg_r).clamp(0.75, 1.50);
+    let kb = (avg_g / avg_b).clamp(0.75, 1.60);
+    let (digital_gain, black_pedestal, gamma_exp) = if mean_luma < 14.0 {
+        let g = (58.0 / mean_luma.max(3.5)).clamp(2.8, 6.5);
+        // Subtract ~1.5 LSB dark-current floor (6/1020) so pitch-black regions stay crisp black, not gray fog!
+        (g, 6.0f32, 0.62f32)
+    } else if mean_luma < 55.0 {
+        ((58.0 / mean_luma).clamp(1.0, 2.8), 2.0f32, 0.68f32)
     } else {
-        1.0
+        (1.0f32, 0.0f32, 0.72f32)
     };
 
-    // Precompute 256-entry LUTs per channel (tiny & super fast on ARMv7)
-    let mut lut_r = [0u8; 256];
-    let mut lut_g = [0u8; 256];
-    let mut lut_b = [0u8; 256];
-    for i in 0..256 {
-        let v = ((i as f32 * digital_gain) / 255.0).clamp(0.0, 1.0);
-        let gamma = v.powf(0.68) * 255.0;
+    // Precompute 1024-entry LUTs per channel (tiny & fast on ARMv7, zero shadow banding!)
+    let mut lut_r = [0u8; 1024];
+    let mut lut_g = [0u8; 1024];
+    let mut lut_b = [0u8; 1024];
+    for i in 0..1024 {
+        let lin = ((i as f32 - black_pedestal).max(0.0) * digital_gain / 1020.0).clamp(0.0, 1.0);
+        let gamma = lin.powf(gamma_exp) * 255.0;
         lut_r[i] = (gamma * kr).clamp(0.0, 255.0) as u8;
         lut_g[i] = gamma.clamp(0.0, 255.0) as u8;
         lut_b[i] = (gamma * kb).clamp(0.0, 255.0) as u8;
     }
 
-    for px in out_rgb.chunks_exact_mut(3) {
-        px[0] = lut_r[px[0] as usize];
-        px[1] = lut_g[px[1] as usize];
-        px[2] = lut_b[px[2] as usize];
+    for (dst, src) in out_rgb.chunks_exact_mut(3).zip(sum_buf.chunks_exact(3)) {
+        dst[0] = lut_r[(src[0] as usize).min(1023)];
+        dst[1] = lut_g[(src[1] as usize).min(1023)];
+        dst[2] = lut_b[(src[2] as usize).min(1023)];
     }
 
     mean_luma

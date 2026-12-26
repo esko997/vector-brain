@@ -224,15 +224,15 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                     // Gate charger detections by actual camera brightness:
                     // - `visual_memory` requires real room illumination (`cam_luma >= 12.0`) so pitch-black
                     //   frames with `Visor` on can NEVER false-match a dark charger template!
-                    // - `native_chevron` works down to `cam_luma >= 3.0` when `FullWhite` headlamp illuminates
-                    //   the bright white charger home icon in a dark room, or `>= 10.0` passively.
+                    // - `native_chevron` works down to `cam_luma >= 1.5` when `FullWhite` headlamp +
+                    //   10-bit shadow boost illuminates the charger icon in dim corners, or `>= 8.0` passively.
                     let dark_noisy = if vres.charger_source == "visual_memory" {
                         telem.cam_luma < 12.0
                     } else if vres.charger_source == "apriltag" {
                         false
                     } else {
-                        telem.cam_luma < 10.0
-                            && !(telem.flashlight == FlashlightMode::FullWhite && telem.cam_luma >= 3.0)
+                        telem.cam_luma < 8.0
+                            && !(telem.flashlight == FlashlightMode::FullWhite && telem.cam_luma >= 1.5)
                     };
                     let confirmed_charger = if !vres.charger_detected || dark_noisy {
                         charger_confirm = None;

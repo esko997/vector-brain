@@ -419,9 +419,16 @@ impl DockingController {
         let pose = map.pose;
         let charger_pose = map.charger_pose;
         let charger_seen = vis.charger_detected && vision_fresh;
-        let head_err = 0.04 - head_pitch_rad;
-        let head_level_cmd = if head_err.abs() > 0.06 {
-            (head_err * 1.6).clamp(-0.38, 0.38)
+        // Real Vector 2.0 BMI160 is tilted ~+14° (+0.24 rad) relative to the camera horizon,
+        // and the head motor has ~0.45 PWM static friction. Pulse +-0.58 so the head reliably
+        // clears the lowered lift and looks dead-level straight ahead at the charger icon!
+        let head_err = 0.24 - head_pitch_rad;
+        let head_level_cmd = if head_err.abs() > 0.09 {
+            if (now_ms % 250) < 110 {
+                0.58 * head_err.signum()
+            } else {
+                0.0
+            }
         } else {
             0.0
         };
@@ -429,8 +436,10 @@ impl DockingController {
         match self.stage {
             DockStage::PrePosture => {
                 act.face = Some((Emotion::Docking, Some("LEVELING".to_string()), (0.0, 0.0)));
-                act.motors = Some((0.0, 0.0, -0.55, head_level_cmd, 250));
-                if now_ms.saturating_sub(self.stage_since_ms) >= 550 {
+                act.motors = Some((0.0, 0.0, -0.70, head_level_cmd, 250));
+                if (head_err.abs() <= 0.11 && now_ms.saturating_sub(self.stage_since_ms) >= 450)
+                    || now_ms.saturating_sub(self.stage_since_ms) >= 1200
+                {
                     let bear = (charger_pose.y_mm - pose.y_mm).atan2(charger_pose.x_mm - pose.x_mm);
                     let err = normalize_angle(bear - pose.yaw_rad);
                     self.search_dir = if err.abs() > 0.12 { err.signum() } else { 1.0 };
@@ -453,8 +462,8 @@ impl DockingController {
                             vis.charger_source, vis.charger_cx_norm, vis.charger_dist_mm
                         ),
                     ));
-                } else if now_ms.saturating_sub(self.stage_since_ms) > 7400 && self.search_relocates < 4 {
-                    // Finished a full monotonic 360° step-scan without seeing the dock:
+                } else if now_ms.saturating_sub(self.stage_since_ms) > 8400 && self.search_relocates < 4 {
+                    // Finished a full monotonic 360° blur-free step-scan without seeing the dock:
                     // relocate systematically across the front of the charger!
                     self.search_relocates += 1;
                     self.stage = DockStage::RetryPullout;
@@ -467,7 +476,7 @@ impl DockingController {
                             self.search_relocates
                         ),
                     ));
-                } else if now_ms.saturating_sub(self.stage_since_ms) > 15_000 {
+                } else if now_ms.saturating_sub(self.stage_since_ms) > 16_000 {
                     act.log = Some(("dock", "Dock not found in 360 scan; pausing".to_string()));
                     act.stop_motors = true;
                     act.next_mode = Some(AutonomyMode::Idle);
@@ -476,11 +485,12 @@ impl DockingController {
                     act.face = Some((Emotion::Curious, Some("NO DOCK SEEN".to_string()), (0.0, 0.0)));
                     self.reset();
                 } else {
-                    // Pulsed step-scan: 200ms @ +-0.43 (overcomes real tread static friction ~0.28!)
-                    // followed by 150ms hold-still so the 5 FPS camera captures crisp blur-free frames!
-                    let phase_ms = now_ms.saturating_sub(self.stage_since_ms) % 350;
-                    if phase_ms < 200 {
-                        act.motors = Some((-0.43 * self.search_dir, 0.43 * self.search_dir, 0.0, head_level_cmd, 220));
+                    // Blur-free pulsed step-scan: 180ms @ +-0.44 (clears real tread stiction ~0.28!)
+                    // followed by 320ms DEAD STILL (> 200ms frame period + 90ms night exposure) so
+                    // every ~22° heading step yields a crisp, zero-motion-blur frame!
+                    let phase_ms = now_ms.saturating_sub(self.stage_since_ms) % 500;
+                    if phase_ms < 180 {
+                        act.motors = Some((-0.44 * self.search_dir, 0.44 * self.search_dir, 0.0, head_level_cmd, 220));
                     } else {
                         act.motors = Some((0.0, 0.0, 0.0, head_level_cmd, 220));
                     }

@@ -658,7 +658,7 @@ fn detect_native_charger_marker(rgb: &[u8], gray: &[u8], w: usize, h: usize) -> 
                 - integ[y1 * (w + 1) + x0];
             let mean = sum / area.max(1);
             let v = gray[y * w + x] as u32;
-            bright[y * w + x] = v > 52 && v > mean + 22;
+            bright[y * w + x] = v > 36 && v > mean + 20;
         }
     }
 
@@ -836,7 +836,7 @@ fn detect_native_charger_marker(rgb: &[u8], gray: &[u8], w: usize, h: usize) -> 
 
             if mean_chroma <= 32.0
                 && has_hollow_center
-                && contrast >= 36.0
+                && contrast >= 32.0
                 && dark_frac >= 0.06
                 && sym_norm < 0.45
                 && edge_frac >= 0.07
