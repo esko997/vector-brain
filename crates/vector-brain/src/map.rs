@@ -4,10 +4,11 @@ use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use vector_proto::{SafetyTrip, TelemetryFrame};
 
-/// 2D Occupancy Grid: 200x200 cells at 40mm/cell = 8.0m x 8.0m mapped area centered at (0,0) = charger.
-pub const GRID_W: usize = 200;
-pub const GRID_H: usize = 200;
-pub const CELL_MM: f32 = 40.0;
+/// 2D Occupancy Grid: 400x400 cells at 55mm/cell = 22.0m x 22.0m mapped area (+/-11.0m from charger)
+/// — covers multi-room whole-floor navigation (Living Room + Hallway + Bedrooms) at crisp 5.5cm alcove resolution!
+pub const GRID_W: usize = 400;
+pub const GRID_H: usize = 400;
+pub const CELL_MM: f32 = 55.0;
 
 /// Vector physical constants from Anki HAL: (0.96 * 29.0 * 0.25 * PI) / 172.3 = 0.1269 mm/tick
 const WHEEL_MM_PER_TICK: f32 = 0.1269;
@@ -885,6 +886,33 @@ impl SpatialMap {
         self.keepout_lines
             .iter()
             .any(|l| dist_point_to_segment(x_mm, y_mm, l.x1_mm, l.y1_mm, l.x2_mm, l.y2_mm) <= l.margin_mm)
+    }
+
+    /// True if the straight corridor directly ahead of Vector out to `dist_mm` has no hard wall,
+    /// no keep-out barrier, and leads into open or unexplored territory (`grid <= 0` at lookahead).
+    /// Lets breadth-first exploration simply keep going straight whenever the path ahead is clear!
+    pub fn is_open_corridor_ahead(&self, dist_mm: f32) -> bool {
+        let steps = (dist_mm / 60.0).ceil().max(2.0) as usize;
+        let mut touches_unknown = false;
+        for s in 1..=steps {
+            let d = dist_mm * (s as f32 / steps as f32);
+            let px = self.pose.x_mm + d * self.pose.yaw_rad.cos();
+            let py = self.pose.y_mm + d * self.pose.yaw_rad.sin();
+            if self.is_in_hazard(px, py) {
+                return false;
+            }
+            let Some((cx, cy)) = Self::world_to_cell(px, py) else {
+                return false;
+            };
+            let v = self.grid[cy * GRID_W + cx];
+            if v > OCC_THRESH {
+                return false;
+            }
+            if v == 0 {
+                touches_unknown = true;
+            }
+        }
+        touches_unknown
     }
 
     pub fn is_in_hazard(&self, x_mm: f32, y_mm: f32) -> bool {
@@ -1844,8 +1872,9 @@ mod tests {
     #[test]
     fn astar_plans_cleanly_around_wall_and_hazards() {
         let mut map = SpatialMap::default();
-        for cy in 90..=110 {
-            map.grid[cy * GRID_W + 105] = 90;
+        const C: usize = GRID_W / 2;
+        for cy in (C - 10)..=(C + 10) {
+            map.grid[cy * GRID_W + (C + 4)] = 90;
         }
         // Also place a hazard zone right above the wall
         map.hazards.push(HazardZone {
@@ -1856,7 +1885,7 @@ mod tests {
             hits: 1,
             last_seen_ms: 1000,
         });
-        let path = map.plan_path_mm(400.0, 0.0);
+        let path = map.plan_path_mm(440.0, 0.0);
         assert!(!path.is_empty());
         for &(px, py) in &path {
             if let Some((cx, cy)) = SpatialMap::world_to_cell(px, py) {
@@ -1864,7 +1893,7 @@ mod tests {
             }
         }
         let last = path.last().unwrap();
-        assert!((last.0 - 400.0).abs() < 60.0 && last.1.abs() < 60.0);
+        assert!((last.0 - 440.0).abs() < 70.0 && last.1.abs() < 70.0);
     }
 
     #[test]
@@ -1879,9 +1908,10 @@ mod tests {
     #[test]
     fn frontier_finder_selects_unexplored_boundary_outside_hazards() {
         let mut map = SpatialMap::default();
-        // Paint a 10x10 free patch around origin (0..+400mm)
-        for cy in 98..=108 {
-            for cx in 98..=108 {
+        const C: usize = GRID_W / 2;
+        // Paint a 10x10 free patch around origin
+        for cy in (C - 2)..=(C + 8) {
+            for cx in (C - 2)..=(C + 8) {
                 map.grid[cy * GRID_W + cx] = -40;
             }
         }
@@ -2011,26 +2041,28 @@ mod tests {
     #[test]
     fn astar_reports_failure_for_enclosed_goal() {
         let mut map = SpatialMap::default();
-        enclose_goal(&mut map, 110, 100, 3);
-        assert!(map.try_plan_path_mm(400.0, 0.0).is_none());
-        assert!(map.plan_path_mm(400.0, 0.0).is_empty(), "failure must not look like a path");
+        let (gx, gy) = SpatialMap::world_to_cell(440.0, 0.0).unwrap();
+        enclose_goal(&mut map, gx, gy, 3);
+        assert!(map.try_plan_path_mm(440.0, 0.0).is_none());
+        assert!(map.plan_path_mm(440.0, 0.0).is_empty(), "failure must not look like a path");
         // Off-grid goal is a failure too
         assert!(map.try_plan_path_mm(1.0e6, 0.0).is_none());
         // Sanity: an open goal still plans
-        assert!(map.try_plan_path_mm(0.0, 400.0).is_some());
+        assert!(map.try_plan_path_mm(0.0, 440.0).is_some());
     }
 
     #[test]
     fn astar_does_not_cut_corners() {
         let mut map = SpatialMap::default();
-        // Start (100,100), goal (101,101), obstacles on both orthogonal neighbours of the diagonal
-        map.grid[100 * GRID_W + 101] = 90;
-        map.grid[101 * GRID_W + 100] = 90;
+        const C: usize = GRID_W / 2;
+        // Start (C,C), goal (C+1,C+1), obstacles on both orthogonal neighbours of the diagonal
+        map.grid[C * GRID_W + (C + 1)] = 90;
+        map.grid[(C + 1) * GRID_W + C] = 90;
         let pg = map.plan_grid();
-        let cells = map.astar_cells(&pg, (100, 100), (101, 101)).expect("path around the corner");
+        let cells = map.astar_cells(&pg, (C, C), (C + 1, C + 1)).expect("path around the corner");
         assert!(cells.len() > 2, "must not step straight through the corner");
-        assert_eq!(cells[0], (100, 100));
-        assert_eq!(*cells.last().unwrap(), (101, 101));
+        assert_eq!(cells[0], (C, C));
+        assert_eq!(*cells.last().unwrap(), (C + 1, C + 1));
         for w in cells.windows(2) {
             let (a, b) = (w[0], w[1]);
             assert!(map.grid[b.1 * GRID_W + b.0] <= OCC_THRESH);
@@ -2044,10 +2076,11 @@ mod tests {
     #[test]
     fn astar_inflation_keeps_a_cell_of_clearance() {
         let mut map = SpatialMap::default();
-        for cy in 90..=110 {
-            map.grid[cy * GRID_W + 105] = 90;
+        const C: usize = GRID_W / 2;
+        for cy in (C - 10)..=(C + 10) {
+            map.grid[cy * GRID_W + (C + 5)] = 90;
         }
-        let (start, goal) = ((100usize, 100usize), (110usize, 100usize));
+        let (start, goal) = ((C, C), (C + 10, C));
         let pg = map.plan_grid();
         let cells = map.astar_cells(&pg, start, goal).expect("path around wall");
         for &(cx, cy) in &cells {
@@ -2068,7 +2101,8 @@ mod tests {
         }
 
         // Thinned waypoints keep line of sight: no segment crosses an occupied or inflated cell
-        let path = map.try_plan_path_mm(400.0, 0.0).expect("thinned path");
+        let gx = 10.0 * CELL_MM;
+        let path = map.try_plan_path_mm(gx, 0.0).expect("thinned path");
         let mut prev = (0.0f32, 0.0f32);
         for &(px, py) in &path {
             for s in 0..=40 {
@@ -2080,14 +2114,15 @@ mod tests {
             prev = (px, py);
         }
         let last = path.last().unwrap();
-        assert!((last.0 - 400.0).abs() < 1.0 && last.1.abs() < 1.0);
+        assert!((last.0 - gx).abs() < 1.0 && last.1.abs() < 1.0);
     }
 
     #[test]
     fn frontier_finder_skips_blacklisted_and_prefers_reachable() {
         let mut map = SpatialMap::default();
-        for cy in 98..=108 {
-            for cx in 98..=108 {
+        const C: usize = GRID_W / 2;
+        for cy in (C - 2)..=(C + 8) {
+            for cx in (C - 2)..=(C + 8) {
                 map.grid[cy * GRID_W + cx] = -40;
             }
         }
@@ -2272,10 +2307,11 @@ mod tests {
         );
 
         // Enclose charger + 460mm staging point with soft speckles (40) and no breadcrumbs -> relaxed A* kicks in!
-        map.pose = Pose2D { x_mm: -600.0, y_mm: -600.0, yaw_rad: 0.5 };
+        const C: usize = GRID_W / 2;
+        map.pose = Pose2D { x_mm: -750.0, y_mm: -750.0, yaw_rad: 0.5 };
         map.breadcrumbs.clear();
-        for cy in 94..=108 {
-            for cx in 94..=114 {
+        for cy in (C - 6)..=(C + 6) {
+            for cx in (C - 6)..=(C + 12) {
                 map.grid[cy * GRID_W + cx] = 40;
             }
         }
@@ -2284,9 +2320,9 @@ mod tests {
         assert_eq!(strategy, "astar_relaxed");
 
         // Enclose with hard walls (90) and supply driven breadcrumbs -> topological breadcrumbs kick in!
-        map.breadcrumbs = vec![(0.0, 0.0), (-200.0, -200.0), (-400.0, -400.0), (-600.0, -600.0)];
-        for cy in 94..=108 {
-            for cx in 94..=114 {
+        map.breadcrumbs = vec![(0.0, 0.0), (-250.0, -250.0), (-500.0, -500.0), (-750.0, -750.0)];
+        for cy in (C - 6)..=(C + 6) {
+            for cx in (C - 6)..=(C + 12) {
                 map.grid[cy * GRID_W + cx] = 90;
             }
         }
@@ -2331,13 +2367,13 @@ mod tests {
     #[test]
     fn macro_frontier_prefers_distant_wide_corridor_over_nearby_small_pocket() {
         let mut map = SpatialMap::default();
-        // Carve an explored hallway from x=-400..+1600mm (cx=92..132), y=-250..+250mm (cy=95..105),
-        // walled on top (cy=94), bottom (cy=106), and left (cx=91) EXCEPT a tiny 3-cell pocket
-        // behind Vector at cx=91 (y=99..101), while the far right end (cx=132, y=95..105) is a
-        // wide 11-cell open corridor 1.6m ahead!
-        for cy in 94..=106 {
-            for cx in 91..=132 {
-                let wall = cy == 94 || cy == 106 || (cx == 91 && !(99..=101).contains(&cy));
+        const C: usize = GRID_W / 2;
+        // Carve an explored hallway from x=-440..+1760mm, y=-275..+275mm,
+        // walled on top, bottom, and left EXCEPT a tiny 3-cell pocket behind Vector,
+        // while the far right end is a wide 11-cell open corridor 1.7m ahead!
+        for cy in (C - 6)..=(C + 6) {
+            for cx in (C - 8)..=(C + 32) {
+                let wall = cy == C - 6 || cy == C + 6 || (cx == C - 8 && !((C - 1)..=(C + 1)).contains(&cy));
                 map.grid[cy * GRID_W + cx] = if wall { 80 } else { -40 };
             }
         }
@@ -2347,7 +2383,7 @@ mod tests {
         assert_eq!(pick.phase, ExplorePhase::Macro);
         assert!(
             pick.x_mm > 1200.0,
-            "breadth-first Macro phase must pick distant wide corridor (+1600mm), got ({:.0}, {:.0}) [{} cells]",
+            "breadth-first Macro phase must pick distant wide corridor, got ({:.0}, {:.0}) [{} cells]",
             pick.x_mm, pick.y_mm, pick.cells
         );
     }
@@ -2355,11 +2391,12 @@ mod tests {
     #[test]
     fn frontier_finder_falls_back_to_fill_in_when_no_macro_frontiers_remain() {
         let mut map = SpatialMap::default();
+        const C: usize = GRID_W / 2;
         // Fully walled room except one small 4-cell gap (2 interior non-wall-adjacent frontier cells)
-        for cy in 96..=104 {
-            for cx in 92..=108 {
-                let on_border = cy == 96 || cy == 104 || cx == 92 || cx == 108;
-                let pocket = cx == 92 && (98..=101).contains(&cy);
+        for cy in (C - 4)..=(C + 4) {
+            for cx in (C - 8)..=(C + 8) {
+                let on_border = cy == C - 4 || cy == C + 4 || cx == C - 8 || cx == C + 8;
+                let pocket = cx == C - 8 && ((C - 2)..=(C + 1)).contains(&cy);
                 map.grid[cy * GRID_W + cx] = if on_border && !pocket { 80 } else { -40 };
             }
         }

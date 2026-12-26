@@ -565,10 +565,18 @@ impl DockingController {
                 };
                 self.last_seen_cx = cx;
                 self.last_seen_dist = est_dist;
-                let prox_close =
-                    telem.prox.signal_rate_mcps > 1800 && telem.prox.raw_range_mm < 195;
-                let vision_close = vis.charger_size_norm >= 0.21
-                    || (vis.charger_dist_mm > 20.0 && vis.charger_dist_mm < 215.0);
+                let is_cnn = vis.charger_source == "charger_cnn";
+                // When ChargerCnn is active, never let flanking furniture (basket/table leg) hitting
+                // ToF < 195mm trigger an early 180° spin while CNN still reports > 230mm standoff!
+                let prox_close = telem.prox.signal_rate_mcps > 1800
+                    && telem.prox.raw_range_mm < 195
+                    && (!is_cnn || vis.charger_dist_mm < 230.0);
+                let vision_close = if is_cnn {
+                    vis.charger_dist_mm > 20.0 && vis.charger_dist_mm < 205.0
+                } else {
+                    vis.charger_size_norm >= 0.21
+                        || (vis.charger_dist_mm > 20.0 && vis.charger_dist_mm < 215.0)
+                };
                 let close_enough = vision_close || prox_close;
 
                 // Angular offset from the charger's straight-in centerline (charger_yaw + PI):

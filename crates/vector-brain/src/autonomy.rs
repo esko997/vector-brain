@@ -8,7 +8,9 @@ use vector_proto::{BodyCommand, ChirpPreset, Emotion, FlashlightMode, SafetyTrip
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RoamSubState {
-    /// Just rolled off charger & no charger template saved yet: pull out 240mm, spin 180°, snap charger reference
+    /// Clean straight rollout (~450mm along yaw=0) to clear narrow dock alcoves before planning
+    DockRollout,
+    /// Just rolled off charger & no charger template saved yet: spin 180°, snap charger reference
     CaptureChargerTurn,
     CaptureChargerSnap,
     /// Drive along frontier A* waypoints (or open-space forward cruise)
@@ -739,36 +741,22 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
             }
 
             AutonomyMode::CuriousRoam => {
-                // Roll cleanly off the charger first!
+                // Clean straight dock rollout: drive smoothly out ~450mm along dock exit heading
+                // so Vector clears narrow furniture/wicker alcoves before starting frontier planning!
                 if telem.on_charger {
                     if charger_rollout_start.is_none() {
                         charger_rollout_start = Some(Instant::now());
+                        roam_sub = RoamSubState::DockRollout;
                     }
                     state.set_face(Emotion::Happy, Some("ROLLING OUT!".to_string()), (0.0, 0.0)).await;
                     state.send_body_cmd(BodyCommand::SetMotors {
                         left: 0.50,
                         right: 0.50,
-                        lift: 0.0,
+                        lift: -0.5,
                         head: 0.0,
                         ttl_ms: 400,
                     }).await;
                     continue;
-                }
-
-                // Right after rolling off charger for the very first time, learn our charger's visual template (tag-free!)
-                if let Some(started) = charger_rollout_start {
-                    let need_charger_tpl = state.map.read().await.charger_keyframes.is_empty();
-                    if need_charger_tpl && started.elapsed() >= Duration::from_millis(900) {
-                        charger_rollout_start = None;
-                        let pose = state.map.read().await.pose;
-                        sweep_anchor_yaw = normalize_angle(pose.yaw_rad + std::f32::consts::PI);
-                        roam_sub = RoamSubState::CaptureChargerTurn;
-                        roam_state_until = Instant::now() + Duration::from_millis(2600);
-                        state.log("dock", "Learning tag-free visual memory of charger dock...").await;
-                        state.set_face(Emotion::Curious, Some("LEARNING DOCK".to_string()), (0.0, 0.0)).await;
-                    } else if !need_charger_tpl {
-                        charger_rollout_start = None;
-                    }
                 }
 
                 let obstacle_mm = telem.prox.raw_range_mm;
@@ -782,6 +770,44 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                 let look_x = pose.x_mm + 130.0 * pose.yaw_rad.cos();
                 let look_y = pose.y_mm + 130.0 * pose.yaw_rad.sin();
                 let near_keepout = state.map.read().await.is_near_keepout_line(look_x, look_y);
+
+                if roam_sub == RoamSubState::DockRollout {
+                    let rollout_ms = charger_rollout_start.map_or(9999, |t| t.elapsed().as_millis() as u64);
+                    let dock_dist = {
+                        let m = state.map.read().await;
+                        (pose.x_mm - m.charger_pose.x_mm).hypot(pose.y_mm - m.charger_pose.y_mm)
+                    };
+                    let blocked = (rollout_ms > 1200 && (too_close || near_keepout))
+                        || (rollout_ms > 1400 && cliff_or_stall);
+                    if dock_dist >= 440.0 || rollout_ms >= 5200 || blocked {
+                        charger_rollout_start = None;
+                        let need_charger_tpl = state.map.read().await.charger_keyframes.is_empty();
+                        if need_charger_tpl && !blocked {
+                            sweep_anchor_yaw = normalize_angle(pose.yaw_rad + std::f32::consts::PI);
+                            roam_sub = RoamSubState::CaptureChargerTurn;
+                            roam_state_until = Instant::now() + Duration::from_millis(2600);
+                            state.log("dock", "Cleared dock alcove -> learning visual charger memory").await;
+                            state.set_face(Emotion::Curious, Some("LEARNING DOCK".to_string()), (0.0, 0.0)).await;
+                        } else {
+                            roam_sub = RoamSubState::Explore;
+                            next_sweep_at = now + Duration::from_secs(16);
+                            state.log("map", format!("Cleared dock alcove ({:.0}mm) -> straight-corridor explore", dock_dist)).await;
+                        }
+                    } else {
+                        // Hold heading dead-straight along dock exit yaw while clearing the alcove
+                        let exit_yaw = state.map.read().await.charger_pose.yaw_rad;
+                        let yaw_err = normalize_angle(exit_yaw - pose.yaw_rad);
+                        let corr = (yaw_err * 0.45).clamp(-0.10, 0.10);
+                        state.send_body_cmd(BodyCommand::SetMotors {
+                            left: (0.48 - corr).clamp(0.32, 0.60),
+                            right: (0.48 + corr).clamp(0.32, 0.60),
+                            lift: -0.4,
+                            head: 0.0,
+                            ttl_ms: 280,
+                        }).await;
+                        continue;
+                    }
+                }
 
                 if (too_close || cliff_or_stall || near_keepout) && roam_sub == RoamSubState::Explore {
                     roam_sub = RoamSubState::BackAway;
@@ -826,6 +852,7 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                 }
 
                 match roam_sub {
+                    RoamSubState::DockRollout => {}
                     RoamSubState::CaptureChargerTurn => {
                         let err = normalize_angle(sweep_anchor_yaw - pose.yaw_rad);
                         if err.abs() < 0.18 || now >= roam_state_until {
@@ -858,12 +885,34 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                         }
                     }
                     RoamSubState::Explore => {
+                        // Direct-path forward momentum: if the path straight ahead is physically
+                        // clear on live ToF (> 340mm or open space) and leads into unexplored floor
+                        // (no hard wall or virtual cliff barrier), just keep going straight!
+                        let live_clear_ahead = !too_close
+                            && !cliff_or_stall
+                            && !near_keepout
+                            && (!prox_valid || obstacle_mm > 340);
+                        let open_unexplored_ahead = live_clear_ahead
+                            && state.map.read().await.is_open_corridor_ahead(600.0);
+
                         // Periodic ±42° active laser fan sweep to paint sharp walls & doorways
                         if now >= next_sweep_at {
                             sweep_anchor_yaw = pose.yaw_rad;
                             roam_sub = RoamSubState::LaserFanLeft;
                             roam_state_until = now + Duration::from_millis(1100);
                             state.set_face(Emotion::Curious, Some("SCANNING".to_string()), (-0.5, -0.1)).await;
+                            continue;
+                        }
+
+                        if open_unexplored_ahead && roam_phase == crate::map::ExplorePhase::Macro {
+                            no_frontier_since = None;
+                            state.send_body_cmd(BodyCommand::SetMotors {
+                                left: 0.50,
+                                right: 0.50,
+                                lift: 0.0,
+                                head: 0.0,
+                                ttl_ms: 280,
+                            }).await;
                             continue;
                         }
 
