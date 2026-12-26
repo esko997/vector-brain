@@ -595,38 +595,40 @@ impl DockingController {
                         ),
                     ));
                     act.face = Some((Emotion::Docking, Some("ALIGNING 180".to_string()), (0.0, 0.0)));
-                } else if cx.abs() > 0.42 {
-                    // Pulsed in-place pivot above tread stiction (>=0.38) so Vector centers cleanly without stalling!
+                } else if cx.abs() > 0.36 {
+                    // Crisp blur-free pulsed pivot (110ms ON / 290ms OFF => ~11°/step) so Vector
+                    // centers cleanly onto cx=0 without overshooting across 5 FPS vision latency!
                     let s = cx.signum();
-                    if (now_ms % 300) < 200 {
-                        act.motors = Some((0.40 * s, -0.40 * s, 0.0, head_level_cmd, 220));
+                    if (now_ms % 400) < 110 {
+                        act.motors = Some((0.40 * s, -0.40 * s, 0.0, head_level_cmd, 180));
                     } else {
                         act.motors = Some((0.0, 0.0, 0.0, head_level_cmd, 220));
                     }
                 } else {
-                    // Strong axis-centering S-curve on initial approach (retries == 0) when > 175mm out;
-                    // every ON wheel command stays >= 0.31 to clear Vector's real tread stiction (~0.27),
-                    // with crisp differential steer (+/-0.15) and gentle 200ms/100ms pulsing near standoff
-                    // (< 260mm) for sharp 5 FPS centering without rushing!
-                    let axis_weight = if self.retries == 0 {
+                    // Only apply gentle odometry axis-centering S-curve when odometry yaw is
+                    // reasonably fresh (`|axis_err| <= 26 deg`). If odometry yaw has drifted
+                    // larger than 26 deg (e.g. after a rail bump), trust the live visual lock 100%
+                    // and drive straight at cx = 0.0 so stale odometry can never steer the charger
+                    // out of the camera FOV!
+                    let axis_weight = if self.retries == 0 && axis_err.abs() <= 0.45 {
                         ((est_dist - 175.0) / 160.0).clamp(0.0, 1.0)
                     } else {
                         0.0
                     };
-                    let cx_target = (axis_err * 1.20 * axis_weight).clamp(-0.40, 0.40);
+                    let cx_target = (axis_err * 0.85 * axis_weight).clamp(-0.24, 0.24);
                     let cx_err = cx - cx_target;
-                    let steer = (cx_err * 0.32).clamp(-0.15, 0.15);
-                    let near_pause = est_dist < 260.0 && (now_ms % 300) >= 200;
+                    let steer = (cx_err * 0.24).clamp(-0.11, 0.11);
+                    let near_pause = est_dist < 340.0 && (now_ms % 400) >= 200;
                     if near_pause {
                         act.motors = Some((0.0, 0.0, 0.0, head_level_cmd, 220));
                     } else {
-                        let base_fwd = 0.46;
+                        let base_fwd = 0.44;
                         act.motors = Some((
-                            (base_fwd + steer).clamp(0.31, 0.61),
-                            (base_fwd - steer).clamp(0.31, 0.61),
+                            (base_fwd + steer).clamp(0.32, 0.56),
+                            (base_fwd - steer).clamp(0.32, 0.56),
                             0.0,
                             head_level_cmd,
-                            250,
+                            240,
                         ));
                     }
                 }

@@ -313,7 +313,9 @@ impl ChargerCnn {
         let focal_px = (w as f32 * 0.5) / (CAM_HFOV_RAD * 0.5).tan();
         let cx_norm = ((rx0 as f32 + rs as f32 * 0.5) / w as f32) * 2.0 - 1.0;
         let size_norm = rs as f32 / w as f32;
-        let dist_mm = ((56.0 * focal_px) / rs as f32).clamp(75.0, 1400.0);
+        // Calibrated directly against real VL53L0X ToF captures on Vector 2.0:
+        // rs=28px @ 358mm and rs=95px @ 110mm -> outer plaque crop corresponds to ~86mm physical width.
+        let dist_mm = ((86.0 * focal_px) / rs as f32).clamp(75.0, 1400.0);
         (true, cx_norm, size_norm, dist_mm)
     }
 
