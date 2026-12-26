@@ -443,12 +443,12 @@ impl SpatialMap {
                     // Verified on Vector 2.0 BMI160: +X points downward (accel ≈ -1g along -X),
                     // so CCW (+yaw, left back / right fwd) produces negative gyro along -X ->
                     // POSITIVE dot product `(gyro · accel) / |accel|`!
-                    // Weight IMU 92% vs wheel 8% because rubber tank treads skid laterally on pivots.
+                    // Use 100% pure BMI160 gyro when healthy: rubber tank treads skid laterally
+                    // (~2.2x effective wheelbase), so even an 8% wheel-yaw blend systematically
+                    // under-rotates 180° docking spins by ~16-20 deg!
                     let yaw_dps = (gx * ax + gy * ay + gz * az) / amag;
                     let dyaw_imu = yaw_dps.to_radians() * dt;
-                    if ds.abs() > 0.2 || dyaw_wheel.abs() > 0.002 {
-                        0.92 * dyaw_imu + 0.08 * dyaw_wheel
-                    } else if yaw_dps.abs() > 2.0 {
+                    if ds.abs() > 0.2 || dyaw_wheel.abs() > 0.002 || yaw_dps.abs() > 2.0 {
                         dyaw_imu
                     } else {
                         0.0

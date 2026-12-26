@@ -211,9 +211,16 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                         if vision_usable && !telem.on_charger && !picked_up {
                             map.project_vision_obstacles(&vres.obstacle_rays_mm);
                         }
-                        // Tag-free visual keyframe place recognition & memory recording
-                        let allow_record = vision_usable && !telem.on_charger && telem.safety_trip == SafetyTrip::None;
-                        if vision_usable && !picked_up {
+                        // Tag-free visual keyframe place recognition & memory recording.
+                        // NEVER run coarse keyframe relocalization during `VisualDocking`: stale
+                        // alcove keyframes can teleport `map.pose` & yank `yaw_rad` mid-180° spin
+                        // or mid-reverse! During docking, pure BMI160 gyro + 3D charger PnP wins.
+                        let in_visual_docking = *state.mode.read().await == AutonomyMode::VisualDocking;
+                        let allow_record = vision_usable
+                            && !in_visual_docking
+                            && !telem.on_charger
+                            && telem.safety_trip == SafetyTrip::None;
+                        if vision_usable && !picked_up && !in_visual_docking {
                             if let Some((kf_id, score)) = map.process_visual_keyframe(
                                 &vres.fingerprint,
                                 telem.prox.filtered_range_mm().unwrap_or(0),
