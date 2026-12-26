@@ -680,8 +680,13 @@ impl SpatialMap {
         relocalized
     }
 
-    /// Save a visual charger template (up to 6 diverse day/night/angle views; skips near-duplicates).
+    /// Save a visual charger template (up to 6 diverse day/night/angle views; skips flat/dark
+    /// fingerprints and near-duplicates).
     pub fn save_charger_template(&mut self, fp: VisualFingerprint) {
+        let energy: u32 = fp.patch.iter().map(|&v| (v as i32 * v as i32) as u32).sum();
+        if energy < 2000 {
+            return;
+        }
         if self
             .charger_keyframes
             .iter()

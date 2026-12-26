@@ -221,9 +221,19 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                     vision_frame_at = frame_at;
                     vision_stale_marked = false;
 
-                    // Require usable lighting (luma >= 10 or flashlight on) and 2 consecutive
-                    // spatially consistent frames for native_chevron to eliminate floor-glare flicker!
-                    let dark_noisy = telem.cam_luma < 10.0 && telem.flashlight == FlashlightMode::Off;
+                    // Gate charger detections by actual camera brightness:
+                    // - `visual_memory` requires real room illumination (`cam_luma >= 12.0`) so pitch-black
+                    //   frames with `Visor` on can NEVER false-match a dark charger template!
+                    // - `native_chevron` works down to `cam_luma >= 3.0` when `FullWhite` headlamp illuminates
+                    //   the bright white charger home icon in a dark room, or `>= 10.0` passively.
+                    let dark_noisy = if vres.charger_source == "visual_memory" {
+                        telem.cam_luma < 12.0
+                    } else if vres.charger_source == "apriltag" {
+                        false
+                    } else {
+                        telem.cam_luma < 10.0
+                            && !(telem.flashlight == FlashlightMode::FullWhite && telem.cam_luma >= 3.0)
+                    };
                     let confirmed_charger = if !vres.charger_detected || dark_noisy {
                         charger_confirm = None;
                         false

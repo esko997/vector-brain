@@ -35,32 +35,71 @@ struct SpineMotorStatus {
 #[derive(Clone, Copy)]
 struct SpineDataFrame {
     seq: u32,
-    status: u16,
-    i2c_device_fault: u8,
-    i2c_fault_item: u8,
+    flags: u8,
+    temp_alarm: u8,
+    failure_code: u16,
     motors: [SpineMotorStatus; 4],
     cliff_sensor: [u16; 4],
     battery_voltage: i16,
     charger_voltage: i16,
     body_temp: i16,
     battery_flags: u16,
-    _reserved1: u16,
-    prox_sigma_mm: u8,
-    prox_raw_range_mm: u16,
-    prox_signal_rate_mcps: u16,
-    prox_ambient: u16,
-    prox_spad_count: u16,
+    _battery_unused: [i16; 2],
+    // Exact Anki `struct RangeData` (VL53L0X 16-bit registers are big-endian / byte-swapped!)
+    prox_range_status: u8,
+    _prox_spare1: u8,
+    prox_raw_range_mm_be: u16,
+    prox_signal_rate_be: u16,
+    prox_ambient_be: u16,
+    prox_spad_count_be: u16,
     prox_sample_count: u16,
     prox_calibration_result: u32,
     touch_sensor: u16,
     button_state: u16,
-    mic_indices: u32,
-    button_inputs: u16,
-    _reserved2: [u8; 26],
+    mic_error: [u16; 2],
+    touch_hires: [u16; 2],
+    _reserved2: [u8; 24],
     mic_data: [i16; 320],
 }
 
 const _: () = assert!(std::mem::size_of::<SpineDataFrame>() == 768);
+
+/// Decode Anki Spine `RangeData` (matching `os-vector/wire-os-victor/robot/hal/src/hal.cpp`):
+/// - VL53L0X 16-bit fields are big-endian (`swap_bytes()`).
+/// - `((range_status & 0x78) >> 3) == 11` is `RANGE_VALID`; invalid statuses zero `signal_rate_mcps`
+///   so downstream obstacle/map logic never treats `SIGNAL_FAIL` (8191 mm) or stray noise as a wall.
+/// - `signal_rate` & `ambient` are 9.7 fixed-point MCPS -> scaled to milli-MCPS (`1.0 MCPS = 1000`).
+/// - `spad_count` is 8.8 fixed-point -> integer SPAD count.
+fn decode_prox(
+    range_status: u8,
+    raw_range_mm_be: u16,
+    signal_rate_be: u16,
+    ambient_be: u16,
+    spad_count_be: u16,
+) -> ProxSample {
+    let status_code = (range_status & 0x78) >> 3;
+    let valid = status_code == 11;
+    let raw_range_mm = raw_range_mm_be.swap_bytes();
+    let sig_raw = signal_rate_be.swap_bytes();
+    let amb_raw = ambient_be.swap_bytes();
+    let spad_raw = spad_count_be.swap_bytes();
+
+    let signal_rate_mcps = if valid {
+        ((sig_raw as u32 * 1000) / 128).min(u16::MAX as u32) as u16
+    } else {
+        0
+    };
+    let ambient = ((amb_raw as u32 * 1000) / 128).min(u16::MAX as u32) as u16;
+    let spad_count = spad_raw >> 8;
+
+    ProxSample {
+        raw_range_mm: if valid { raw_range_mm } else { raw_range_mm.max(2000) },
+        sigma_mm: if valid { 0 } else { status_code },
+        signal_rate_mcps,
+        ambient,
+        spad_count,
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -542,13 +581,13 @@ fn spine_thread(
                 s.battery_flags = df.battery_flags;
                 s.touch_raw = df.touch_sensor;
                 s.button_pressed = df.button_state > 0;
-                s.prox = ProxSample {
-                    raw_range_mm: df.prox_raw_range_mm,
-                    sigma_mm: df.prox_sigma_mm,
-                    signal_rate_mcps: df.prox_signal_rate_mcps,
-                    ambient: df.prox_ambient,
-                    spad_count: df.prox_spad_count,
-                };
+                s.prox = decode_prox(
+                    df.prox_range_status,
+                    df.prox_raw_range_mm_be,
+                    df.prox_signal_rate_be,
+                    df.prox_ambient_be,
+                    df.prox_spad_count_be,
+                );
                 s.mic_rms = rms;
             }
 
@@ -618,5 +657,27 @@ mod tests {
     fn crc32_matches_anki_variant() {
         // IEEE CRC32 of "123456789" is 0xCBF43926; Anki omits the final XOR.
         assert_eq!(anki_crc32(b"123456789"), 0xCBF4_3926 ^ 0xFFFF_FFFF);
+    }
+
+    #[test]
+    fn decode_prox_unswaps_vl53l0x_big_endian_and_checks_status() {
+        // Real captured valid frame: status=0x5B (code 11), range=320mm, signal=2.5 MCPS (320/128), spad=128
+        let ok = decode_prox(
+            0x5B,
+            320u16.swap_bytes(),
+            320u16.swap_bytes(),
+            64u16.swap_bytes(),
+            (128u16 << 8).swap_bytes(),
+        );
+        assert_eq!(ok.raw_range_mm, 320);
+        assert_eq!(ok.sigma_mm, 0);
+        assert_eq!(ok.signal_rate_mcps, 2500);
+        assert_eq!(ok.spad_count, 128);
+
+        // Real captured SIGNAL_FAIL frame: status=0x20 (code 4), range=8191mm (0x1FFF -> BE 0xFF1F)
+        let fail = decode_prox(0x20, 0xFF1F, 0x2000, 0x0700, 0x0000);
+        assert_eq!(fail.signal_rate_mcps, 0);
+        assert_eq!(fail.sigma_mm, 4);
+        assert!(fail.raw_range_mm >= 2000);
     }
 }

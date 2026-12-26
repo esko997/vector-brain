@@ -77,8 +77,11 @@ impl VisualFingerprint {
             *v -= mean;
             var += *v * *v;
         }
-        let inv_std = if var > 1e-3 {
-            1.0 / (var / (FP_W * FP_H) as f32).sqrt()
+        let std_dev = (var / (FP_W * FP_H) as f32).sqrt();
+        // Require real visual contrast (std_dev >= 6.0 gray levels on [0..255]) so pitch-black
+        // dark frames with sensor grain/vignetting NEVER normalize up into false visual_memory locks!
+        let inv_std = if std_dev >= 6.0 {
+            1.0 / std_dev
         } else {
             0.0
         };

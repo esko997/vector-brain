@@ -206,6 +206,7 @@ pub struct SafetyGuardian {
     /// Head pitch baseline & stationary counter for BMI160 nose-drop cliff veto
     pitch_ema: Option<f32>,
     head_quiet_frames: u16,
+    nose_drop_frames: u8,
     last_head_enc: Option<i32>,
     imu_fail_count: u8,
     freefall_count: u8,
@@ -238,6 +239,7 @@ impl SafetyGuardian {
             floor_ema,
             pitch_ema: None,
             head_quiet_frames: 0,
+            nose_drop_frames: 0,
             last_head_enc: None,
             imu_fail_count: 0,
             freefall_count: 0,
@@ -450,28 +452,47 @@ impl SafetyGuardian {
             self.head_quiet_frames = self.head_quiet_frames.saturating_add(1).min(1000);
         }
 
+        let on_charger = (spine.battery_flags & 0x1) != 0 || spine.charger_volts > 3.5;
         let mut imu_nose_drop = false;
         let mut pitch_drop_deg = 0.0f32;
         if let (Some(imu), Some(accel_mag)) = (imu, accel_mag) {
-        if accel_mag > 0.65 && accel_mag < 1.45 && self.head_quiet_frames >= 10 {
-            // Level head: accel_g[0] ≈ -1g, accel_g[2] ≈ 0; nose dipping down makes pitch more negative
-            let pitch_rad = imu.accel_g[2].atan2((-imu.accel_g[0]).max(0.1));
-            match self.pitch_ema {
-                None => self.pitch_ema = Some(pitch_rad),
-                Some(base) => {
-                    let delta_rad = pitch_rad - base;
-                    pitch_drop_deg = (-delta_rad).to_degrees();
-                    let net_fwd = out.left + out.right;
-                    let front_low = spine.cliffs[0] < self.config.cliff_thresholds[0].saturating_add(65)
-                        || spine.cliffs[1] < self.config.cliff_thresholds[1].saturating_add(65);
-                    if net_fwd > 0.10 && ((pitch_drop_deg > 4.8 && front_low) || pitch_drop_deg > 8.5) {
-                        imu_nose_drop = true;
-                    } else if delta_rad.abs() < 0.07 {
-                        self.pitch_ema = Some(base * 0.94 + pitch_rad * 0.06);
+            if !on_charger && accel_mag > 0.65 && accel_mag < 1.45 && self.head_quiet_frames >= 10 {
+                // Level head: accel_g[0] ≈ -1g, accel_g[2] ≈ 0; nose dipping down makes pitch more negative.
+                // Note: forward wheel acceleration alone can tilt the raw accelerometer 10-22° briefly on
+                // flat hardwood, so we require EITHER corroborating front IR cliff weakness (low or sharp
+                // drop from floor_ema) OR an extreme sustained (>28° for >=4 frames) physical ledge tip!
+                let pitch_rad = imu.accel_g[2].atan2((-imu.accel_g[0]).max(0.1));
+                match self.pitch_ema {
+                    None => self.pitch_ema = Some(pitch_rad),
+                    Some(base) => {
+                        let delta_rad = pitch_rad - base;
+                        pitch_drop_deg = (-delta_rad).to_degrees();
+                        let net_fwd = out.left + out.right;
+                        let front_low = spine.cliffs[0]
+                            < self.config.cliff_thresholds[0].saturating_add(75)
+                            || spine.cliffs[1]
+                                < self.config.cliff_thresholds[1].saturating_add(75)
+                            || (self.floor_ema[0] as u16).saturating_sub(spine.cliffs[0]) >= 140
+                            || (self.floor_ema[1] as u16).saturating_sub(spine.cliffs[1]) >= 140;
+                        if net_fwd > 0.10 && pitch_drop_deg > 28.0 {
+                            self.nose_drop_frames = self.nose_drop_frames.saturating_add(1).min(20);
+                        } else {
+                            self.nose_drop_frames = 0;
+                        }
+                        if net_fwd > 0.10
+                            && ((pitch_drop_deg > 5.2 && front_low) || self.nose_drop_frames >= 4)
+                        {
+                            imu_nose_drop = true;
+                        } else if delta_rad.abs() < 0.07 {
+                            self.pitch_ema = Some(base * 0.94 + pitch_rad * 0.06);
+                        }
                     }
                 }
+            } else {
+                self.nose_drop_frames = 0;
             }
-        }
+        } else {
+            self.nose_drop_frames = 0;
         }
 
         // 4. Pickup / severe tilt detection from IMU accel + all-4-cliff drop
@@ -862,13 +883,20 @@ mod tests {
         let now = Instant::now();
         g.set_motor_request(MotorRequest { left: 0.45, right: 0.45, lift: 0.0, head: 0.0 }, 500);
         let mut snap = good_snapshot(now);
-        snap.cliffs = [450, 450, 450, 450];
+        snap.cliffs = [720, 840, 660, 700];
         let level = ImuSample { gyro_dps: [0.0; 3], accel_g: [-1.0, 0.0, 0.0] };
         for _ in 0..14 {
             let _ = g.evaluate(&snap, Some(&level), now);
         }
-        // Sudden 10-degree nose-down pitch over stair edge
-        let pitched = ImuSample { gyro_dps: [0.0; 3], accel_g: [-0.985, 0.0, -0.174] };
+        // Forward acceleration jerk (15 deg apparent accel tilt) on solid hardwood MUST NOT false-trip!
+        let accel_jerk = ImuSample { gyro_dps: [0.0; 3], accel_g: [-0.966, 0.0, -0.259] };
+        let (m_ok, trip_ok) = g.evaluate(&snap, Some(&accel_jerk), now);
+        assert_eq!(trip_ok, SafetyTrip::None);
+        assert!(m_ok.left > 0.4);
+
+        // Real 8-degree nose-down pitch corroborated by low front IR -> instant cliff veto!
+        snap.cliffs = [110, 820, 660, 700];
+        let pitched = ImuSample { gyro_dps: [0.0; 3], accel_g: [-0.990, 0.0, -0.140] };
         let (m, trip) = g.evaluate(&snap, Some(&pitched), now);
         assert_eq!(trip, SafetyTrip::Cliff);
         assert_eq!(m.left, 0.0);
