@@ -336,6 +336,8 @@ pub struct DockingController {
     stage_since_ms: u64,
     started_at_ms: u64,
     spin_target_yaw: f32,
+    rev_start_enc: Option<[i32; 2]>,
+    rev_max_mm: f32,
     rev_anchor_enc: Option<[i32; 2]>,
     rev_progress_at_ms: u64,
     approach_lost_since_ms: Option<u64>,
@@ -362,6 +364,8 @@ impl Default for DockingController {
             stage_since_ms: 0,
             started_at_ms: 0,
             spin_target_yaw: 0.0,
+            rev_start_enc: None,
+            rev_max_mm: 270.0,
             rev_anchor_enc: None,
             rev_progress_at_ms: 0,
             approach_lost_since_ms: None,
@@ -386,6 +390,8 @@ impl DockingController {
         self.stage = DockStage::PrePosture;
         self.active = false;
         self.retries = 0;
+        self.rev_start_enc = None;
+        self.rev_max_mm = 270.0;
         self.rev_anchor_enc = None;
         self.approach_lost_since_ms = None;
         self.last_pose_3d = None;
@@ -634,20 +640,23 @@ impl DockingController {
                 self.last_seen_cx = cx;
                 self.last_seen_dist = est_dist;
 
-                // TRUE 4-CORNER 3D CENTERLINE INTERCEPT:
-                // When 3D PnP is locked and Vector is > 34mm off the charger's true normal centerline
-                // (at close-to-mid range <= 460mm where PnP yaw accuracy is razor sharp and the slide
-                // takes ~2s), drive directly onto `(forward = 220mm, lateral = 0mm)` BEFORE Spinning180!
-                if let Some(p3) = fresh_pose_3d {
-                    if p3.lateral_mm.abs() > 34.0
-                        && p3.forward_mm < 460.0
-                        && p3.reproj_err_px < 4.5
-                        && self.align_maneuvers < 3
-                    {
+                // TRUE CENTERLINE INTERCEPT (fuses 4-corner 3D PnP + BMI160 gyro dock-axis error):
+                // 1) If 3D PnP reports `|lateral_mm| > 34mm` (<= 460mm), drive onto `(fwd=220, lat=0)`.
+                // 2) If wide-angle barrel distortion attenuated 3D `phi` (or 3D is None) while
+                //    `retries == 0` and fresh BMI160 gyro shows Vector approaching at 11..44 deg
+                //    off the charger's normal (`|axis_err| in 0.19..0.78`), compute the position-drift-
+                //    immune centerline staging point `220mm` out along `charger_pose.yaw_rad` from
+                //    the live visual charger ray and slide squarely onto the dock axis BEFORE 180°!
+                let dock_in_yaw = normalize_angle(charger_pose.yaw_rad + std::f32::consts::PI);
+                let axis_err = normalize_angle(pose.yaw_rad - dock_in_yaw);
+                let ray_yaw = pose.yaw_rad - cx * (crate::charger_pose::POSE_HFOV_RAD * 0.5);
+                let ray_axis_err = normalize_angle(ray_yaw - dock_in_yaw);
+
+                if self.align_maneuvers < 3 && est_dist < 460.0 {
+                    if let Some(p3) = fresh_pose_3d.filter(|p| p.lateral_mm.abs() > 34.0 && p.reproj_err_px < 4.5) {
                         let (fwd_mm, right_mm) = p3.stage_point_robot_frame(220.0);
                         let c = pose.yaw_rad.cos();
                         let s = pose.yaw_rad.sin();
-                        // Robot +fwd = (c, s), Robot +right = (s, -c)
                         self.align_goal_xy = (
                             pose.x_mm + fwd_mm * c + right_mm * s,
                             pose.y_mm + fwd_mm * s - right_mm * c,
@@ -675,26 +684,53 @@ impl DockingController {
                             ),
                         ));
                         return act;
+                    } else if self.retries == 0
+                        && cx.abs() < 0.28
+                        && est_dist < 320.0
+                        && ray_axis_err.abs() > 0.19
+                        && ray_axis_err.abs() <= 0.78
+                    {
+                        // Position-drift-immune centerline intercept using live visual distance + BMI160 yaw!
+                        let d = est_dist.clamp(120.0, 320.0);
+                        let chg_x = pose.x_mm + d * ray_yaw.cos();
+                        let chg_y = pose.y_mm + d * ray_yaw.sin();
+                        let goal_x = chg_x + 220.0 * charger_pose.yaw_rad.cos();
+                        let goal_y = chg_y + 220.0 * charger_pose.yaw_rad.sin();
+                        self.align_goal_xy = (goal_x, goal_y);
+                        self.align_charger_xy = (chg_x, chg_y);
+                        self.align_turning_to_charger = false;
+                        self.align_maneuvers += 1;
+                        self.stage = DockStage::AlignCenterline;
+                        self.stage_since_ms = now_ms;
+                        self.last_pose_3d = None;
+                        act.dock_stage = Some(self.stage.as_str());
+                        act.face = Some((Emotion::Docking, Some("CENTERLINE".to_string()), (0.0, 0.0)));
+                        act.log = Some((
+                            "dock",
+                            format!(
+                                "Axis off-center (dist={:.0}mm, ray_axis_err={:+.0}deg) -> sliding onto straight-in centerline",
+                                d,
+                                ray_axis_err.to_degrees()
+                            ),
+                        ));
+                        return act;
                     }
                 }
 
                 let is_cnn = vis.charger_source == "charger_cnn";
                 let prox_close = telem.prox.filtered_range_mm().map_or(false, |d| d < 185)
-                    && fresh_pose_3d.map_or(!is_cnn || vis.charger_dist_mm < 195.0, |p| p.forward_mm < 235.0);
+                    && fresh_pose_3d.map_or(!is_cnn || vis.charger_dist_mm < 210.0, |p| p.forward_mm < 240.0);
                 let vision_close = if let Some(p3) = fresh_pose_3d {
-                    p3.forward_mm < 210.0
+                    p3.forward_mm < 225.0
                 } else if is_cnn {
-                    vis.charger_dist_mm > 20.0 && vis.charger_dist_mm < 195.0
+                    vis.charger_dist_mm > 20.0 && vis.charger_dist_mm < 210.0
                 } else {
                     vis.charger_size_norm >= 0.21
-                        || (vis.charger_dist_mm > 20.0 && vis.charger_dist_mm < 215.0)
+                        || (vis.charger_dist_mm > 20.0 && vis.charger_dist_mm < 220.0)
                 };
                 let close_enough = vision_close || prox_close;
 
-                let dock_in_yaw = normalize_angle(charger_pose.yaw_rad + std::f32::consts::PI);
-                let axis_err = normalize_angle(pose.yaw_rad - dock_in_yaw);
-
-                if close_enough && cx.abs() < 0.14 {
+                if close_enough && cx.abs() < 0.16 {
                     if let Some(fp) = latest_fp {
                         map.save_charger_template(fp.clone());
                     }
@@ -862,7 +898,12 @@ impl DockingController {
                 if err.abs() < 0.08 || (timed_out && err.abs() < 0.32) {
                     self.stage = DockStage::BackingOntoDock;
                     self.stage_since_ms = now_ms;
-                    self.rev_anchor_enc = Some([telem.encoders[0].pos, telem.encoders[1].pos]);
+                    let enc_now = [telem.encoders[0].pos, telem.encoders[1].pos];
+                    self.rev_start_enc = Some(enc_now);
+                    // Cap blind reverse travel tightly to standoff + 85mm (max 300mm) so a
+                    // missed dock entry NEVER backs 20cm past the charger under nearby furniture!
+                    self.rev_max_mm = (self.last_seen_dist + 85.0).clamp(215.0, 300.0);
+                    self.rev_anchor_enc = Some(enc_now);
                     self.rev_progress_at_ms = now_ms;
                     act.dock_stage = Some(self.stage.as_str());
                     act.face = Some((Emotion::Docking, Some("REVERSING IN".to_string()), (0.0, 0.0)));
@@ -899,12 +940,16 @@ impl DockingController {
                 }
 
                 let partial_contact = telem.charger_volts > 0.8 && !telem.on_charger;
+                let rev_traveled_mm = self.rev_start_enc.map_or(0.0, |s| {
+                    0.5 * ((cur_enc[0] - s[0]).abs() + (cur_enc[1] - s[1]).abs()) as f32 * 0.1269
+                });
+                let overshot_dock = !partial_contact && rev_traveled_mm >= self.rev_max_mm;
                 let rail_snag = !partial_contact
                     && now_ms.saturating_sub(self.stage_since_ms) > 650
                     && (now_ms.saturating_sub(self.rev_progress_at_ms) > 950
                         || telem.safety_trip == SafetyTrip::Stall
                         || vis.visual_slip);
-                let timed_out = now_ms.saturating_sub(self.stage_since_ms) > 7500;
+                let timed_out = overshot_dock || now_ms.saturating_sub(self.stage_since_ms) > 6500;
 
                 if rail_snag || timed_out {
                     self.retries += 1;
