@@ -674,7 +674,7 @@ impl DockingController {
                 let ray_yaw = pose.yaw_rad - cx * (crate::charger_pose::POSE_HFOV_RAD * 0.5);
                 let ray_axis_err = normalize_angle(ray_yaw - dock_in_yaw);
 
-                if self.align_maneuvers < 3 && est_dist < 460.0 {
+                if self.align_maneuvers < 3 && est_dist < 460.0 && cx.abs() <= 0.26 {
                     if let Some(p3) = fresh_pose_3d.filter(|p| p.lateral_mm.abs() > 34.0 && p.reproj_err_px < 4.5) {
                         let (fwd_mm, right_mm) = p3.stage_point_robot_frame(220.0);
                         let c = pose.yaw_rad.cos();
@@ -1134,42 +1134,34 @@ impl DockingController {
                         }
                     }
                 } else {
-                    // Drift-immune relative lane-change pullout anchored to `retry_anchor_yaw`!
-                    // Pulls straight out slightly longer first (0..480ms) so inside narrow ~35cm
-                    // alcoves Vector clears the dock rails cleanly before carving laterally!
-                    let in_alcove = (pose.x_mm - charger_pose.x_mm) < 280.0
-                        && (pose.y_mm - charger_pose.y_mm).abs() < 160.0;
-                    let shift_angle = if in_alcove {
-                        match self.retries {
-                            1 => 0.48f32,
-                            2 => 0.56,
-                            _ => 0.64,
-                        }
-                    } else {
-                        match self.retries {
-                            1 => 0.78f32,
-                            2 => 0.85,
-                            3 => 0.98,
-                            _ => 1.05,
-                        }
+                    // Drift-immune, alcove-safe relative lane-change pullout anchored to `retry_anchor_yaw`!
+                    // Pulls DEAD STRAIGHT forward off the rails first (0..550ms), then executes a
+                    // controlled 18-26 deg lateral nudge away from the snagged rail (550..1300ms)
+                    // and straightens (1300..1650ms) -> always lands ~210mm squarely in front of
+                    // the charger in clear line of sight without carving behind alcove furniture!
+                    let shift_angle = match self.retries {
+                        1 => 0.30f32, // ~17 deg (~28mm lateral shift)
+                        2 => 0.36,    // ~21 deg
+                        3 => 0.42,    // ~24 deg
+                        _ => 0.46,    // ~26 deg
                     };
-                    let target_yaw = if elapsed < 440 {
+                    let target_yaw = if elapsed < 550 {
                         self.retry_anchor_yaw
-                    } else if elapsed < 1450 {
+                    } else if elapsed < 1300 {
                         normalize_angle(self.retry_anchor_yaw - self.retry_shift_dir * shift_angle)
                     } else {
-                        normalize_angle(self.retry_anchor_yaw - self.retry_shift_dir * 0.20)
+                        self.retry_anchor_yaw
                     };
                     let yaw_err = normalize_angle(target_yaw - pose.yaw_rad);
                     let turn = (yaw_err * 0.48).clamp(-0.20, 0.20);
                     act.motors = Some((
-                        (0.52 - turn).clamp(0.32, 0.72),
-                        (0.52 + turn).clamp(0.32, 0.72),
+                        (0.50 - turn).clamp(0.32, 0.70),
+                        (0.50 + turn).clamp(0.32, 0.70),
                         0.0,
                         head_level_cmd,
                         250,
                     ));
-                    if elapsed >= 1750 {
+                    if elapsed >= 1650 {
                         let bear = (charger_pose.y_mm - pose.y_mm).atan2(charger_pose.x_mm - pose.x_mm);
                         let err = normalize_angle(bear - pose.yaw_rad);
                         self.search_dir = if err.abs() > 0.12 { err.signum() } else { 1.0 };
