@@ -585,7 +585,7 @@ fn try_grab_frame(
             let raw = unsafe {
                 std::slice::from_raw_parts(ion.ptr.add(offset + FRAME_DATA_OFFSET), raw_len)
             };
-            let mean_luma = debayer_raw10_half(
+            let mean_luma = debayer_raw10_quarter(
                 raw,
                 fh.width as usize,
                 fh.height as usize,
@@ -604,10 +604,10 @@ fn try_grab_frame(
     header.frame_locks[w_slot].store(0, Ordering::Release);
 
     let (fh, mean_luma) = grabbed?;
-    let out_w = (fh.width / 2) as u16;
-    let out_h = (fh.height / 2) as u16;
+    let out_w = (fh.width / 4) as u16;
+    let out_h = (fh.height / 4) as u16;
     jpeg_buf.clear();
-    let enc = Encoder::new(&mut *jpeg_buf, 75);
+    let enc = Encoder::new(&mut *jpeg_buf, 62);
     if enc.encode(rgb_buf, out_w, out_h, ColorType::Rgb).is_ok() {
         Some(CameraFrameMeta {
             frame_id: fh.frame_id,
@@ -626,64 +626,72 @@ fn try_grab_frame(
     }
 }
 
-/// Fast 2x2 half-resolution MIPI RAW10 BGGR debayer with lightweight grey-world AWB.
-/// Reads top 8 bits directly from each 5-byte RAW10 group (4 pixels).
-fn debayer_raw10_half(
+/// Fast 4x4 binned quarter-resolution MIPI RAW10 BGGR debayer (1600x1200 -> 400x300) with
+/// 2x2 Bayer-quad spatial averaging (cuts dark-room high-ISO noise in half!) and grey-world AWB.
+/// Keeps streamed JPEGs at ~12-22 KB instead of 125 KB so 20 Hz Spine telemetry never stalls on Wi-Fi.
+fn debayer_raw10_quarter(
     raw: &[u8],
     width: usize,
     height: usize,
     stride: usize,
     out_rgb: &mut Vec<u8>,
 ) -> f32 {
-    let out_w = width / 2;
-    let out_h = height / 2;
+    let out_w = width / 4;
+    let out_h = height / 4;
     out_rgb.resize(out_w * out_h * 3, 0);
 
     let mut sum_r = 0u64;
     let mut sum_g = 0u64;
     let mut sum_b = 0u64;
 
-    // Pass 1: fast debayer into out_rgb (BGGR: even row = B,G; odd row = G,R)
+    // Each 5-byte RAW10 group holds 4 top-8-bit pixels (2 BGGR pairs horizontally).
+    // Averaging 2 adjacent vertical Bayer pairs (4 raw rows x 4 raw cols) yields 1 denoised RGB pixel!
+    let groups = width / 4;
     for oy in 0..out_h {
-        let row0_off = (oy * 2) * stride;
-        let row1_off = (oy * 2 + 1) * stride;
-        if row1_off + (width / 4) * 5 > raw.len() {
+        let r0_off = (oy * 4) * stride;
+        let r1_off = (oy * 4 + 1) * stride;
+        let r2_off = (oy * 4 + 2) * stride;
+        let r3_off = (oy * 4 + 3) * stride;
+        if r3_off + groups * 5 > raw.len() {
             break;
         }
-        let row0 = &raw[row0_off..];
-        let row1 = &raw[row1_off..];
+        let row0 = &raw[r0_off..];
+        let row1 = &raw[r1_off..];
+        let row2 = &raw[r2_off..];
+        let row3 = &raw[r3_off..];
         let dst_row = &mut out_rgb[oy * out_w * 3..(oy + 1) * out_w * 3];
 
-        let groups = width / 4; // 4 raw pixels = 5 bytes = 2 output pixels
-        for g in 0..groups {
+        for g in 0..out_w {
             let i5 = g * 5;
-            // Output pixel 0: raw x = 4g, 4g+1
-            let b0 = row0[i5];
-            let g0a = row0[i5 + 1];
-            let g0b = row1[i5];
-            let r0 = row1[i5 + 1];
-            let g0 = ((g0a as u16 + g0b as u16) >> 1) as u8;
+            // BGGR rows: even rows (row0, row2) = B, G, B, G; odd rows (row1, row3) = G, R, G, R
+            let b = ((row0[i5] as u16
+                + row0[i5 + 2] as u16
+                + row2[i5] as u16
+                + row2[i5 + 2] as u16)
+                >> 2) as u8;
+            let r = ((row1[i5 + 1] as u16
+                + row1[i5 + 3] as u16
+                + row3[i5 + 1] as u16
+                + row3[i5 + 3] as u16)
+                >> 2) as u8;
+            let g_sum = row0[i5 + 1] as u16
+                + row0[i5 + 3] as u16
+                + row1[i5] as u16
+                + row1[i5 + 2] as u16
+                + row2[i5 + 1] as u16
+                + row2[i5 + 3] as u16
+                + row3[i5] as u16
+                + row3[i5 + 2] as u16;
+            let gv = (g_sum >> 3) as u8;
 
-            let o0 = (g * 2) * 3;
-            dst_row[o0] = r0;
-            dst_row[o0 + 1] = g0;
-            dst_row[o0 + 2] = b0;
+            let o = g * 3;
+            dst_row[o] = r;
+            dst_row[o + 1] = gv;
+            dst_row[o + 2] = b;
 
-            // Output pixel 1: raw x = 4g+2, 4g+3
-            let b1 = row0[i5 + 2];
-            let g1a = row0[i5 + 3];
-            let g1b = row1[i5 + 2];
-            let r1 = row1[i5 + 3];
-            let g1 = ((g1a as u16 + g1b as u16) >> 1) as u8;
-
-            let o1 = o0 + 3;
-            dst_row[o1] = r1;
-            dst_row[o1 + 1] = g1;
-            dst_row[o1 + 2] = b1;
-
-            sum_r += r0 as u64 + r1 as u64;
-            sum_g += g0 as u64 + g1 as u64;
-            sum_b += b0 as u64 + b1 as u64;
+            sum_r += r as u64;
+            sum_g += gv as u64;
+            sum_b += b as u64;
         }
     }
 

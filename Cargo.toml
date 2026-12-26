@@ -4,6 +4,7 @@ members = [
     "crates/vector-proto",
     "crates/vector-body",
     "crates/vector-brain",
+    "crates/vector-sim",
 ]
 
 [workspace.package]

@@ -1,22 +1,12 @@
-mod audio_util;
-mod autonomy;
-mod config;
-mod familiar;
-mod map;
-mod mcp;
-mod state;
-mod vision;
-mod voice;
-mod web;
-
 use anyhow::Result;
-use config::BrainConfig;
-use familiar::AiBridge;
-use state::{AutonomyMode, BrainState};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
+use vector_brain::config::BrainConfig;
+use vector_brain::familiar::AiBridge;
+use vector_brain::state::{AutonomyMode, BrainState};
+use vector_brain::{autonomy, mcp, voice, web};
 use vector_proto::BodyCommand;
 
 #[tokio::main]

@@ -216,11 +216,7 @@ impl DetectedTag {
     }
 }
 
-/// Analyze a JPEG frame from Vector:
-/// 1. Extracts tag-free `VisualFingerprint` for visual place recognition & charger template matching
-/// 2. Scans 16 wide-FOV columns for floor-to-obstacle boundaries (chair legs, walls, baseboards)
-/// 3. Detects optional `tag36h11` AprilTags (IDs 0..15)
-/// 4. Detects charger via Tag 0 (optional) -> saved tag-free charger keyframe -> native charger chevron
+/// Analyze a JPEG frame from Vector by decoding + downscaling to 320x240 and calling `analyze_rgb_gray`.
 pub fn analyze_jpeg(
     jpeg: &[u8],
     head_pitch_rad: f32,
@@ -228,16 +224,29 @@ pub fn analyze_jpeg(
 ) -> Option<VisionResult> {
     let img = image::load_from_memory(jpeg).ok()?;
     let (rgb, gray) = downscale_rgb_gray(&img, 320, 240);
-    let w = 320usize;
-    let h = 240usize;
+    Some(analyze_rgb_gray(&rgb, &gray, 320, 240, head_pitch_rad, charger_templates))
+}
 
-    let fingerprint = VisualFingerprint::extract(&rgb, w, h, &gray);
-    let obstacle_rays_mm = scan_floor_obstacles(&gray, w, h, head_pitch_rad);
-    let tags = detect_apriltags(&gray, w, h);
+/// Core pure-Rust vision pipeline on a `w x h` RGB + grayscale frame (shared by live JPEG stream and `vector-sim`):
+/// 1. Extracts tag-free `VisualFingerprint` for visual place recognition & charger template matching
+/// 2. Scans 16 wide-FOV columns for floor-to-obstacle boundaries (chair legs, walls, baseboards)
+/// 3. Detects optional `tag36h11` AprilTags (IDs 0..15)
+/// 4. Detects charger via Tag 0 (optional) -> native charger chevron -> saved tag-free charger keyframe
+pub fn analyze_rgb_gray(
+    rgb: &[u8],
+    gray: &[u8],
+    w: usize,
+    h: usize,
+    head_pitch_rad: f32,
+    charger_templates: &[VisualFingerprint],
+) -> VisionResult {
+    let fingerprint = VisualFingerprint::extract(rgb, w, h, gray);
+    let obstacle_rays_mm = scan_floor_obstacles(gray, w, h, head_pitch_rad);
+    let tags = detect_apriltags(gray, w, h);
 
     // Priority 1: Optional Tag 0 if user placed one by the charger
     if let Some(t0) = tags.iter().find(|t| t.id == 0) {
-        return Some(VisionResult {
+        return VisionResult {
             charger_detected: true,
             charger_cx_norm: t0.cx_norm,
             charger_size_norm: t0.width_norm,
@@ -246,13 +255,13 @@ pub fn analyze_jpeg(
             tags,
             fingerprint,
             obstacle_rays_mm,
-        });
+        };
     }
 
     // Priority 2: Native black-and-white Vector charger chevron icon (adaptive contrast for dim & flashlight scenes!)
-    let (native_hit, native_cx, native_sz, native_dist) = detect_native_charger_marker(&gray, w, h);
+    let (native_hit, native_cx, native_sz, native_dist) = detect_native_charger_marker(gray, w, h);
     if native_hit {
-        return Some(VisionResult {
+        return VisionResult {
             charger_detected: true,
             charger_cx_norm: native_cx,
             charger_size_norm: native_sz,
@@ -261,7 +270,7 @@ pub fn analyze_jpeg(
             tags,
             fingerprint,
             obstacle_rays_mm,
-        });
+        };
     }
 
     // Priority 3: Tag-free saved visual charger keyframe match (works in day & flashlight-lit night, zero stickers!)
@@ -275,7 +284,7 @@ pub fn analyze_jpeg(
         }
     }
     if best_tpl_sim >= 0.83 {
-        return Some(VisionResult {
+        return VisionResult {
             charger_detected: true,
             charger_cx_norm: best_tpl_cx,
             charger_size_norm: 0.22,
@@ -284,10 +293,10 @@ pub fn analyze_jpeg(
             tags,
             fingerprint,
             obstacle_rays_mm,
-        });
+        };
     }
 
-    Some(VisionResult {
+    VisionResult {
         charger_detected: false,
         charger_cx_norm: 0.0,
         charger_size_norm: 0.0,
@@ -296,7 +305,7 @@ pub fn analyze_jpeg(
         tags,
         fingerprint,
         obstacle_rays_mm,
-    })
+    }
 }
 
 fn downscale_rgb_gray(img: &DynamicImage, tw: usize, th: usize) -> (Vec<u8>, Vec<u8>) {
@@ -616,9 +625,10 @@ fn pack_6x6_rotated(bits: &[bool; 36], rot: usize) -> u64 {
     code
 }
 
-/// Detect Vector's native black charger backplate containing the bright symmetric white home icon.
-/// Uses adaptive local contrast relative to the dark surround so it works from daylight all the way
-/// down to dim `FullWhite` LCD-illuminated nighttime docking.
+/// Detect Vector's native black charger backplate containing the crisp symmetric white home icon.
+/// Segments the isolated **locally bright white home icon** (instead of dark pixels, which merge
+/// with the matte-black charger tray and side rails!), then verifies a uniform matte-black 4-sided
+/// backplate halo, bilateral symmetry, dark interior cutout, and sharp printed stroke edges.
 /// Returns `(detected, cx_norm, size_norm, est_dist_mm)`.
 fn detect_native_charger_marker(gray: &[u8], w: usize, h: usize) -> (bool, f32, f32, f32) {
     let mut integ = vec![0u32; (w + 1) * (h + 1)];
@@ -630,8 +640,8 @@ fn detect_native_charger_marker(gray: &[u8], w: usize, h: usize) -> (bool, f32, 
         }
     }
 
-    let box_r = 16usize;
-    let mut dark = vec![false; w * h];
+    let box_r = 18usize;
+    let mut bright = vec![false; w * h];
     for y in 0..h {
         let y0 = y.saturating_sub(box_r);
         let y1 = (y + box_r + 1).min(h);
@@ -644,7 +654,7 @@ fn detect_native_charger_marker(gray: &[u8], w: usize, h: usize) -> (bool, f32, 
                 - integ[y1 * (w + 1) + x0];
             let mean = sum / area.max(1);
             let v = gray[y * w + x] as u32;
-            dark[y * w + x] = v < 115 && (v + 12 < mean || v < 48);
+            bright[y * w + x] = v > 52 && v > mean + 22;
         }
     }
 
@@ -656,10 +666,10 @@ fn detect_native_charger_marker(gray: &[u8], w: usize, h: usize) -> (bool, f32, 
     let mut best_sz = 0.0f32;
     let mut best_dist = 0.0f32;
 
-    for sy in (h / 6)..((h * 92) / 100) {
-        for sx in 4..(w - 4) {
+    for sy in (h / 6)..((h * 88) / 100) {
+        for sx in 8..(w - 8) {
             let start = sy * w + sx;
-            if !dark[start] || visited[start] {
+            if !bright[start] || visited[start] {
                 continue;
             }
             visited[start] = true;
@@ -673,7 +683,7 @@ fn detect_native_charger_marker(gray: &[u8], w: usize, h: usize) -> (bool, f32, 
                 max_x = max_x.max(x);
                 min_y = min_y.min(y);
                 max_y = max_y.max(y);
-                if count > 24000 {
+                if count > 8000 {
                     continue;
                 }
                 for (nx, ny) in [
@@ -684,7 +694,7 @@ fn detect_native_charger_marker(gray: &[u8], w: usize, h: usize) -> (bool, f32, 
                 ] {
                     if nx < w && ny < h {
                         let idx = ny * w + nx;
-                        if dark[idx] && !visited[idx] {
+                        if bright[idx] && !visited[idx] {
                             visited[idx] = true;
                             stack.push((nx, ny));
                         }
@@ -692,84 +702,77 @@ fn detect_native_charger_marker(gray: &[u8], w: usize, h: usize) -> (bool, f32, 
                 }
             }
 
-            let bw = max_x - min_x + 1;
-            let bh = max_y - min_y + 1;
-            // Real charger backplate icon is compact (<= 35% of frame width) and nearly square;
-            // rejects Vector's wide U-shaped lift frame (45%+ width) and long shadows!
-            if bw < 18 || bh < 18 || bw > 112 || bh > 112 {
+            let iw = max_x - min_x + 1;
+            let ih = max_y - min_y + 1;
+            // At 320x240 (112deg HFOV, fx=108px), the ~30mm white charger icon is ~5px wide at 65cm
+            // and ~26px wide at 13cm — allow 5..=92px so Vector locks onto his dock from across the room!
+            if iw < 5 || ih < 5 || iw > 92 || ih > 92 {
                 continue;
             }
-            let aspect = bw as f32 / bh as f32;
-            if aspect < 0.72 || aspect > 1.42 {
+            let aspect = iw as f32 / ih as f32;
+            if aspect < 0.62 || aspect > 1.58 {
                 continue;
             }
 
-            // Require ALL FOUR border edges (top, bottom, left, right) to be individually dark
-            // and uniform — immediately rejects Vector's open-top U-shaped lift and floor glares!
-            let margin_x = (bw / 7).max(2);
-            let margin_y = (bh / 7).max(2);
-            let (mut top_s, mut top_n) = (0u32, 0u32);
-            let (mut bot_s, mut bot_n) = (0u32, 0u32);
-            let (mut lft_s, mut lft_n) = (0u32, 0u32);
-            let (mut rgt_s, mut rgt_n) = (0u32, 0u32);
-            for dy in 0..bh {
-                for dx in 0..bw {
-                    let v = gray[(min_y + dy) * w + (min_x + dx)] as u32;
-                    if dy < margin_y {
-                        top_s += v;
-                        top_n += 1;
-                    }
-                    if dy >= bh - margin_y {
-                        bot_s += v;
-                        bot_n += 1;
-                    }
-                    if dx < margin_x {
-                        lft_s += v;
-                        lft_n += 1;
-                    }
-                    if dx >= bw - margin_x {
-                        rgt_s += v;
-                        rgt_n += 1;
+            // Expand outward by a tight 20% halo (stays squarely on the black backplate around the icon!)
+            let pad_x = (iw / 5).max(2).min(10);
+            let pad_y = (ih / 5).max(2).min(10);
+            if min_x < pad_x || min_y < pad_y || max_x + pad_x >= w || max_y + pad_y >= h {
+                continue;
+            }
+            let bx0 = min_x - pad_x;
+            let bx1 = max_x + pad_x;
+            let by0 = min_y - pad_y;
+            let by1 = max_y + pad_y;
+
+            let strip_mean = |x0: usize, x1: usize, y0: usize, y1: usize| -> f32 {
+                let mut s = 0u32;
+                let mut n = 0u32;
+                for y in y0..=y1 {
+                    for x in x0..=x1 {
+                        s += gray[y * w + x] as u32;
+                        n += 1;
                     }
                 }
-            }
-            let top_m = top_s as f32 / top_n.max(1) as f32;
-            let bot_m = bot_s as f32 / bot_n.max(1) as f32;
-            let lft_m = lft_s as f32 / lft_n.max(1) as f32;
-            let rgt_m = rgt_s as f32 / rgt_n.max(1) as f32;
+                s as f32 / n.max(1) as f32
+            };
+
+            let top_m = strip_mean(bx0, bx1, by0, min_y.saturating_sub(1));
+            let bot_m = strip_mean(bx0, bx1, max_y + 1, by1);
+            let lft_m = strip_mean(bx0, min_x.saturating_sub(1), by0, by1);
+            let rgt_m = strip_mean(max_x + 1, bx1, by0, by1);
             let side_max = top_m.max(bot_m).max(lft_m).max(rgt_m);
             let side_min = top_m.min(bot_m).min(lft_m).min(rgt_m);
-            if side_max > 78.0 || (side_max - side_min) > 26.0 {
+            if side_max > 82.0 || (side_max - side_min) > 28.0 {
                 continue;
             }
-            let border_mean = 0.25 * (top_m + bot_m + lft_m + rgt_m);
+            let surround_mean = 0.25 * (top_m + bot_m + lft_m + rgt_m);
 
-            // Adaptive local contrast + crisp stroke-edge check (rejects smooth blurry floor glare!)
-            let bright_cut = (border_mean + 30.0).min(170.0);
-            let dark_cut = border_mean + 14.0;
+            // Inspect inside the bright icon: contrast, hollow dark center, bilateral symmetry & crisp stroke edges
+            let bright_cut = surround_mean + 28.0;
+            let dark_cut = surround_mean + 16.0;
             let mut inner_bright = 0u32;
             let mut inner_bright_sum = 0u32;
             let mut inner_dark = 0u32;
             let mut sym_diff = 0u32;
             let mut sym_n = 0u32;
             let mut sharp_edges = 0u32;
-            let mut inner_px = 0u32;
+            let inner_px = (iw * ih) as u32;
 
-            for dy in margin_y..(bh - margin_y) {
-                for dx in margin_x..(bw - margin_x) {
-                    let py = min_y + dy;
+            for dy in 0..ih {
+                let py = min_y + dy;
+                for dx in 0..iw {
                     let px = min_x + dx;
                     let v = gray[py * w + px] as u32;
                     let vf = v as f32;
-                    inner_px += 1;
                     if vf >= bright_cut {
                         inner_bright += 1;
                         inner_bright_sum += v;
                     } else if vf <= dark_cut {
                         inner_dark += 1;
                     }
-                    if dx < bw / 2 {
-                        let mv = gray[py * w + (min_x + bw - 1 - dx)] as i32;
+                    if dx < iw / 2 {
+                        let mv = gray[py * w + (min_x + iw - 1 - dx)] as i32;
                         sym_diff += (v as i32 - mv).unsigned_abs();
                         sym_n += 1;
                     }
@@ -781,30 +784,31 @@ fn detect_native_charger_marker(gray: &[u8], w: usize, h: usize) -> (bool, f32, 
                 }
             }
 
-            if inner_bright < 10 || inner_dark < 8 {
+            let min_bright = if iw < 8 { 4 } else if iw < 10 { 6 } else { 12 };
+            let min_dark = if iw < 8 { 1 } else if iw < 10 { 2 } else { 6 };
+            if inner_bright < min_bright || inner_dark < min_dark {
                 continue;
             }
             let bright_mean = inner_bright_sum as f32 / inner_bright as f32;
-            let contrast = bright_mean - border_mean;
+            let contrast = bright_mean - surround_mean;
             let sym_err = sym_diff as f32 / sym_n.max(1) as f32;
             let sym_norm = sym_err / contrast.max(30.0);
-            let inner_total = (inner_bright + inner_dark).max(1) as f32;
-            let bright_frac = inner_bright as f32 / inner_total;
+            let dark_frac = inner_dark as f32 / inner_px.max(1) as f32;
             let edge_frac = sharp_edges as f32 / inner_px.max(1) as f32;
 
             if contrast >= 36.0
-                && bright_frac > 0.16
-                && bright_frac < 0.72
-                && sym_norm < 0.42
-                && edge_frac >= 0.06
+                && dark_frac >= 0.06
+                && sym_norm < 0.45
+                && edge_frac >= 0.07
             {
-                let score = contrast * 0.9 + (0.50 - sym_norm) * 90.0 + (82.0 - border_mean) * 0.4;
+                let score = contrast * 0.9 + (0.55 - sym_norm) * 90.0 + (85.0 - surround_mean) * 0.4;
                 if score > best_score {
                     best_score = score;
-                    best_cx = ((min_x as f32 + bw as f32 * 0.5) / w as f32) * 2.0 - 1.0;
+                    let bw = bx1 - bx0 + 1;
+                    best_cx = ((min_x as f32 + iw as f32 * 0.5) / w as f32) * 2.0 - 1.0;
                     best_sz = bw as f32 / w as f32;
-                    // Vector charger black backplate marker box is ~44 mm wide
-                    best_dist = ((44.0 * focal_px) / bw as f32).clamp(80.0, 1400.0);
+                    // White home icon inner box is ~29 mm wide on Vector's charger backplate
+                    best_dist = ((29.0 * focal_px) / iw as f32).clamp(80.0, 1400.0);
                 }
             }
         }

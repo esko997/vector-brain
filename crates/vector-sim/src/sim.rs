@@ -1,0 +1,406 @@
+//! Headless differential-drive physics + sensor simulation driving the real `vector-brain` code.
+
+use crate::render::{render_camera, SimpleRng, SIM_H, SIM_W};
+use crate::world::{DockContact, World};
+use std::collections::VecDeque;
+use vector_brain::map::{normalize_angle, Pose2D, SpatialMap};
+use vector_brain::nav_core::{DockingController, HomingController};
+use vector_brain::state::{AutonomyMode, VisionOverlay};
+use vector_brain::vision;
+use vector_proto::{FlashlightMode, ImuSample, MotorEncoder, ProxSample, SafetyTrip, TelemetryFrame};
+
+const WHEEL_MM_PER_TICK: f32 = 0.1269;
+const WHEELBASE_MM: f32 = 48.0;
+/// Vector max tread speed at normalized command 1.0 (~185 mm/s)
+const MAX_WHEEL_MM_S: f32 = 185.0;
+
+#[derive(Debug, Clone)]
+pub struct SimConfig {
+    pub scenario: String,
+    pub seed: u64,
+    pub start_x_mm: f32,
+    pub start_y_mm: f32,
+    pub start_yaw_rad: f32,
+    /// Simulated accumulated odometry error relative to true pose when Return Home starts!
+    pub odom_err_x_mm: f32,
+    pub odom_err_y_mm: f32,
+    pub odom_err_yaw_rad: f32,
+    /// Realistic tread asymmetry (e.g. 0.96 vs 1.04)
+    pub left_wheel_scale: f32,
+    pub right_wheel_scale: f32,
+    /// BMI160 gyro drift bias (deg/s)
+    pub gyro_bias_dps: f32,
+    /// Starting head pitch (rad) and lift height [0..1]
+    pub start_head_pitch_rad: f32,
+    pub start_lift: f32,
+    /// Optional breadcrumbs recorded on the way out from the charger
+    pub breadcrumbs: Vec<(f32, f32)>,
+    /// Max simulated seconds before timeout
+    pub max_sim_secs: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct TrialResult {
+    pub scenario: String,
+    pub seed: u64,
+    pub docked: bool,
+    pub sim_secs: f32,
+    pub retries: u8,
+    #[allow(dead_code)]
+    pub cliff_trips: u32,
+    pub stall_trips: u32,
+    pub final_stage: String,
+    pub final_x_mm: f32,
+    pub final_y_mm: f32,
+    pub final_yaw_deg: f32,
+    pub last_log: String,
+    pub trajectory: Vec<(f32, f32)>,
+}
+
+/// Run one full headless Return-Home -> Visual-Docking trial against the real `vector-brain`
+/// `SpatialMap`, `vision::analyze_rgb_gray`, `HomingController`, and `DockingController`.
+pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
+    let mut rng = SimpleRng::new(cfg.seed);
+
+    // True physical state of simulated Vector
+    let mut true_x = cfg.start_x_mm;
+    let mut true_y = cfg.start_y_mm;
+    let mut true_yaw = normalize_angle(cfg.start_yaw_rad);
+    let mut head_pitch = cfg.start_head_pitch_rad;
+    let mut lift = cfg.start_lift;
+    let mut enc_l = 0.0f32;
+    let mut enc_r = 0.0f32;
+
+    // Brain state (starts with simulated odometry drift relative to truth!)
+    let mut map = SpatialMap::default();
+    map.pose = Pose2D {
+        x_mm: cfg.start_x_mm + cfg.odom_err_x_mm,
+        y_mm: cfg.start_y_mm + cfg.odom_err_y_mm,
+        yaw_rad: normalize_angle(cfg.start_yaw_rad + cfg.odom_err_yaw_rad),
+    };
+    map.breadcrumbs = cfg.breadcrumbs.clone();
+
+    let mut waypoints: VecDeque<(f32, f32)> = VecDeque::new();
+    let mut homing = HomingController::default();
+    let mut docking = DockingController::default();
+    let mut mode = AutonomyMode::ReturningHome;
+    let mut vis = VisionOverlay::default();
+    let mut flashlight = FlashlightMode::Off;
+    let mut charger_confirm: Option<(f32, u8)> = None;
+    let mut latest_fp = None;
+
+    // Active motor command (left, right, lift, head, deadline_ms)
+    let mut cmd = (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0u64);
+    let mut cliff_trips = 0u32;
+    let mut stall_trips = 0u32;
+    let mut max_retries = 0u8;
+    let mut final_stage = "homing".to_string();
+    let mut last_log = String::new();
+    let mut trajectory = Vec::with_capacity(400);
+    trajectory.push((true_x, true_y));
+
+    let total_ticks = (cfg.max_sim_secs * 10.0) as u64;
+    let mut seq = 1u32;
+
+    for tick in 0..total_ticks {
+        let now_ms = tick * 100;
+
+        // 1. Sub-step physics @ 50 Hz (5 x 20 ms per 100 ms brain tick)
+        let mut last_yaw_dps = 0.0f32;
+        let mut collided_this_tick = false;
+        let mut cliff_this_tick = false;
+
+        for _ in 0..5 {
+            let dt = 0.02f32;
+            let (mut ml, mut mr, mlift, mhead, deadline) = cmd;
+            if now_ms > deadline {
+                ml = 0.0;
+                mr = 0.0;
+            }
+
+            // Head & lift kinematics
+            head_pitch = (head_pitch + mhead * 1.4 * dt).clamp(-0.38, 0.55);
+            lift = (lift + mlift * 1.6 * dt).clamp(0.0, 1.0);
+
+            // Check 4 corner IR cliffs before moving
+            let cos = true_yaw.cos();
+            let sin = true_yaw.sin();
+            let fl = (true_x + 28.0 * cos - 22.0 * sin, true_y + 28.0 * sin + 22.0 * cos);
+            let fr = (true_x + 28.0 * cos + 22.0 * sin, true_y + 28.0 * sin - 22.0 * cos);
+            let front_cliff = world.is_cliff(fl.0, fl.1) || world.is_cliff(fr.0, fr.1);
+            if front_cliff && (ml + mr) > 0.05 {
+                ml = 0.0;
+                mr = 0.0;
+                cliff_this_tick = true;
+            }
+
+            // Differential-drive motion with realistic wheel asymmetry + slip
+            let vl = ml * MAX_WHEEL_MM_S * cfg.left_wheel_scale;
+            let vr = mr * MAX_WHEEL_MM_S * cfg.right_wheel_scale;
+            let v_lin = 0.5 * (vl + vr);
+            let omega = (vr - vl) / WHEELBASE_MM;
+            let nx = true_x + v_lin * dt * (true_yaw + 0.5 * omega * dt).cos();
+            let ny = true_y + v_lin * dt * (true_yaw + 0.5 * omega * dt).sin();
+            let nyaw = normalize_angle(true_yaw + omega * dt);
+
+            if !world.collides(nx, ny, nyaw) {
+                true_x = nx;
+                true_y = ny;
+                true_yaw = nyaw;
+                enc_l += (vl * dt) / WHEEL_MM_PER_TICK;
+                enc_r += (vr * dt) / WHEEL_MM_PER_TICK;
+                last_yaw_dps = omega.to_degrees() + cfg.gyro_bias_dps + rng.signed() * 0.4;
+            } else {
+                // Blocked by wall / table leg / dock side rail! Allow pure rotation if not penetrating
+                if !world.collides(true_x, true_y, nyaw) {
+                    true_yaw = nyaw;
+                    last_yaw_dps = omega.to_degrees() + cfg.gyro_bias_dps;
+                } else {
+                    last_yaw_dps = cfg.gyro_bias_dps;
+                }
+                if ml.abs().max(mr.abs()) > 0.15 {
+                    collided_this_tick = true;
+                }
+            }
+        }
+
+        if cliff_this_tick {
+            cliff_trips += 1;
+        }
+        if collided_this_tick {
+            stall_trips += 1;
+        }
+        if tick % 3 == 0 {
+            trajectory.push((true_x, true_y));
+        }
+
+        // 2. Synthesize realistic sensors: ToF, cliffs, dock contacts, IMU, and 320x240 camera!
+        let contact = world.dock.contact_state(true_x, true_y, true_yaw);
+        let on_charger = contact == DockContact::Full;
+        let charger_volts = match contact {
+            DockContact::Full => 5.0,
+            DockContact::Partial => 2.2,
+            DockContact::None => 0.0,
+        };
+
+        let (tof_raw, _, _) = world.raycast(true_x, true_y, true_yaw);
+        let tof_mm = (tof_raw + rng.signed() * 6.0).clamp(25.0, 1200.0) as u16;
+
+        // Render synthetic camera @ 5 Hz (every 2 ticks) — exact same rate as real Vector!
+        let mut cam_luma = world.ambient_luma;
+        if tick % 2 == 0 {
+            let (rgb, gray, luma) = render_camera(
+                world,
+                true_x,
+                true_y,
+                true_yaw,
+                head_pitch,
+                lift,
+                flashlight,
+                &mut rng,
+            );
+            cam_luma = luma;
+            let vres = vision::analyze_rgb_gray(
+                &rgb,
+                &gray,
+                SIM_W,
+                SIM_H,
+                head_pitch,
+                &map.charger_keyframes,
+            );
+            let dark_noisy = cam_luma < 10.0 && flashlight == FlashlightMode::Off;
+            let confirmed = if !vres.charger_detected || dark_noisy {
+                charger_confirm = None;
+                false
+            } else if vres.charger_source == "apriltag" {
+                charger_confirm = Some((vres.charger_cx_norm, 2));
+                true
+            } else {
+                let streak = match charger_confirm {
+                    Some((prev_cx, n)) if (prev_cx - vres.charger_cx_norm).abs() < 0.40 => {
+                        n.saturating_add(1)
+                    }
+                    _ => 1,
+                };
+                charger_confirm = Some((vres.charger_cx_norm, streak));
+                streak >= 2
+            };
+
+            vis.charger_detected = confirmed;
+            vis.charger_cx_norm = if confirmed { vres.charger_cx_norm } else { 0.0 };
+            vis.charger_size_norm = if confirmed { vres.charger_size_norm } else { 0.0 };
+            vis.charger_dist_mm = if confirmed { vres.charger_dist_mm } else { 0.0 };
+            vis.charger_source = if confirmed {
+                vres.charger_source.to_string()
+            } else {
+                "none".to_string()
+            };
+            latest_fp = Some(vres.fingerprint);
+        }
+
+        // Auto-flashlight matches `autonomy.rs`: VisualDocking gets FullWhite in dim light (< 38 luma)!
+        flashlight = if mode == AutonomyMode::VisualDocking {
+            if cam_luma < 38.0 {
+                FlashlightMode::FullWhite
+            } else {
+                FlashlightMode::Off
+            }
+        } else if cam_luma < 26.0 {
+            FlashlightMode::Visor
+        } else {
+            FlashlightMode::Off
+        };
+
+        let telem = TelemetryFrame {
+            seq,
+            timestamp_ms: now_ms,
+            encoders: [
+                MotorEncoder { pos: enc_l.round() as i32, delta: 0, timestamp: now_ms as u32 },
+                // Right encoder is inverted in Anki HAL!
+                MotorEncoder { pos: -(enc_r.round() as i32), delta: 0, timestamp: now_ms as u32 },
+                MotorEncoder { pos: (lift * 300.0) as i32, delta: 0, timestamp: now_ms as u32 },
+                MotorEncoder { pos: (head_pitch * 500.0) as i32, delta: 0, timestamp: now_ms as u32 },
+            ],
+            cliffs: if cliff_this_tick { [35, 35, 500, 500] } else { [550, 550, 550, 550] },
+            battery_volts: 3.92,
+            charger_volts,
+            on_charger,
+            body_temp_c: 34,
+            touch_raw: 650,
+            touched: false,
+            button_pressed: false,
+            prox: ProxSample {
+                raw_range_mm: tof_mm,
+                sigma_mm: 2,
+                signal_rate_mcps: 4200,
+                ambient: 1000,
+                spad_count: 1280,
+            },
+            imu: ImuSample {
+                // Gravity along -X when level; pitch tilts Z; yaw rate along -X (so gyro*(-ax) = +yaw_dps)
+                gyro_dps: [last_yaw_dps, 0.0, 0.0],
+                accel_g: [-head_pitch.cos(), 0.0, head_pitch.sin()],
+            },
+            safety_trip: if cliff_this_tick {
+                SafetyTrip::Cliff
+            } else if collided_this_tick && stall_trips % 6 == 0 {
+                SafetyTrip::Stall
+            } else {
+                SafetyTrip::None
+            },
+            emotion: vector_proto::Emotion::Docking,
+            cam_luma,
+            flashlight,
+            cliff_mask: if cliff_this_tick { 0b0011 } else { 0 },
+            cliff_gray_mask: 0,
+        };
+        seq += 1;
+
+        // 3. Feed telemetry into the REAL `SpatialMap` + `HomingController` / `DockingController`!
+        map.update_from_telemetry(&telem);
+
+        let act = match mode {
+            AutonomyMode::ReturningHome => homing.step(
+                now_ms,
+                mode,
+                &telem,
+                &vis,
+                true,
+                &mut map,
+                &mut waypoints,
+            ),
+            AutonomyMode::VisualDocking => {
+                let a = docking.step(
+                    now_ms,
+                    &telem,
+                    &vis,
+                    true,
+                    head_pitch,
+                    latest_fp.as_ref(),
+                    &mut map,
+                );
+                max_retries = max_retries.max(docking.retries);
+                a
+            }
+            AutonomyMode::Charging => {
+                trajectory.push((true_x, true_y));
+                return TrialResult {
+                    scenario: cfg.scenario.clone(),
+                    seed: cfg.seed,
+                    docked: true,
+                    sim_secs: now_ms as f32 / 1000.0,
+                    retries: max_retries,
+                    cliff_trips,
+                    stall_trips,
+                    final_stage: "docked".to_string(),
+                    final_x_mm: true_x,
+                    final_y_mm: true_y,
+                    final_yaw_deg: true_yaw.to_degrees(),
+                    last_log,
+                    trajectory,
+                };
+            }
+            _ => {
+                break;
+            }
+        };
+
+        if let Some((_, msg)) = act.log {
+            last_log = msg;
+        }
+        if let Some(st) = act.dock_stage {
+            final_stage = st.to_string();
+        }
+        if let Some((l, r, lf, hd, ttl)) = act.motors {
+            cmd = (l, r, lf, hd, now_ms + ttl as u64);
+        } else if act.stop_motors {
+            cmd = (0.0, 0.0, 0.0, 0.0, now_ms);
+        }
+        if let Some(next) = act.next_mode {
+            if next != mode {
+                if next == AutonomyMode::VisualDocking {
+                    docking.reset();
+                }
+                mode = next;
+            }
+        }
+        if act.docked_success_ms.is_some() {
+            trajectory.push((true_x, true_y));
+            return TrialResult {
+                scenario: cfg.scenario.clone(),
+                seed: cfg.seed,
+                docked: true,
+                sim_secs: now_ms as f32 / 1000.0,
+                retries: max_retries,
+                cliff_trips,
+                stall_trips,
+                final_stage: "docked".to_string(),
+                final_x_mm: true_x,
+                final_y_mm: true_y,
+                final_yaw_deg: true_yaw.to_degrees(),
+                last_log,
+                trajectory,
+            };
+        }
+        if act.dock_failed_reason.is_some() || act.nav_failed_reason.is_some() {
+            break;
+        }
+    }
+
+    trajectory.push((true_x, true_y));
+    TrialResult {
+        scenario: cfg.scenario.clone(),
+        seed: cfg.seed,
+        docked: false,
+        sim_secs: cfg.max_sim_secs,
+        retries: max_retries,
+        cliff_trips,
+        stall_trips,
+        final_stage,
+        final_x_mm: true_x,
+        final_y_mm: true_y,
+        final_yaw_deg: true_yaw.to_degrees(),
+        last_log,
+        trajectory,
+    }
+}

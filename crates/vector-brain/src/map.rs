@@ -1532,14 +1532,80 @@ impl SpatialMap {
         None
     }
 
+    /// True if at least 75% of sampled points along `path` lie in already-mapped free space
+    /// (`grid < 0`) rather than unmapped unknown territory (`grid == 0`) that may hide a wall.
+    fn path_mostly_known_free(&self, path: &[(f32, f32)]) -> bool {
+        if path.is_empty() {
+            return false;
+        }
+        let mut total = 0usize;
+        let mut known_free = 0usize;
+        let mut prev = (self.pose.x_mm, self.pose.y_mm);
+        for &(wx, wy) in path {
+            let d = (wx - prev.0).hypot(wy - prev.1);
+            let steps = (d / 60.0).ceil().max(1.0) as usize;
+            for s in 1..=steps {
+                let t = s as f32 / steps as f32;
+                let px = prev.0 + (wx - prev.0) * t;
+                let py = prev.1 + (wy - prev.1) * t;
+                total += 1;
+                if let Some((cx, cy)) = Self::world_to_cell(px, py) {
+                    if self.grid[cy * GRID_W + cx] < 0 {
+                        known_free += 1;
+                    }
+                }
+            }
+            prev = (wx, wy);
+        }
+        total > 0 && known_free * 4 >= total * 3
+    }
+
     /// 4-tier rock-solid Return-Home planner:
-    /// 1. Clean inflated A* to on-axis Pre-Dock Staging Point (260mm in front of dock) or dock
-    /// 2. Relaxed soft-cost A* (handles noisy floor speckles while respecting user No-Go walls)
-    /// 3. Topological breadcrumb backtrack along Vector's own proven driven footsteps
-    /// 4. Direct bearing homing to staging point (uses live ToF obstacle avoidance along the way)
+    /// 1. Clean inflated A* to on-axis Pre-Dock Staging Point (260mm in front of dock) when the
+    ///    corridor is already mapped free; otherwise prefer Vector's proven driven `breadcrumbs`
+    ///    so he retraces doorways instead of cutting through unmapped dividing walls!
+    /// 2. Inflated A* across partially-unknown space (staging or dock)
+    /// 3. Relaxed soft-cost A* (handles noisy floor speckles while respecting user No-Go walls)
+    /// 4. Topological breadcrumb backtrack, or direct bearing homing with live ToF detours
     pub fn plan_home_path_mm(&self) -> (Vec<(f32, f32)>, &'static str) {
         let staging = self.pre_dock_staging_mm(260.0);
-        if let Some(p) = self.try_plan_path_mm(staging.0, staging.1) {
+        let astar = self.try_plan_path_mm(staging.0, staging.1);
+        if let Some(ref p) = astar {
+            if self.path_mostly_known_free(p) {
+                return (p.clone(), "astar_staging");
+            }
+        }
+        // When A* would have to cut across unmapped space (possible wall/doorway divider),
+        // prefer backtracking along our proven breadcrumb footsteps if the trail is continuous
+        // (no huge unverified gaps > 780mm) and reasonably direct compared to straight-line distance!
+        let near_crumb = self
+            .breadcrumbs
+            .iter()
+            .any(|&(bx, by)| (bx - self.pose.x_mm).hypot(by - self.pose.y_mm) < 480.0);
+        if near_crumb {
+            if let Some(bc) = self.try_plan_breadcrumbs_home(staging) {
+                let first_ok = bc.first().map_or(false, |&(fx, fy)| {
+                    !self.is_near_keepout_line(fx, fy)
+                        && Self::world_to_cell(fx, fy)
+                            .map_or(true, |(cx, cy)| self.grid[cy * GRID_W + cx] <= OCC_THRESH)
+                });
+                let direct_dist = (staging.0 - self.pose.x_mm).hypot(staging.1 - self.pose.y_mm);
+                let mut crumb_len = 0.0f32;
+                let mut max_gap = 0.0f32;
+                let mut prev = (self.pose.x_mm, self.pose.y_mm);
+                for &(wx, wy) in &bc {
+                    let seg = (wx - prev.0).hypot(wy - prev.1);
+                    crumb_len += seg;
+                    max_gap = max_gap.max(seg);
+                    prev = (wx, wy);
+                }
+                let trail_sane = max_gap <= 780.0 && crumb_len <= direct_dist * 1.45 + 450.0;
+                if first_ok && trail_sane {
+                    return (bc, "breadcrumbs");
+                }
+            }
+        }
+        if let Some(p) = astar {
             return (p, "astar_staging");
         }
         if let Some(p) = self.try_plan_path_mm(self.charger_pose.x_mm, self.charger_pose.y_mm) {
@@ -2103,9 +2169,9 @@ mod tests {
             "monocular vision must never create hard walls > OCC_THRESH"
         );
 
-        // Enclose charger + staging with soft speckles (40) -> Tier 2 relaxed A* kicks in!
+        // Enclose charger + staging with soft speckles (40) and no breadcrumbs -> relaxed A* kicks in!
         map.pose = Pose2D { x_mm: -600.0, y_mm: -600.0, yaw_rad: 0.5 };
-        map.breadcrumbs = vec![(0.0, 0.0), (-200.0, -200.0), (-400.0, -400.0), (-600.0, -600.0)];
+        map.breadcrumbs.clear();
         for cy in 94..=108 {
             for cx in 94..=110 {
                 map.grid[cy * GRID_W + cx] = 40;
@@ -2115,7 +2181,8 @@ mod tests {
         assert!(!path.is_empty(), "home planner must produce a relaxed fallback route");
         assert_eq!(strategy, "astar_relaxed");
 
-        // Enclose with hard walls (90) -> Tier 3 topological breadcrumbs kick in!
+        // Enclose with hard walls (90) and supply driven breadcrumbs -> topological breadcrumbs kick in!
+        map.breadcrumbs = vec![(0.0, 0.0), (-200.0, -200.0), (-400.0, -400.0), (-600.0, -600.0)];
         for cy in 94..=108 {
             for cx in 94..=110 {
                 map.grid[cy * GRID_W + cx] = 90;

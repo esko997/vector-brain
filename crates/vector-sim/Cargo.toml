@@ -1,0 +1,10 @@
+[package]
+name = "vector-sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+vector-proto = { path = "../vector-proto" }
+vector-brain = { path = "../vector-brain" }
