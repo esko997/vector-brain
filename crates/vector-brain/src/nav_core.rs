@@ -16,6 +16,9 @@ pub enum DockStage {
     Searching,
     /// Proportional visual alignment + tapered approach to ideal pre-spin standoff
     Approaching,
+    /// Drift-free 3D centerline intercept: drive directly onto the charger's true normal axis
+    /// `(forward ≈ 230mm, lateral = 0mm)` computed from 4-corner PnP BEFORE spinning 180°!
+    AlignCenterline,
     /// Tight yaw-controlled 180° spin facing outward from the charger
     Spinning180,
     /// Yaw-locked straight reverse onto contacts with partial-contact wiggle & fast rail-snag detection
@@ -30,6 +33,7 @@ impl DockStage {
             DockStage::PrePosture => "pre_posture",
             DockStage::Searching => "searching",
             DockStage::Approaching => "approaching",
+            DockStage::AlignCenterline => "align_centerline",
             DockStage::Spinning180 => "spinning_180",
             DockStage::BackingOntoDock => "backing_in",
             DockStage::RetryPullout => "retry_pullout",
@@ -212,7 +216,8 @@ impl HomingController {
                 let obstacle = barrier_ahead
                     || telem.prox.filtered_range_mm().map_or(false, |d| d < 115);
                 let blocked_now = (obstacle && err.abs() <= 0.35)
-                    || matches!(telem.safety_trip, SafetyTrip::Cliff | SafetyTrip::Stall);
+                    || matches!(telem.safety_trip, SafetyTrip::Cliff | SafetyTrip::Stall)
+                    || vis.visual_slip;
                 if blocked_now {
                     if self.blocked_since_ms.is_none() {
                         self.blocked_since_ms = Some(now_ms);
@@ -322,7 +327,7 @@ impl HomingController {
     }
 }
 
-/// Deterministic 6-stage precision Visual Docking state machine.
+/// Deterministic 7-stage precision Visual Docking state machine with 4-corner 3D centerline intercept.
 #[derive(Debug, Clone)]
 pub struct DockingController {
     pub stage: DockStage,
@@ -336,6 +341,11 @@ pub struct DockingController {
     approach_lost_since_ms: Option<u64>,
     last_seen_cx: f32,
     last_seen_dist: f32,
+    last_pose_3d: Option<(crate::charger_pose::ChargerPose3D, u64)>,
+    align_goal_xy: (f32, f32),
+    align_charger_xy: (f32, f32),
+    align_turning_to_charger: bool,
+    align_maneuvers: u8,
     search_relocates: u8,
     search_dir: f32,
     retry_shift_dir: f32,
@@ -357,6 +367,11 @@ impl Default for DockingController {
             approach_lost_since_ms: None,
             last_seen_cx: 0.0,
             last_seen_dist: 400.0,
+            last_pose_3d: None,
+            align_goal_xy: (0.0, 0.0),
+            align_charger_xy: (0.0, 0.0),
+            align_turning_to_charger: false,
+            align_maneuvers: 0,
             search_relocates: 0,
             search_dir: 1.0,
             retry_shift_dir: 1.0,
@@ -373,6 +388,9 @@ impl DockingController {
         self.retries = 0;
         self.rev_anchor_enc = None;
         self.approach_lost_since_ms = None;
+        self.last_pose_3d = None;
+        self.align_turning_to_charger = false;
+        self.align_maneuvers = 0;
         self.search_relocates = 0;
         self.search_dir = 1.0;
         self.last_attempt_axis_err = None;
@@ -450,6 +468,25 @@ impl DockingController {
         } else {
             false
         };
+        // Low-battery voltage torque compensation: at 3.66V LiPo sag (~0.78x torque), boost motor
+        // commands proportionally so turns and one-wheel micro-pivots still break tread stiction!
+        let batt_boost = if telem.battery_volts > 2.5 && telem.battery_volts < 3.76 {
+            (3.92 / telem.battery_volts).clamp(1.0, 1.24)
+        } else {
+            1.0
+        };
+
+        // Hold recent valid 4-corner 3D pose briefly (up to 700ms) across single motion-blurred frames
+        if charger_seen {
+            if let Some(p3) = vis.charger_pose_3d {
+                self.last_pose_3d = Some((p3, now_ms));
+            }
+        }
+        let fresh_pose_3d = self
+            .last_pose_3d
+            .filter(|&(_, ts)| now_ms.saturating_sub(ts) <= 700)
+            .map(|(p, _)| p);
+
         // Real Vector 2.0 BMI160 is tilted ~+17° (+0.30 rad) relative to the camera horizon,
         // and the head motor has ~0.45 PWM stiction. Use a wide ±10° deadband with a slow
         // 100ms ON / 500ms OFF ±0.50 nudge so the head settles cleanly and stays rock-steady
@@ -495,7 +532,7 @@ impl DockingController {
                             vis.charger_source, vis.charger_cx_norm, vis.charger_dist_mm
                         ),
                     ));
-                } else if now_ms.saturating_sub(self.stage_since_ms) > 8400 && self.search_relocates < 4 {
+                } else if now_ms.saturating_sub(self.stage_since_ms) > 12_800 && self.search_relocates < 4 {
                     // Finished a full monotonic 360° blur-free step-scan without seeing the dock:
                     // relocate systematically across the front of the charger!
                     self.search_relocates += 1;
@@ -509,7 +546,7 @@ impl DockingController {
                             self.search_relocates
                         ),
                     ));
-                } else if now_ms.saturating_sub(self.stage_since_ms) > 16_000 {
+                } else if now_ms.saturating_sub(self.stage_since_ms) > 20_000 {
                     act.log = Some(("dock", "Dock not found in 360 scan; pausing".to_string()));
                     act.stop_motors = true;
                     act.next_mode = Some(AutonomyMode::Idle);
@@ -518,12 +555,18 @@ impl DockingController {
                     act.face = Some((Emotion::Curious, Some("NO DOCK SEEN".to_string()), (0.0, 0.0)));
                     self.reset();
                 } else {
-                    // Blur-free pulsed step-scan: 180ms @ +-0.44 (clears real tread stiction ~0.28!)
-                    // followed by 320ms DEAD STILL (> 200ms frame period + 90ms night exposure) so
-                    // every ~22° heading step yields a crisp, zero-motion-blur frame!
-                    let phase_ms = now_ms.saturating_sub(self.stage_since_ms) % 500;
-                    if phase_ms < 180 {
-                        act.motors = Some((-0.44 * self.search_dir, 0.44 * self.search_dir, 0.0, head_level_cmd, 220));
+                    // STILL-FIRST latency & blur-safe pulsed step-scan (720ms cycle):
+                    // 1) If a single-frame glimpse of the charger arrived (`vis.charger_glimpse`),
+                    //    FREEZE IMMEDIATELY so Frame #2 confirms the lock without spinning past it!
+                    // 2) Wait 580ms DEAD STILL FIRST (> 200ms post-turn crisp frame + 300ms camera
+                    //    latency = 500ms -> 80ms margin so Frame #1 ALWAYS arrives before turning!),
+                    //    then fire a 140ms step turn (~23 deg).
+                    let phase_ms = now_ms.saturating_sub(self.stage_since_ms) % 720;
+                    if vis.charger_glimpse && vision_fresh {
+                        act.motors = Some((0.0, 0.0, 0.0, head_level_cmd, 220));
+                    } else if phase_ms >= 580 {
+                        let spd = (0.45 * batt_boost).min(0.60);
+                        act.motors = Some((-spd * self.search_dir, spd * self.search_dir, 0.0, head_level_cmd, 150));
                     } else {
                         act.motors = Some((0.0, 0.0, 0.0, head_level_cmd, 220));
                     }
@@ -533,44 +576,55 @@ impl DockingController {
                 if !charger_seen {
                     let lost_since = *self.approach_lost_since_ms.get_or_insert(now_ms);
                     let lost_ms = now_ms.saturating_sub(lost_since);
-                    // If we lost a far-away lock (> 360mm), creep gently above tread stiction (>=0.32)
-                    // toward the last-seen bearing so the icon grows larger!
-                    if self.last_seen_dist > 360.0 && lost_ms < 1200 {
-                        let steer = (self.last_seen_cx * 0.16).clamp(-0.07, 0.07);
-                        act.motors = Some((
-                            (0.39 + steer).clamp(0.32, 0.48),
-                            (0.39 - steer).clamp(0.32, 0.48),
-                            0.0,
-                            head_level_cmd,
-                            220,
-                        ));
+                    // Hold DEAD STILL while crisp frames flush the 300ms camera pipeline; if the
+                    // charger was near the edge (`|last_seen_cx| > 0.42`) and still missing after
+                    // 1000ms, fire one gentle nudge toward `last_seen_cx` to pull it back in view!
+                    if !vis.charger_glimpse
+                        && self.last_seen_cx.abs() > 0.42
+                        && lost_ms >= 1000
+                        && lost_ms < 1080
+                    {
+                        let s = self.last_seen_cx.signum();
+                        let p = (0.42 * batt_boost).min(0.56);
+                        act.motors = Some((p * s, -p * s, 0.0, head_level_cmd, 120));
                     } else {
-                        act.stop_motors = true;
+                        act.motors = Some((0.0, 0.0, 0.0, head_level_cmd, 220));
                     }
-                    if lost_ms > 1800 {
+                    if lost_ms > 2800 {
+                        self.search_dir = if self.last_seen_cx.abs() > 0.1 {
+                            -self.last_seen_cx.signum()
+                        } else {
+                            1.0
+                        };
                         self.stage = DockStage::Searching;
                         self.stage_since_ms = now_ms;
                         self.approach_lost_since_ms = None;
+                        self.last_pose_3d = None;
                         act.dock_stage = Some(self.stage.as_str());
                     }
                     return act;
                 }
-                // Snag escape: if we spend >18s in Approaching without reaching standoff (e.g. a
-                // tread hooked a table leg and slipped on smooth hardwood), back clear to re-align!
-                if now_ms.saturating_sub(self.stage_since_ms) > 18_000 {
+                // Fast visual-slip snag escape OR 18s approach stall escape -> back clear!
+                if vis.visual_slip || now_ms.saturating_sub(self.stage_since_ms) > 18_000 {
                     self.retry_anchor_yaw = pose.yaw_rad;
                     self.stage = DockStage::RetryPullout;
                     self.stage_since_ms = now_ms;
                     act.dock_stage = Some(self.stage.as_str());
                     act.log = Some((
                         "dock",
-                        "Approach stalled (>18s) -> backing clear to re-align".to_string(),
+                        if vis.visual_slip {
+                            "Visual wheel-slip snag during approach -> backing clear to re-align".to_string()
+                        } else {
+                            "Approach stalled (>18s) -> backing clear to re-align".to_string()
+                        },
                     ));
                     return act;
                 }
                 self.approach_lost_since_ms = None;
                 let cx = vis.charger_cx_norm;
-                let est_dist = if vis.charger_dist_mm > 30.0 {
+                let est_dist = if let Some(p3) = fresh_pose_3d {
+                    p3.forward_mm
+                } else if vis.charger_dist_mm > 30.0 {
                     vis.charger_dist_mm
                 } else if let Some(d) = telem.prox.filtered_range_mm() {
                     d as f32
@@ -579,24 +633,64 @@ impl DockingController {
                 };
                 self.last_seen_cx = cx;
                 self.last_seen_dist = est_dist;
+
+                // TRUE 4-CORNER 3D CENTERLINE INTERCEPT:
+                // When 3D PnP is locked and Vector is > 34mm off the charger's true normal centerline
+                // (at close-to-mid range <= 460mm where PnP yaw accuracy is razor sharp and the slide
+                // takes ~2s), drive directly onto `(forward = 220mm, lateral = 0mm)` BEFORE Spinning180!
+                if let Some(p3) = fresh_pose_3d {
+                    if p3.lateral_mm.abs() > 34.0
+                        && p3.forward_mm < 460.0
+                        && p3.reproj_err_px < 4.5
+                        && self.align_maneuvers < 3
+                    {
+                        let (fwd_mm, right_mm) = p3.stage_point_robot_frame(220.0);
+                        let c = pose.yaw_rad.cos();
+                        let s = pose.yaw_rad.sin();
+                        // Robot +fwd = (c, s), Robot +right = (s, -c)
+                        self.align_goal_xy = (
+                            pose.x_mm + fwd_mm * c + right_mm * s,
+                            pose.y_mm + fwd_mm * s - right_mm * c,
+                        );
+                        self.align_charger_xy = (
+                            pose.x_mm + p3.tz_mm * c + p3.tx_mm * s,
+                            pose.y_mm + p3.tz_mm * s - p3.tx_mm * c,
+                        );
+                        self.align_turning_to_charger = false;
+                        self.align_maneuvers += 1;
+                        self.stage = DockStage::AlignCenterline;
+                        self.stage_since_ms = now_ms;
+                        self.last_pose_3d = None;
+                        act.dock_stage = Some(self.stage.as_str());
+                        act.face = Some((Emotion::Docking, Some("CENTERLINE".to_string()), (0.0, 0.0)));
+                        act.log = Some((
+                            "dock",
+                            format!(
+                                "3D pose off-axis (fwd={:.0}mm lat={:+.0}mm phi={:+.1}deg) -> steering to centerline ({:+.0}mm fwd, {:+.0}mm right)",
+                                p3.forward_mm,
+                                p3.lateral_mm,
+                                p3.normal_yaw_rad.to_degrees(),
+                                fwd_mm,
+                                right_mm
+                            ),
+                        ));
+                        return act;
+                    }
+                }
+
                 let is_cnn = vis.charger_source == "charger_cnn";
-                // When ChargerCnn is active, never let flanking furniture (basket/table leg) hitting
-                // ToF < 185mm trigger an early 180° spin while CNN still reports > 175mm standoff!
-                // Calibrated on real Vector 2.0: ChargerCnn d=194mm corresponds to ~255-263mm real
-                // ToF range, so target d < 150mm (~165-195mm true standoff) before Spinning180!
                 let prox_close = telem.prox.filtered_range_mm().map_or(false, |d| d < 185)
-                    && (!is_cnn || vis.charger_dist_mm < 175.0);
-                let vision_close = if is_cnn {
-                    vis.charger_dist_mm > 20.0 && vis.charger_dist_mm < 150.0
+                    && fresh_pose_3d.map_or(!is_cnn || vis.charger_dist_mm < 195.0, |p| p.forward_mm < 235.0);
+                let vision_close = if let Some(p3) = fresh_pose_3d {
+                    p3.forward_mm < 210.0
+                } else if is_cnn {
+                    vis.charger_dist_mm > 20.0 && vis.charger_dist_mm < 195.0
                 } else {
                     vis.charger_size_norm >= 0.21
                         || (vis.charger_dist_mm > 20.0 && vis.charger_dist_mm < 215.0)
                 };
                 let close_enough = vision_close || prox_close;
 
-                // Angular offset from the charger's straight-in centerline (charger_yaw + PI):
-                // Positive axis_err means Vector is on the +Y (left) side; curve smoothly onto y=0
-                // while > 195mm out so he arrives dead-straight before Spinning180!
                 let dock_in_yaw = normalize_angle(charger_pose.yaw_rad + std::f32::consts::PI);
                 let axis_err = normalize_angle(pose.yaw_rad - dock_in_yaw);
 
@@ -609,70 +703,156 @@ impl DockingController {
                     self.stage = DockStage::Spinning180;
                     self.stage_since_ms = now_ms;
                     act.dock_stage = Some(self.stage.as_str());
+                    let lat_note = fresh_pose_3d
+                        .map(|p| format!(", lat3d={:+.0}mm", p.lateral_mm))
+                        .unwrap_or_default();
                     act.log = Some((
                         "dock",
                         format!(
-                            "Centered at dock standoff (dist={:.0}mm, axis_err={:.0}deg) -> turning 180°",
+                            "Centered at dock standoff (dist={:.0}mm{}, axis_err={:.0}deg) -> turning 180°",
                             est_dist,
+                            lat_note,
                             axis_err.to_degrees()
                         ),
                     ));
                     act.face = Some((Emotion::Docking, Some("ALIGNING 180".to_string()), (0.0, 0.0)));
-                } else if close_enough && est_dist < 100.0 {
-                    // Already too close to the charger backplate to pivot cleanly: back up gently
-                    // while nudging cx toward center so we re-enter the 160-200mm sweet spot.
-                    if (now_ms % 400) < 160 {
+                } else if close_enough && est_dist < 105.0 {
+                    // Too close to charger backplate to pivot cleanly: back up gently while centering
+                    if (now_ms % 600) < 160 {
                         let s = cx.signum();
-                        act.motors = Some((-0.36 + 0.06 * s, -0.36 - 0.06 * s, 0.0, head_level_cmd, 180));
+                        let b = (0.38 * batt_boost).min(0.52);
+                        act.motors = Some((-b + 0.06 * s, -b - 0.06 * s, 0.0, head_level_cmd, 160));
                     } else {
                         act.motors = Some((0.0, 0.0, 0.0, head_level_cmd, 220));
                     }
                 } else if close_enough || cx.abs() > 0.34 {
-                    // At standoff distance (close_enough) or large bearing error: NEVER drive closer
-                    // into the charger!
-                    // - For fine centering (|cx| < 0.36): use a ONE-WHEEL backward micro-pivot
-                    //   (-0.31 on the inside tread, 0.0 on the other). That stays cleanly above
-                    //   Vector's ~0.27 tread stiction deadband while turning only ~8.8 deg/pulse
-                    //   (Δcx ≈ 0.19 < 0.28 deadband width -> mathematically oscillation-free!) and
-                    //   stepping ~3.7mm away from the charger backplate.
-                    // - For large |cx| >= 0.36: two-wheel blur-free pulse (~16-20 deg/pulse).
-                    if (now_ms % 400) < 110 {
+                    // Latency-safe 720ms pivot cycle (100-130ms turn + 590-620ms dead still) anchored
+                    // to `stage_since_ms` so BOTH Crisp Frame #1 & #2 clear the 300ms camera pipe
+                    // and update `cx` BEFORE the next pulse!
+                    let pulse_ms = if cx.abs() > 0.55 { 130 } else { 100 };
+                    let phase_ms = now_ms.saturating_sub(self.stage_since_ms) % 720;
+                    if phase_ms < pulse_ms {
                         if cx.abs() < 0.36 {
-                            let (ml, mr) = if cx > 0.0 { (0.0, -0.42) } else { (-0.42, 0.0) };
-                            act.motors = Some((ml, mr, 0.0, head_level_cmd, 110));
+                            let p = (0.48 * batt_boost).min(0.60);
+                            let (ml, mr) = if cx > 0.0 { (0.0, -p) } else { (-p, 0.0) };
+                            act.motors = Some((ml, mr, 0.0, head_level_cmd, 100));
                         } else {
                             let s = cx.signum();
-                            act.motors = Some((0.40 * s, -0.40 * s, 0.0, head_level_cmd, 130));
+                            let p = (0.44 * batt_boost).min(0.58);
+                            act.motors = Some((p * s, -p * s, 0.0, head_level_cmd, 140));
                         }
                     } else {
-                        act.motors = Some((0.0, 0.0, 0.0, head_level_cmd, 200));
+                        act.motors = Some((0.0, 0.0, 0.0, head_level_cmd, 220));
                     }
                 } else {
-                    // Only apply gentle odometry axis-centering S-curve when odometry yaw is
-                    // reasonably fresh (`|axis_err| <= 36 deg`). If odometry yaw has drifted
-                    // larger than 36 deg (e.g. after a rail bump), trust the live visual lock 100%
-                    // and drive straight at cx = 0.0 so stale odometry can never steer the charger
-                    // out of the camera FOV!
-                    let axis_weight = if self.retries == 0 && axis_err.abs() <= 0.63 {
-                        ((est_dist - 175.0) / 160.0).clamp(0.0, 1.0)
+                    // Closed-loop approach: if 3D pose is available, steer smoothly toward lateral=0;
+                    // otherwise fall back to gentle odometry axis-centering only when fresh (<= 36 deg).
+                    let cx_target = if let Some(p3) = fresh_pose_3d {
+                        ((p3.lateral_mm / 220.0) * 0.24).clamp(-0.22, 0.22)
                     } else {
-                        0.0
+                        let axis_weight = if self.retries == 0 && axis_err.abs() <= 0.63 {
+                            ((est_dist - 175.0) / 160.0).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        (axis_err * 0.95 * axis_weight).clamp(-0.26, 0.26)
                     };
-                    let cx_target = (axis_err * 0.95 * axis_weight).clamp(-0.26, 0.26);
                     let cx_err = cx - cx_target;
-                    let steer = (cx_err * 0.34).clamp(-0.14, 0.14);
-                    let near_pause = est_dist < 340.0 && (now_ms % 400) >= 200;
+                    let steer = (cx_err * 0.32).clamp(-0.13, 0.13);
+                    // Latency-safe step-advance when close (< 360mm): 180ms move + 540ms crisp look
+                    let near_pause = est_dist < 360.0 && (now_ms.saturating_sub(self.stage_since_ms) % 720) >= 180;
                     if near_pause {
                         act.motors = Some((0.0, 0.0, 0.0, head_level_cmd, 220));
                     } else {
-                        let base_fwd = 0.44;
+                        let base_fwd = (0.44 * batt_boost).min(0.56);
                         act.motors = Some((
-                            (base_fwd + steer).clamp(0.30, 0.58),
-                            (base_fwd - steer).clamp(0.30, 0.58),
+                            (base_fwd + steer).clamp(0.32, 0.62),
+                            (base_fwd - steer).clamp(0.32, 0.62),
                             0.0,
                             head_level_cmd,
-                            240,
+                            200,
                         ));
+                    }
+                }
+            }
+            DockStage::AlignCenterline => {
+                let elapsed = now_ms.saturating_sub(self.stage_since_ms);
+                let blocked_fwd = !self.align_turning_to_charger
+                    && telem.prox.filtered_range_mm().map_or(false, |d| d < 95);
+                if elapsed > 7500 || vis.visual_slip || blocked_fwd {
+                    // Abort centerline slide safely and re-acquire charger
+                    self.stage = DockStage::Searching;
+                    self.stage_since_ms = now_ms;
+                    let bear = (self.align_charger_xy.1 - pose.y_mm)
+                        .atan2(self.align_charger_xy.0 - pose.x_mm);
+                    let err = normalize_angle(bear - pose.yaw_rad);
+                    self.search_dir = if err.abs() > 0.12 { err.signum() } else { 1.0 };
+                    act.dock_stage = Some(self.stage.as_str());
+                    act.log = Some((
+                        "dock",
+                        if vis.visual_slip {
+                            "Centerline slide hit snag -> re-acquiring dock".to_string()
+                        } else {
+                            "Centerline slide complete/bounded -> re-acquiring dock".to_string()
+                        },
+                    ));
+                } else if !self.align_turning_to_charger {
+                    let dx = self.align_goal_xy.0 - pose.x_mm;
+                    let dy = self.align_goal_xy.1 - pose.y_mm;
+                    let dist = dx.hypot(dy);
+                    if dist < 34.0 {
+                        self.align_turning_to_charger = true;
+                        act.stop_motors = true;
+                    } else {
+                        let des_yaw = dy.atan2(dx);
+                        let err = normalize_angle(des_yaw - pose.yaw_rad);
+                        // If staging point is mostly behind us (< 180mm back), reverse cleanly!
+                        let rev_err = normalize_angle(des_yaw + std::f32::consts::PI - pose.yaw_rad);
+                        if dist < 200.0 && rev_err.abs() < 0.55 {
+                            let corr = (rev_err * 0.45).clamp(-0.10, 0.10);
+                            let spd = (0.42 * batt_boost).min(0.54);
+                            act.motors = Some((
+                                (-spd - corr).clamp(-0.60, -0.32),
+                                (-spd + corr).clamp(-0.60, -0.32),
+                                0.0,
+                                head_level_cmd,
+                                200,
+                            ));
+                        } else if err.abs() > 0.26 {
+                            let s = err.signum();
+                            let spd = (0.42 * batt_boost).min(0.56);
+                            act.motors = Some((-spd * s, spd * s, 0.0, head_level_cmd, 200));
+                        } else {
+                            let turn = (err * 0.55).clamp(-0.14, 0.14);
+                            let spd = (0.44 * batt_boost).min(0.56);
+                            act.motors = Some((
+                                (spd - turn).clamp(0.32, 0.62),
+                                (spd + turn).clamp(0.32, 0.62),
+                                0.0,
+                                head_level_cmd,
+                                200,
+                            ));
+                        }
+                    }
+                } else {
+                    // Turn straight back toward the charger backplate and enter Approaching cleanly!
+                    let des_yaw = (self.align_charger_xy.1 - pose.y_mm)
+                        .atan2(self.align_charger_xy.0 - pose.x_mm);
+                    let err = normalize_angle(des_yaw - pose.yaw_rad);
+                    if err.abs() < 0.16 {
+                        act.stop_motors = true;
+                        self.stage = DockStage::Searching;
+                        self.stage_since_ms = now_ms;
+                        self.search_dir = if err.abs() > 0.05 { err.signum() } else { 1.0 };
+                        act.dock_stage = Some(self.stage.as_str());
+                        act.log = Some((
+                            "dock",
+                            "Reached 3D centerline staging point -> re-locking charger straight-on".to_string(),
+                        ));
+                    } else {
+                        let s = err.signum();
+                        let spd = (0.42 * batt_boost).min(0.56);
+                        act.motors = Some((-spd * s, spd * s, 0.0, head_level_cmd, 200));
                     }
                 }
             }
@@ -687,25 +867,22 @@ impl DockingController {
                     act.dock_stage = Some(self.stage.as_str());
                     act.face = Some((Emotion::Docking, Some("REVERSING IN".to_string()), (0.0, 0.0)));
                 } else if timed_out {
-                    // Snagged against alcove furniture mid-spin: pull forward instead of reversing
-                    // blindly at the wrong angle!
                     self.retry_anchor_yaw = pose.yaw_rad;
                     self.stage = DockStage::RetryPullout;
                     self.stage_since_ms = now_ms;
                     act.dock_stage = Some(self.stage.as_str());
                     act.log = Some(("dock", "180° spin obstructed -> pulling clear to re-align".to_string()));
                 } else if err.abs() < 0.28 {
-                    // Fine pulsed trim above low-battery stiction so we land within 4.5° cleanly!
                     let s = err.signum();
                     if (now_ms % 200) < 100 {
-                        act.motors = Some((-0.42 * s, 0.42 * s, 0.0, 0.0, 180));
+                        let spd = (0.42 * batt_boost).min(0.56);
+                        act.motors = Some((-spd * s, spd * s, 0.0, 0.0, 180));
                     } else {
                         act.motors = Some((0.0, 0.0, 0.0, 0.0, 180));
                     }
                 } else {
                     let s = err.signum();
-                    // Enough torque to finish 180° briskly even on a 3.60-3.66V low battery!
-                    let spd = (0.42 + err.abs() * 0.05).clamp(0.42, 0.52);
+                    let spd = ((0.43 + err.abs() * 0.05) * batt_boost).clamp(0.43, 0.60);
                     act.motors = Some((-spd * s, spd * s, 0.0, 0.0, 220));
                 }
             }
@@ -725,7 +902,8 @@ impl DockingController {
                 let rail_snag = !partial_contact
                     && now_ms.saturating_sub(self.stage_since_ms) > 650
                     && (now_ms.saturating_sub(self.rev_progress_at_ms) > 950
-                        || telem.safety_trip == SafetyTrip::Stall);
+                        || telem.safety_trip == SafetyTrip::Stall
+                        || vis.visual_slip);
                 let timed_out = now_ms.saturating_sub(self.stage_since_ms) > 7500;
 
                 if rail_snag || timed_out {
@@ -742,10 +920,6 @@ impl DockingController {
                         act.face = Some((Emotion::Alert, Some("DOCK RETRY".to_string()), (0.0, 0.0)));
                         self.reset();
                     } else {
-                        // Capture the snag heading directly (immune to accumulated gyro yaw drift!)
-                        // and pick lateral shift direction: +1.0 curves RIGHT (-yaw -> -Y).
-                        // If the previous shift strictly reduced |axis_err| by >= 6 deg, keep
-                        // shifting in the SAME direction instead of blindly oscillating back!
                         self.retry_anchor_yaw = pose.yaw_rad;
                         let snag_yaw_err = normalize_angle(pose.yaw_rad - charger_pose.yaw_rad);
                         let abs_err = snag_yaw_err.abs();
@@ -764,6 +938,7 @@ impl DockingController {
                             }
                         }
                         self.last_attempt_axis_err = Some(abs_err);
+                        self.align_maneuvers = 0; // Fresh centerline budget on retry!
                         act.log = Some((
                             "dock",
                             format!(
@@ -778,13 +953,15 @@ impl DockingController {
                     }
                 } else if partial_contact {
                     let wig = if (now_ms / 160) % 2 == 0 { 1.0 } else { -1.0 };
-                    act.motors = Some((-0.37 + 0.06 * wig, -0.37 - 0.06 * wig, 0.0, 0.0, 200));
+                    let b = (0.39 * batt_boost).min(0.52);
+                    act.motors = Some((-b + 0.06 * wig, -b - 0.06 * wig, 0.0, 0.0, 200));
                 } else {
                     let yaw_err = normalize_angle(self.spin_target_yaw - pose.yaw_rad);
                     let yaw_corr = (yaw_err * 0.45).clamp(-0.10, 0.10);
+                    let base_rev = (0.46 * batt_boost).min(0.58);
                     act.motors = Some((
-                        (-0.45 - yaw_corr).clamp(-0.56, -0.33),
-                        (-0.45 + yaw_corr).clamp(-0.56, -0.33),
+                        (-base_rev - yaw_corr).clamp(-0.62, -0.34),
+                        (-base_rev + yaw_corr).clamp(-0.62, -0.34),
                         0.0,
                         0.0,
                         240,

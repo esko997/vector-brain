@@ -37,6 +37,18 @@ pub struct SimConfig {
     pub breadcrumbs: Vec<(f32, f32)>,
     /// Max simulated seconds before timeout
     pub max_sim_secs: f32,
+    /// Camera pipeline delay in 100ms ticks (2..3 = 200-300ms real JPEG capture+WiFi+decode lag!)
+    pub camera_delay_ticks: usize,
+    /// Simulated battery voltage (3.92 = healthy; 3.66 = low battery with ~0.78x torque sag!)
+    pub battery_volts: f32,
+    /// Higher static friction when one tread is stationary (dragging rubber tread on hardwood ~0.35)
+    pub one_wheel_stiction: f32,
+    /// Inject real Vector 2.0 VL53L0X lowered lift-bar crosstalk (38mm @ 1750 MCPS in open space)
+    pub tof_lift_crosstalk: bool,
+    /// Realistic tread slip on collisions: wheel encoders keep spinning (~65%) while body is pinned!
+    pub tread_slip_on_collision: bool,
+    /// Optional diagnostic tick trace printed to stdout
+    pub trace: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -87,7 +99,11 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
     let mut vis = VisionOverlay::default();
     let mut flashlight = FlashlightMode::Off;
     let mut charger_confirm: Option<(f32, u8)> = None;
+    let mut slip_detector = vision::VisualSlipDetector::default();
     let mut latest_fp = None;
+    // Camera pipeline latency queue: `(deliver_tick, rgb, gray, luma, cam_pitch)`
+    let mut cam_queue: VecDeque<(u64, Vec<u8>, Vec<u8>, f32, f32)> = VecDeque::new();
+    let mut last_omega_rad_s = 0.0f32;
 
     // Active motor command (left, right, lift, head, deadline_ms)
     let mut cmd = (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0u64);
@@ -135,13 +151,24 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
                 cliff_this_tick = true;
             }
 
-            // Differential-drive motion with realistic tread static-friction deadband (~0.27) + asymmetry!
-            let eff_l = if ml.abs() < 0.27 { 0.0 } else { ml };
-            let eff_r = if mr.abs() < 0.27 { 0.0 } else { mr };
+            // Differential-drive motion with realistic tread static-friction deadband (~0.27 dual-wheel,
+            // higher `one_wheel_stiction` when dragging one stationary tread on hardwood) + battery torque sag!
+            let batt_torque = if cfg.battery_volts < 3.72 {
+                (0.76 + (cfg.battery_volts - 3.60).max(0.0) * 1.8).clamp(0.72, 1.0)
+            } else {
+                1.0
+            };
+            let one_wheel_drag = (ml.abs() < 0.05) ^ (mr.abs() < 0.05);
+            let stic = if one_wheel_drag { cfg.one_wheel_stiction } else { 0.27 };
+            let eff_l = if ml.abs() * batt_torque < stic { 0.0 } else { ml * batt_torque };
+            let eff_r = if mr.abs() * batt_torque < stic { 0.0 } else { mr * batt_torque };
             let vl = eff_l * MAX_WHEEL_MM_S * cfg.left_wheel_scale;
             let vr = eff_r * MAX_WHEEL_MM_S * cfg.right_wheel_scale;
-            let v_lin = 0.5 * (vl + vr);
-            let omega = (vr - vl) / WHEELBASE_MM;
+            // Shag rug / slip zone attenuates true body motion while wheel encoders keep spinning!
+            let slip = world.slip_factor(true_x, true_y);
+            let traction = 1.0 - slip;
+            let v_lin = 0.5 * (vl + vr) * traction;
+            let omega = ((vr - vl) / WHEELBASE_MM) * (1.0 - slip * 0.65);
             let nx = true_x + v_lin * dt * (true_yaw + 0.5 * omega * dt).cos();
             let ny = true_y + v_lin * dt * (true_yaw + 0.5 * omega * dt).sin();
             let nyaw = normalize_angle(true_yaw + omega * dt);
@@ -152,14 +179,22 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
                 true_yaw = nyaw;
                 enc_l += (vl * dt) / WHEEL_MM_PER_TICK;
                 enc_r += (vr * dt) / WHEEL_MM_PER_TICK;
+                last_omega_rad_s = omega;
                 last_yaw_dps = omega.to_degrees() + cfg.gyro_bias_dps + rng.signed() * 0.4;
             } else {
-                // Blocked by wall / table leg / dock side rail! Allow pure rotation if not penetrating
+                // Blocked by wall / table leg / dock side rail! Allow pure rotation if not penetrating.
                 if !world.collides(true_x, true_y, nyaw) {
                     true_yaw = nyaw;
+                    last_omega_rad_s = omega;
                     last_yaw_dps = omega.to_degrees() + cfg.gyro_bias_dps;
                 } else {
+                    last_omega_rad_s = 0.0;
                     last_yaw_dps = cfg.gyro_bias_dps;
+                }
+                // Realistic hardwood tread-slip: encoders keep advancing (~65%) while hooked on a leg/rail!
+                if cfg.tread_slip_on_collision {
+                    enc_l += (vl * 0.65 * dt) / WHEEL_MM_PER_TICK;
+                    enc_r += (vr * 0.65 * dt) / WHEEL_MM_PER_TICK;
                 }
                 if ml.abs().max(mr.abs()) > 0.15 {
                     collided_this_tick = true;
@@ -187,10 +222,15 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
         };
 
         let (tof_raw, _, _) = world.raycast(true_x, true_y, true_yaw);
-        let tof_mm = (tof_raw + rng.signed() * 6.0).clamp(25.0, 1200.0) as u16;
+        let (tof_mm, tof_signal_mcps) = if cfg.tof_lift_crosstalk && lift < 0.25 && tof_raw > 1150.0 {
+            // Real Vector 2.0 VL53L0X lowered lift-bar crosstalk: 38mm @ ~1750 milli-MCPS!
+            (38u16, 1750u16)
+        } else {
+            ((tof_raw + rng.signed() * 6.0).clamp(25.0, 1200.0) as u16, 4200u16)
+        };
 
-        // Render synthetic camera @ 5 Hz (every 2 ticks) — exact same rate as real Vector!
-        // Real Vector 2.0 BMI160 is mounted +0.20 rad tilted relative to camera optical axis.
+        // Capture synthetic camera @ 5 Hz (every 2 ticks) into a latency ring buffer so frames
+        // arrive `camera_delay_ticks` (200-300ms) late — matching real Vector JPEG+WiFi+decode lag!
         let cam_pitch = head_pitch - 0.20;
         let mut cam_luma = world.ambient_luma;
         if tick % 2 == 0 {
@@ -201,16 +241,22 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
                 true_yaw,
                 cam_pitch,
                 lift,
+                last_omega_rad_s,
                 flashlight,
                 &mut rng,
             );
+            cam_queue.push_back((tick + cfg.camera_delay_ticks as u64, rgb, gray, luma, cam_pitch));
+        }
+
+        if cam_queue.front().map_or(false, |f| f.0 <= tick) {
+            let (_, rgb, gray, luma, frame_pitch) = cam_queue.pop_front().unwrap();
             cam_luma = luma;
             let vres = vision::analyze_rgb_gray(
                 &rgb,
                 &gray,
                 SIM_W,
                 SIM_H,
-                cam_pitch,
+                frame_pitch,
                 &map.charger_keyframes,
             );
             let dark_noisy = cam_luma < 10.0 && flashlight == FlashlightMode::Off;
@@ -231,10 +277,22 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
                 streak >= 2
             };
 
+            let wheels_active = cmd.0.abs() + cmd.1.abs() >= 0.45 && now_ms <= cmd.4;
+            let visual_slip = slip_detector.update(
+                now_ms,
+                &vres.flow_thumb,
+                cam_luma,
+                [enc_l.round() as i32, -(enc_r.round() as i32)],
+                wheels_active && !on_charger,
+            );
+
             vis.charger_detected = confirmed;
+            vis.charger_glimpse = vres.charger_detected && !dark_noisy;
             vis.charger_cx_norm = if confirmed { vres.charger_cx_norm } else { 0.0 };
             vis.charger_size_norm = if confirmed { vres.charger_size_norm } else { 0.0 };
             vis.charger_dist_mm = if confirmed { vres.charger_dist_mm } else { 0.0 };
+            vis.charger_pose_3d = if confirmed { vres.charger_pose_3d } else { None };
+            vis.visual_slip = visual_slip;
             vis.charger_source = if confirmed {
                 vres.charger_source.to_string()
             } else {
@@ -267,7 +325,7 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
                 MotorEncoder { pos: (head_pitch * 500.0) as i32, delta: 0, timestamp: now_ms as u32 },
             ],
             cliffs: if cliff_this_tick { [35, 35, 500, 500] } else { [550, 550, 550, 550] },
-            battery_volts: 3.92,
+            battery_volts: cfg.battery_volts,
             charger_volts,
             on_charger,
             battery_flags: 0,
@@ -278,7 +336,7 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
             prox: ProxSample {
                 raw_range_mm: tof_mm,
                 sigma_mm: 2,
-                signal_rate_mcps: 4200,
+                signal_rate_mcps: tof_signal_mcps,
                 ambient: 1000,
                 spad_count: 1280,
             },
@@ -352,6 +410,27 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
             }
         };
 
+        if cfg.trace && (tick % 5 == 0 || act.log.is_some()) {
+            println!(
+                "t={:4.1}s mode={:?} stg={} pos=({:.0},{:.0}) yaw={:+.0}deg det={} gl={} src={} cx={:+.2} d={:.0} p3={} slip={} cmd=({:+.2},{:+.2}) log={:?}",
+                now_ms as f32 / 1000.0,
+                mode,
+                final_stage,
+                true_x,
+                true_y,
+                true_yaw.to_degrees(),
+                vis.charger_detected,
+                vis.charger_glimpse,
+                vis.charger_source,
+                vis.charger_cx_norm,
+                vis.charger_dist_mm,
+                vis.charger_pose_3d.map(|p| format!("({:.0},{:+.0})", p.forward_mm, p.lateral_mm)).unwrap_or_else(|| "-".into()),
+                vis.visual_slip,
+                cmd.0,
+                cmd.1,
+                act.log.as_ref().map(|l| l.1.as_str()).unwrap_or("")
+            );
+        }
         if let Some((_, msg)) = act.log {
             last_log = msg;
         }

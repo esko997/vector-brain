@@ -81,9 +81,23 @@ pub fn detect_with_global_cnn(
     w: usize,
     h: usize,
 ) -> Option<(bool, f32, f32, f32)> {
+    let (hit, cx, sz, dist, _, _, _) =
+        detect_box_with_global_cnn(rgb, raw_gray, enh_gray, w, h)?;
+    Some((hit, cx, sz, dist))
+}
+
+/// Run the globally loaded `ChargerCnn`, returning `(hit, cx_norm, size_norm, dist_mm, x0, y0, s)`
+/// so downstream 4-corner 3D pose refinement can extract exact sub-pixel corners inside the crop.
+pub fn detect_box_with_global_cnn(
+    rgb: &[u8],
+    raw_gray: &[u8],
+    enh_gray: &[u8],
+    w: usize,
+    h: usize,
+) -> Option<(bool, f32, f32, f32, usize, usize, usize)> {
     let guard = GLOBAL_CNN.read().ok()?;
     let model = guard.as_ref()?;
-    Some(model.detect_in_frame(rgb, raw_gray, enh_gray, w, h))
+    Some(model.detect_box_in_frame(rgb, raw_gray, enh_gray, w, h))
 }
 
 /// Build an integral image `(w+1) x (h+1)` over a grayscale slice for O(1) area-averaged patch crops.
@@ -304,11 +318,24 @@ impl ChargerCnn {
         w: usize,
         h: usize,
     ) -> (bool, f32, f32, f32) {
-        let Some((prob, rx0, _ry0, rs)) = self.find_best_box(rgb, raw_gray, enh_gray, w, h) else {
-            return (false, 0.0, 0.0, 0.0);
+        let (hit, cx, sz, dist, _, _, _) =
+            self.detect_box_in_frame(rgb, raw_gray, enh_gray, w, h);
+        (hit, cx, sz, dist)
+    }
+
+    pub fn detect_box_in_frame(
+        &self,
+        rgb: &[u8],
+        raw_gray: &[u8],
+        enh_gray: &[u8],
+        w: usize,
+        h: usize,
+    ) -> (bool, f32, f32, f32, usize, usize, usize) {
+        let Some((prob, rx0, ry0, rs)) = self.find_best_box(rgb, raw_gray, enh_gray, w, h) else {
+            return (false, 0.0, 0.0, 0.0, 0, 0, 0);
         };
         if prob < self.threshold {
-            return (false, 0.0, 0.0, 0.0);
+            return (false, 0.0, 0.0, 0.0, 0, 0, 0);
         }
         let focal_px = (w as f32 * 0.5) / (CAM_HFOV_RAD * 0.5).tan();
         let cx_norm = ((rx0 as f32 + rs as f32 * 0.5) / w as f32) * 2.0 - 1.0;
@@ -316,7 +343,7 @@ impl ChargerCnn {
         // Calibrated directly against real VL53L0X ToF captures on Vector 2.0:
         // rs=28px @ 358mm and rs=95px @ 110mm -> outer plaque crop corresponds to ~86mm physical width.
         let dist_mm = ((86.0 * focal_px) / rs as f32).clamp(75.0, 1400.0);
-        (true, cx_norm, size_norm, dist_mm)
+        (true, cx_norm, size_norm, dist_mm, rx0, ry0, rs)
     }
 
     /// Find the highest-probability valid candidate box `(prob, x0, y0, s)` in a frame

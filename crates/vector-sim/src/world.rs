@@ -131,10 +131,29 @@ impl ChargerDock {
 }
 
 #[derive(Debug, Clone)]
+pub struct SlipZone {
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
+    /// Fraction of wheel velocity lost to tread slip (0.82 = encoders advance while body crawls 18%!)
+    pub slip_frac: f32,
+    #[allow(dead_code)]
+    pub label: &'static str,
+}
+
+impl SlipZone {
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        x >= self.x0 && x <= self.x1 && y >= self.y0 && y <= self.y1
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct World {
     pub name: &'static str,
     pub obstacles: Vec<RectObstacle>,
     pub cliffs: Vec<CliffRect>,
+    pub slip_zones: Vec<SlipZone>,
     pub dock: ChargerDock,
     /// Ambient room luminance [0..140] (3.0 = pitch dark night room, 85.0 = normal indoor lighting)
     pub ambient_luma: f32,
@@ -173,6 +192,7 @@ impl World {
             name: if ambient_luma < 12.0 { "dark_living_room" } else { "living_room" },
             obstacles: obs,
             cliffs: Vec::new(),
+            slip_zones: Vec::new(),
             dock,
             ambient_luma,
         }
@@ -207,6 +227,50 @@ impl World {
         w
     }
 
+    /// Realistic living-room dock alcove with a solid wicker basket on +Y, an OPEN 4-legged end
+    /// table on -Y (Vector can accidentally drive UNDER the table and snag on the front-right leg!),
+    /// and a shaggy white rug slip-trap out in the living room.
+    pub fn alcove_4leg_table(ambient_luma: f32) -> Self {
+        let mut w = Self::living_room(ambient_luma);
+        w.name = "alcove_4leg_table";
+        // Solid wicker basket on +Y (left when facing out of dock)
+        w.obstacles.push(RectObstacle::new(-72.0, 175.0, 430.0, 740.0, [168, 150, 120], "alcove_left_basket"));
+        // 4 discrete 44x44mm black end-table legs on -Y (open space underneath!)
+        for &(lx, ly) in &[
+            (25.0, -180.0),
+            (410.0, -180.0),
+            (25.0, -620.0),
+            (410.0, -620.0),
+        ] {
+            w.obstacles.push(RectObstacle::new(
+                lx - 22.0,
+                ly - 22.0,
+                lx + 22.0,
+                ly + 22.0,
+                [26, 26, 30],
+                "alcove_table_leg",
+            ));
+        }
+        // Shaggy white living-room rug slip zone
+        w.slip_zones.push(SlipZone {
+            x0: 880.0,
+            y0: 320.0,
+            x1: 2150.0,
+            y1: 1180.0,
+            slip_frac: 0.84,
+            label: "shag_rug",
+        });
+        w
+    }
+
+    pub fn slip_factor(&self, x: f32, y: f32) -> f32 {
+        self.slip_zones
+            .iter()
+            .filter(|z| z.contains(x, y))
+            .map(|z| z.slip_frac)
+            .fold(0.0f32, f32::max)
+    }
+
     /// Check collision of a circular robot chassis (radius `r_mm`) against all solid obstacles.
     /// Inside the charger slot (aligned with `|y| <= 24`, facing outward), uses slightly tighter
     /// lateral clearance to model Vector's 56mm body sliding cleanly between the 76mm dock rails.
@@ -231,7 +295,9 @@ impl World {
         false
     }
 
-    /// Cast a 2D ray from `(ox, oy)` along `angle_rad`. Returns `(dist_mm, color, label)`.
+    /// Cast a 2D eye-height (38mm) camera/ToF ray from `(ox, oy)` along `angle_rad`.
+    /// Low floor-level dock side rails (~12mm tall) block Vector's treads in `collides()`
+    /// but do NOT obstruct the 38mm-high camera or VL53L0X ToF view of the charger backplate!
     pub fn raycast(&self, ox: f32, oy: f32, angle_rad: f32) -> (f32, [u8; 3], &'static str) {
         let dx = angle_rad.cos();
         let dy = angle_rad.sin();
@@ -239,6 +305,9 @@ impl World {
         let mut best_col = [90u8, 86, 80];
         let mut best_lbl = "far";
         for o in &self.obstacles {
+            if o.label.starts_with("dock_rail") {
+                continue;
+            }
             if let Some(t) = o.ray_hit(ox, oy, dx, dy) {
                 if t > 8.0 && t < best_d {
                     best_d = t;

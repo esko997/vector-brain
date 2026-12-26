@@ -96,6 +96,8 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
     // Stationary multi-frame burst stacker ("Night Sight") for dark-room SNR boost
     let frame_stacker = Arc::new(std::sync::Mutex::new(vision::FrameStacker::default()));
     let mut last_stack_enc: Option<[i32; 4]> = None;
+    // Multi-signal optical-flow wheel-slip detector (catches table-leg/rug snags in < 1s!)
+    let mut slip_detector = vision::VisualSlipDetector::default();
     // 2-frame temporal confirmation for native_chevron to kill 1-frame flicker false positives
     let mut charger_confirm: Option<(f32, u8)> = None;
 
@@ -259,11 +261,35 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                         streak >= 2
                     };
 
+                    let active_drive_mode = matches!(
+                        *state.mode.read().await,
+                        AutonomyMode::CuriousRoam
+                            | AutonomyMode::ReturningHome
+                            | AutonomyMode::VisualDocking
+                            | AutonomyMode::Navigating
+                    );
+                    let visual_slip = slip_detector.update(
+                        ts,
+                        &vres.flow_thumb,
+                        telem.cam_luma,
+                        [telem.encoders[0].pos, telem.encoders[1].pos],
+                        active_drive_mode && !telem.on_charger,
+                    );
+                    let center_floor_mm = if telem.cam_luma >= 20.0 {
+                        vision::center_floor_blocked_mm(&vres.obstacle_rays_mm, 240.0)
+                    } else {
+                        None
+                    };
+
                     let mut vis = state.vision.write().await;
                     vis.charger_detected = confirmed_charger;
+                    vis.charger_glimpse = vres.charger_detected && !dark_noisy;
                     vis.charger_cx_norm = if confirmed_charger { vres.charger_cx_norm } else { 0.0 };
                     vis.charger_size_norm = if confirmed_charger { vres.charger_size_norm } else { 0.0 };
                     vis.charger_dist_mm = if confirmed_charger { vres.charger_dist_mm } else { 0.0 };
+                    vis.charger_pose_3d = if confirmed_charger { vres.charger_pose_3d } else { None };
+                    vis.visual_slip = visual_slip;
+                    vis.center_floor_blocked_mm = center_floor_mm;
                     vis.charger_source = if confirmed_charger {
                         vres.charger_source.to_string()
                     } else {
@@ -320,6 +346,7 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
             vision_stale_marked = true;
             let mut vis = state.vision.write().await;
             vis.charger_detected = false;
+            vis.charger_pose_3d = None;
             vis.charger_source = "none".to_string();
         }
 
@@ -761,8 +788,13 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                 }
 
                 let filtered_prox = telem.prox.filtered_range_mm();
-                let too_close = filtered_prox.map_or(false, |d| d < 155);
-                let cliff_or_stall = matches!(telem.safety_trip, SafetyTrip::Cliff | SafetyTrip::Stall);
+                let (visual_slip_now, center_floor_blocked) = {
+                    let v = state.vision.read().await;
+                    (v.visual_slip && vision_fresh, v.center_floor_blocked_mm.is_some() && vision_fresh)
+                };
+                let too_close = filtered_prox.map_or(false, |d| d < 155) || center_floor_blocked;
+                let cliff_or_stall = matches!(telem.safety_trip, SafetyTrip::Cliff | SafetyTrip::Stall)
+                    || visual_slip_now;
 
                 let now = Instant::now();
                 let pose = state.map.read().await.pose;
@@ -812,8 +844,13 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
 
                 if (too_close || cliff_or_stall || near_keepout) && roam_sub == RoamSubState::Explore {
                     // Explicit 0,0 stop pulse unlatches any wheel-stall timer before reversing/pivoting
-                    if telem.safety_trip == SafetyTrip::Stall {
+                    if telem.safety_trip == SafetyTrip::Stall || visual_slip_now {
                         stop_motors(&state).await;
+                    }
+                    if visual_slip_now {
+                        slip_detector.reset();
+                        state.map.write().await.record_hazard("snag", 60.0, 145.0, now_ms());
+                        state.log("safety", "Optical-flow wheel slip detected (leg/rug snag) -> backing clear").await;
                     }
                     corridor_yaw = None;
                     roam_sub = RoamSubState::BackAway;

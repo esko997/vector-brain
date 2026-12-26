@@ -127,6 +127,14 @@ pub struct VisionOverlay {
     #[serde(default)]
     pub charger_dist_mm: f32,
     pub charger_source: String,
+    #[serde(default)]
+    pub charger_pose_3d: Option<crate::charger_pose::ChargerPose3D>,
+    #[serde(default)]
+    pub charger_glimpse: bool,
+    #[serde(default)]
+    pub visual_slip: bool,
+    #[serde(default)]
+    pub center_floor_blocked_mm: Option<f32>,
     pub detected_tags: Vec<DetectedTagUi>,
     pub visual_reloc_kf: Option<u32>,
     pub visual_reloc_score: f32,

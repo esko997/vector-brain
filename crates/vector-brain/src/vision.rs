@@ -192,11 +192,203 @@ pub struct VisionResult {
     pub charger_size_norm: f32,
     pub charger_dist_mm: f32,
     pub charger_source: &'static str,
+    /// Drift-free 4-corner 3D pose of Vector relative to the charger backplate's own coordinate frame.
+    pub charger_pose_3d: Option<crate::charger_pose::ChargerPose3D>,
     pub tags: Vec<DetectedTag>,
     pub fingerprint: VisualFingerprint,
     /// 16-column wide-FOV monocular floor-obstacle range estimates (mm, measured along each column's
     /// bearing, not forward depth) across [-HFOV/2..+HFOV/2]
     pub obstacle_rays_mm: [Option<f32>; 16],
+    /// Compact 40x30 downsampled grayscale thumbnail for `< 0.05 ms` optical-flow wheel-slip detection.
+    pub flow_thumb: [u8; 40 * 30],
+}
+
+/// Lightweight 40x30 optical-flow & scene-motion tracker for detecting silent wheel slip
+/// (e.g. a rubber tread hooked on a black table leg or spinning on a shaggy rug while encoders
+/// still increment!).
+#[derive(Debug, Clone, Default)]
+pub struct OpticalFlowTracker {
+    prev: Option<[u8; 40 * 30]>,
+}
+
+impl OpticalFlowTracker {
+    /// Extract a 40x30 area-averaged grayscale thumbnail from a `w x h` gray image.
+    pub fn extract_thumb(gray: &[u8], w: usize, h: usize) -> [u8; 40 * 30] {
+        let mut out = [0u8; 40 * 30];
+        if w < 40 || h < 30 || gray.len() < w * h {
+            return out;
+        }
+        for ty in 0..30 {
+            let y0 = (ty * h) / 30;
+            let y1 = (((ty + 1) * h) / 30).max(y0 + 1).min(h);
+            for tx in 0..40 {
+                let x0 = (tx * w) / 40;
+                let x1 = (((tx + 1) * w) / 40).max(x0 + 1).min(w);
+                let mut s = 0u32;
+                let mut n = 0u32;
+                for y in y0..y1 {
+                    let row = y * w;
+                    for x in x0..x1 {
+                        s += gray[row + x] as u32;
+                        n += 1;
+                    }
+                }
+                out[ty * 40 + tx] = (s / n.max(1)) as u8;
+            }
+        }
+        out
+    }
+
+    /// Update with the latest 40x30 thumbnail. Returns `(mean_abs_diff, best_dx_cells)` where
+    /// low `mean_abs_diff` (`< 3.5`) during active wheel commands indicates physical wheel slip!
+    pub fn update(&mut self, thumb: &[u8; 40 * 30]) -> Option<(f32, i32)> {
+        let prev = match self.prev {
+            Some(p) => p,
+            None => {
+                self.prev = Some(*thumb);
+                return None;
+            }
+        };
+        self.prev = Some(*thumb);
+
+        // Zero-shift scene difference across the central 36x24 region
+        let mut diff_sum = 0u32;
+        let mut cnt = 0u32;
+        for y in 3..27 {
+            let row = y * 40;
+            for x in 2..38 {
+                diff_sum += (thumb[row + x] as i32 - prev[row + x] as i32).unsigned_abs();
+                cnt += 1;
+            }
+        }
+        let zero_diff = diff_sum as f32 / cnt.max(1) as f32;
+
+        // Coarse horizontal shift search dx in [-5..=5] cells (~±14 deg/frame)
+        let mut best_dx = 0i32;
+        let mut best_sad = u32::MAX;
+        for dx in -5i32..=5 {
+            let mut sad = 0u32;
+            for y in 4..26 {
+                let row = y * 40;
+                for x in 5..35 {
+                    let px = (x as i32 + dx) as usize;
+                    sad += (thumb[row + x] as i32 - prev[row + px] as i32).unsigned_abs();
+                }
+            }
+            if sad < best_sad {
+                best_sad = sad;
+                best_dx = dx;
+            }
+        }
+        Some((zero_diff, best_dx))
+    }
+
+    pub fn reset(&mut self) {
+        self.prev = None;
+    }
+}
+
+/// Multi-signal wheel-slip / snag detector shared by live `autonomy.rs` and `vector-sim`:
+/// flags `slipping = true` in `< 1 s` when wheels are actively commanded AND encoders keep
+/// advancing (`>= 12` ticks) yet optical flow across the 40x30 camera thumbnail stays frozen
+/// (`mean_abs_diff < 3.4` in lit scenes `cam_luma >= 14`), catching smooth-hardwood table-leg
+/// snags, dock-rail hangs, and shaggy-rug spinouts that bypass hardware motor stall!
+#[derive(Debug, Default)]
+pub struct VisualSlipDetector {
+    flow: OpticalFlowTracker,
+    slip_since_ms: Option<u64>,
+    anchor_enc: Option<[i32; 2]>,
+    pub last_flow_diff: f32,
+    pub slipping: bool,
+}
+
+impl VisualSlipDetector {
+    pub fn reset(&mut self) {
+        self.flow.reset();
+        self.slip_since_ms = None;
+        self.anchor_enc = None;
+        self.last_flow_diff = 0.0;
+        self.slipping = false;
+    }
+
+    pub fn update(
+        &mut self,
+        now_ms: u64,
+        thumb: &[u8; 40 * 30],
+        cam_luma: f32,
+        encoders: [i32; 2],
+        wheels_commanded: bool,
+    ) -> bool {
+        let diff = match self.flow.update(thumb) {
+            Some((d, _)) => d,
+            None => {
+                self.slipping = false;
+                return false;
+            }
+        };
+        self.last_flow_diff = diff;
+
+        // Compute spatial edge energy of the 40x30 scene: flat untextured walls/floors have
+        // tiny optical flow even while moving normally, so require real visual structure (>= 7.5)
+        // before declaring the camera "frozen" due to wheel slip!
+        let mut edge_sum = 0u32;
+        let mut edge_n = 0u32;
+        for y in 3..27 {
+            let row = y * 40;
+            for x in 2..38 {
+                let v = thumb[row + x] as i32;
+                let vx = thumb[row + x - 1] as i32;
+                let vy = thumb[row - 40 + x] as i32;
+                edge_sum += (v - vx).unsigned_abs() + (v - vy).unsigned_abs();
+                edge_n += 1;
+            }
+        }
+        let edge_energy = edge_sum as f32 / edge_n.max(1) as f32;
+
+        // Never false-trip in pitch darkness, on flat untextured views, or while stationary
+        if !wheels_commanded || cam_luma < 14.0 || edge_energy < 7.5 {
+            self.slip_since_ms = None;
+            self.anchor_enc = None;
+            self.slipping = false;
+            return false;
+        }
+
+        if diff >= 1.35 {
+            // Healthy real scene motion -> reset slip timer
+            self.slip_since_ms = None;
+            self.anchor_enc = Some(encoders);
+            self.slipping = false;
+            return false;
+        }
+
+        let since = *self.slip_since_ms.get_or_insert(now_ms);
+        let anchor = *self.anchor_enc.get_or_insert(encoders);
+        let enc_delta = (encoders[0] - anchor[0]).abs() + (encoders[1] - anchor[1]).abs();
+        self.slipping = enc_delta >= 18 && now_ms.saturating_sub(since) >= 1200;
+        self.slipping
+    }
+}
+
+/// Returns the closest center-cone floor obstacle distance (mm) when `>= 3` of the 6 center
+/// columns (`5..11`) detect an obstacle/rug closer than `max_mm`, rejecting single-column glare.
+pub fn center_floor_blocked_mm(rays: &[Option<f32>; 16], max_mm: f32) -> Option<f32> {
+    let mut hits = 0usize;
+    let mut best = f32::INFINITY;
+    for r in &rays[5..11] {
+        if let Some(d) = *r {
+            if d < max_mm {
+                hits += 1;
+                if d < best {
+                    best = d;
+                }
+            }
+        }
+    }
+    if hits >= 3 && best.is_finite() {
+        Some(best)
+    } else {
+        None
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -397,7 +589,8 @@ pub fn analyze_rgb_gray(
     charger_templates: &[VisualFingerprint],
 ) -> VisionResult {
     let fingerprint = VisualFingerprint::extract(rgb, w, h, gray);
-    let obstacle_rays_mm = scan_floor_obstacles(gray, w, h, head_pitch_rad);
+    let flow_thumb = OpticalFlowTracker::extract_thumb(gray, w, h);
+    let obstacle_rays_mm = scan_floor_obstacles_rgb(rgb, gray, w, h, head_pitch_rad);
     let tags = detect_apriltags(gray, w, h);
 
     // Priority 1: Optional Tag 0 if user placed one by the charger
@@ -408,61 +601,99 @@ pub fn analyze_rgb_gray(
             charger_size_norm: t0.width_norm,
             charger_dist_mm: t0.dist_mm,
             charger_source: "apriltag",
+            charger_pose_3d: None,
             tags,
             fingerprint,
             obstacle_rays_mm,
+            flow_thumb,
         };
     }
 
     // Priority 2: Tiny Pure-Rust CNN Charger Detector (when `<data_dir>/charger_cnn.json` is loaded)
     // trained on real Vector 2.0 charger icons + hard-mined indoor negatives!
     let enhanced_gray = enhance_low_light_curve(gray, w, h);
-    if let Some((cnn_hit, cnn_cx, cnn_sz, cnn_dist)) =
-        crate::charger_cnn::detect_with_global_cnn(rgb, gray, &enhanced_gray, w, h)
+    if let Some((cnn_hit, cnn_cx, cnn_sz, cnn_dist, bx0, by0, bs)) =
+        crate::charger_cnn::detect_box_with_global_cnn(rgb, gray, &enhanced_gray, w, h)
     {
         if cnn_hit {
+            let pose_3d = crate::charger_pose::estimate_charger_pose_3d(
+                &enhanced_gray,
+                w,
+                h,
+                bx0,
+                by0,
+                bs,
+                head_pitch_rad,
+            );
+            let best_dist = pose_3d.map_or(cnn_dist, |p| p.dist_mm);
             return VisionResult {
                 charger_detected: true,
                 charger_cx_norm: cnn_cx,
                 charger_size_norm: cnn_sz,
-                charger_dist_mm: cnn_dist,
+                charger_dist_mm: best_dist,
                 charger_source: "charger_cnn",
+                charger_pose_3d: pose_3d,
                 tags,
                 fingerprint,
                 obstacle_rays_mm,
+                flow_thumb,
             };
         }
     } else {
         // Priority 2A (when no CNN model is loaded): Multi-scale Normalized Cross-Correlation (NCC)
         // matched filter on Zero-DCE enhanced grayscale (~4x higher SNR than blob flood-fill in shadows).
-        let (ncc_hit, ncc_cx, ncc_sz, ncc_dist) =
+        let (ncc_hit, ncc_cx, ncc_sz, ncc_dist, nx0, ny0, ns) =
             detect_charger_ncc(rgb, gray, &enhanced_gray, w, h);
         if ncc_hit {
+            let pose_3d = crate::charger_pose::estimate_charger_pose_3d(
+                &enhanced_gray,
+                w,
+                h,
+                nx0,
+                ny0,
+                ns,
+                head_pitch_rad,
+            );
+            let best_dist = pose_3d.map_or(ncc_dist, |p| p.dist_mm);
             return VisionResult {
                 charger_detected: true,
                 charger_cx_norm: ncc_cx,
                 charger_size_norm: ncc_sz,
-                charger_dist_mm: ncc_dist,
+                charger_dist_mm: best_dist,
                 charger_source: "native_chevron",
+                charger_pose_3d: pose_3d,
                 tags,
                 fingerprint,
                 obstacle_rays_mm,
+                flow_thumb,
             };
         }
 
         // Priority 2B: Fallback bright-island detector on raw (unboosted) gray for very distant bright icons
-        let (native_hit, native_cx, native_sz, native_dist) =
+        let (native_hit, native_cx, native_sz, native_dist, bx0, by0, bs) =
             detect_native_charger_marker(rgb, gray, w, h);
         if native_hit {
+            let pose_3d = crate::charger_pose::estimate_charger_pose_3d(
+                &enhanced_gray,
+                w,
+                h,
+                bx0,
+                by0,
+                bs,
+                head_pitch_rad,
+            );
+            let best_dist = pose_3d.map_or(native_dist, |p| p.dist_mm);
             return VisionResult {
                 charger_detected: true,
                 charger_cx_norm: native_cx,
                 charger_size_norm: native_sz,
-                charger_dist_mm: native_dist,
+                charger_dist_mm: best_dist,
                 charger_source: "native_chevron",
+                charger_pose_3d: pose_3d,
                 tags,
                 fingerprint,
                 obstacle_rays_mm,
+                flow_thumb,
             };
         }
 
@@ -485,9 +716,11 @@ pub fn analyze_rgb_gray(
                 charger_size_norm: 0.22,
                 charger_dist_mm: 260.0,
                 charger_source: "visual_memory",
+                charger_pose_3d: None,
                 tags,
                 fingerprint,
                 obstacle_rays_mm,
+                flow_thumb,
             };
         }
     }
@@ -498,9 +731,11 @@ pub fn analyze_rgb_gray(
         charger_size_norm: 0.0,
         charger_dist_mm: 0.0,
         charger_source: "none",
+        charger_pose_3d: None,
         tags,
         fingerprint,
         obstacle_rays_mm,
+        flow_thumb,
     }
 }
 
@@ -539,7 +774,22 @@ pub fn scan_floor_obstacles(
     h: usize,
     head_pitch_rad: f32,
 ) -> [Option<f32>; 16] {
+    scan_floor_obstacles_rgb(&[], gray, w, h, head_pitch_rad)
+}
+
+/// Color + texture floor traversability scanner across 16 wide-FOV columns:
+/// detects solid vertical obstacles (black table legs, walls, baseboards) AND soft floor
+/// transitions (thick white shaggy rugs vs warm brown hardwood via `(R-B, G-B)` chroma + texture
+/// departure from the near-bottom floor reference).
+pub fn scan_floor_obstacles_rgb(
+    rgb: &[u8],
+    gray: &[u8],
+    w: usize,
+    h: usize,
+    head_pitch_rad: f32,
+) -> [Option<f32>; 16] {
     let mut rays = [None; 16];
+    let has_rgb = rgb.len() >= w * h * 3;
     // Horizon row in image based on head pitch (+pitch = looking up -> horizon drops lower)
     let cy = h as f32 * 0.5;
     let fy = (h as f32 * 0.5) / (CAM_VFOV_RAD * 0.5).tan();
@@ -549,21 +799,30 @@ pub fn scan_floor_obstacles(
     let floor_y0 = (h * 84) / 100;
     let floor_y1 = (h * 94) / 100;
     let mut global_floor_sum = 0u32;
+    let mut global_r_b_sum = 0i64;
     let mut global_floor_n = 0u32;
     for y in floor_y0..floor_y1 {
         for x in (w / 6)..((w * 5) / 6) {
-            global_floor_sum += gray[y * w + x] as u32;
+            let idx = y * w + x;
+            global_floor_sum += gray[idx] as u32;
+            if has_rgb {
+                let ri = idx * 3;
+                global_r_b_sum += (rgb[ri] as i64) - (rgb[ri + 2] as i64);
+            }
             global_floor_n += 1;
         }
     }
     let floor_mean = global_floor_sum as f32 / global_floor_n.max(1) as f32;
+    let floor_r_b = global_r_b_sum as f32 / global_floor_n.max(1) as f32;
 
     let col_w = w / 16;
     for col in 0..16 {
         let x0 = col * col_w + 2;
         let x1 = ((col + 1) * col_w).saturating_sub(2).max(x0 + 1).min(w);
 
-        // Compute column-local floor baseline near bottom
+        // Compute column-local floor baseline near bottom, capped by the global floor mean and
+        // 115 luma so bright specular window reflections on polished hardwood at the bottom of the
+        // frame NEVER inflate the baseline and cause normal brown wood above to look "dark"!
         let mut csum = 0u32;
         let mut cn = 0u32;
         for y in floor_y0..floor_y1 {
@@ -572,34 +831,65 @@ pub fn scan_floor_obstacles(
                 cn += 1;
             }
         }
-        let col_floor = 0.6 * (csum as f32 / cn.max(1) as f32) + 0.4 * floor_mean;
+        let col_floor = (csum as f32 / cn.max(1) as f32).min(floor_mean).min(115.0);
 
-        // Walk upward from floor_y0 toward horizon_y looking for sustained obstacle edge/contrast
+        // Walk upward from floor_y0 toward horizon_y looking for sustained obstacle edge/contrast.
+        // Crucially separates:
+        //   - Hardwood specular sunlight glare (BRIGHTER than floor, smooth sheen) -> IGNORE!
+        //   - Vertical hardwood plank seams (only horizontal gradient, tiny vertical gradient) -> IGNORE!
+        //   - Dark solid obstacles (black table legs, walls, baseboards: sharply DARKER than floor) -> DETECT!
+        //   - High-texture 2D surfaces (wicker basket, woven furniture: strong vertical AND horizontal grad) -> DETECT!
+        //   - Shaggy white rugs on warm wood (bright neutral white + collapsed warmth + micro-tuft texture) -> DETECT!
         let top_limit = (horizon_y as usize + 6).min(floor_y0.saturating_sub(4));
         let mut hit_y: Option<usize> = None;
         let mut streak = 0u8;
 
         for y in (top_limit..floor_y0).rev() {
             let mut row_mean = 0u32;
-            let mut row_grad = 0u32;
+            let mut row_vgrad = 0u32;
+            let mut row_hgrad = 0u32;
+            let mut row_r_b = 0i32;
             let mut cnt = 0u32;
             for x in x0..x1 {
-                let v = gray[y * w + x] as i32;
+                let idx = y * w + x;
+                let v = gray[idx] as i32;
                 let v_below = gray[(y + 2).min(h - 1) * w + x] as i32;
                 let v_left = gray[y * w + x.saturating_sub(1)] as i32;
                 row_mean += v as u32;
-                row_grad += (v - v_below).unsigned_abs() + (v - v_left).unsigned_abs();
+                row_vgrad += (v - v_below).unsigned_abs();
+                row_hgrad += (v - v_left).unsigned_abs();
+                if has_rgb {
+                    let ri = idx * 3;
+                    row_r_b += (rgb[ri] as i32) - (rgb[ri + 2] as i32);
+                }
                 cnt += 1;
             }
-            let rm = row_mean as f32 / cnt.max(1) as f32;
-            let rg = row_grad as f32 / cnt.max(1) as f32;
-            let diff_from_floor = (rm - col_floor).abs();
+            let cnt_f = cnt.max(1) as f32;
+            let rm = row_mean as f32 / cnt_f;
+            let vg = row_vgrad as f32 / cnt_f;
+            let hg = row_hgrad as f32 / cnt_f;
+            let r_b = row_r_b as f32 / cnt_f;
 
-            // Obstacle triggers on either strong texture/edge gradient OR significant intensity departure from floor
-            if rg > 24.0 || diff_from_floor > 42.0 {
+            // 1. Dark solid obstacle (black table leg, dark baseboard, shaded wall):
+            //    truly dark (rm < 48) and markedly darker than the non-glare floor baseline
+            let dark_obstacle = (col_floor - rm) > 30.0 && rm < 48.0;
+            // 2. Strong 2D texture / horizontal edge (wicker basket, woven furniture, solid wall):
+            //    rejects blown-out specular glare edges (rm > 175) and vertical plank seams (low vg)
+            let textured_obstacle = rm < 175.0 && ((vg > 24.0 && hg > 15.0) || vg > 34.0);
+            // 3. Shaggy white rug on warm brown hardwood: bright neutral white with micro-tuft texture
+            //    (smooth specular window glare on polished wood has low vg/hg, while shaggy pile has both!)
+            let shaggy_rug = has_rgb
+                && floor_r_b > 8.0
+                && rm > 150.0
+                && r_b.abs() < 15.0
+                && (floor_r_b - r_b) > 10.0
+                && vg > 14.5
+                && hg > 9.0;
+
+            if dark_obstacle || textured_obstacle || shaggy_rug {
                 streak += 1;
-                if streak >= 3 {
-                    hit_y = Some(y + 2);
+                if streak >= 4 {
+                    hit_y = Some(y + 3);
                     break;
                 }
             } else {
@@ -831,7 +1121,7 @@ fn detect_charger_ncc(
     enh_gray: &[u8],
     w: usize,
     h: usize,
-) -> (bool, f32, f32, f32) {
+) -> (bool, f32, f32, f32, usize, usize, usize) {
     const K: usize = 11;
     const KN: usize = K * K;
 
@@ -956,12 +1246,15 @@ fn detect_charger_ncc(
         peaks.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
     };
 
-    let focal_px = (w as f32 * 0.5) / (CAM_HFOV_RAD * 0.5).tan();
+    // Use Vector 2.0's true ~90 deg horizontal FOV (`POSE_HFOV_RAD = 1.57`) so NCC metric
+    // distance matches `ChargerPose3D` and real VL53L0X ToF accurately!
+    let focal_px = (w as f32 * 0.5) / (crate::charger_pose::POSE_HFOV_RAD * 0.5).tan();
     let scales = [16usize, 20, 25, 30, 36, 44, 54, 68, 86, 108];
     let mut best_score = 0.0f32;
     let mut best_cx = 0.0f32;
     let mut best_sz = 0.0f32;
     let mut best_dist = 0.0f32;
+    let mut best_box = (0usize, 0usize, 0usize);
 
     let y_min = h / 5;
     let y_max_lim = (h * 96) / 100;
@@ -1144,25 +1437,34 @@ fn detect_charger_ncc(
                         best_score = score;
                         best_cx = ((rx0 as f32 + rs as f32 * 0.5) / w as f32) * 2.0 - 1.0;
                         best_sz = rs as f32 / w as f32;
-                        // For Template A (real Vector 2.0 ~50mm outer square), outer box `rs` ≈ 56mm;
-                        // for Template B (compact icon), inner icon ≈ 0.64*rs ≈ 29mm.
-                        let phys_mm = if ref_tpl == 0 { 56.0 } else { 46.0 };
+                        // Template A's 9/11 inner white ring maps to the 52mm white square -> 11/11 = 63.5mm;
+                        // Template B's 7/11 ring maps to 52mm -> 11/11 = 81.7mm (or ~52mm for compact icons).
+                        let phys_mm = if ref_tpl == 0 { 63.5 } else { 54.0 };
                         best_dist = ((phys_mm * focal_px) / rs as f32).clamp(80.0, 1400.0);
+                        best_box = (rx0, ry0, rs);
                     }
                 }
             }
         }
     }
 
-    (best_score > 0.0, best_cx, best_sz, best_dist)
+    (
+        best_score > 0.0,
+        best_cx,
+        best_sz,
+        best_dist,
+        best_box.0,
+        best_box.1,
+        best_box.2,
+    )
 }
 
 /// Detect Vector's native black charger backplate containing the crisp symmetric white home icon.
 /// Segments the isolated **locally bright white home icon** (instead of dark pixels, which merge
 /// with the matte-black charger tray and side rails!), then verifies a uniform matte-black 4-sided
 /// backplate halo, bilateral symmetry, dark interior cutout, and sharp printed stroke edges.
-/// Returns `(detected, cx_norm, size_norm, est_dist_mm)`.
-fn detect_native_charger_marker(rgb: &[u8], gray: &[u8], w: usize, h: usize) -> (bool, f32, f32, f32) {
+/// Returns `(detected, cx_norm, size_norm, est_dist_mm, box_x0, box_y0, box_s)`.
+fn detect_native_charger_marker(rgb: &[u8], gray: &[u8], w: usize, h: usize) -> (bool, f32, f32, f32, usize, usize, usize) {
     let mut integ = vec![0u32; (w + 1) * (h + 1)];
     for y in 0..h {
         let mut row_sum = 0u32;
@@ -1190,13 +1492,14 @@ fn detect_native_charger_marker(rgb: &[u8], gray: &[u8], w: usize, h: usize) -> 
         }
     }
 
-    let focal_px = (w as f32 * 0.5) / (CAM_HFOV_RAD * 0.5).tan();
+    let focal_px = (w as f32 * 0.5) / (crate::charger_pose::POSE_HFOV_RAD * 0.5).tan();
     let mut visited = vec![false; w * h];
     let mut stack = Vec::with_capacity(512);
     let mut best_score = 0.0f32;
     let mut best_cx = 0.0f32;
     let mut best_sz = 0.0f32;
     let mut best_dist = 0.0f32;
+    let mut best_box = (0usize, 0usize, 0usize);
 
     for sy in (h / 6)..((h * 88) / 100) {
         for sx in 8..(w - 8) {
@@ -1384,16 +1687,18 @@ fn detect_native_charger_marker(rgb: &[u8], gray: &[u8], w: usize, h: usize) -> 
                 if score > best_score {
                     best_score = score;
                     let bw = bx1 - bx0 + 1;
+                    let bh = by1 - by0 + 1;
                     best_cx = ((min_x as f32 + iw as f32 * 0.5) / w as f32) * 2.0 - 1.0;
                     best_sz = bw as f32 / w as f32;
-                    // White home icon inner box is ~29 mm wide on Vector's charger backplate
-                    best_dist = ((29.0 * focal_px) / iw as f32).clamp(80.0, 1400.0);
+                    // White outer square is ~52 mm wide on Vector 2.0's charger backplate
+                    best_dist = ((52.0 * focal_px) / iw as f32).clamp(80.0, 1400.0);
+                    best_box = (bx0, by0, bw.max(bh));
                 }
             }
         }
     }
 
-    (best_score > 78.0, best_cx, best_sz, best_dist)
+    (best_score > 78.0, best_cx, best_sz, best_dist, best_box.0, best_box.1, best_box.2)
 }
 
 /// Optional printable HTML page of `tag36h11` AprilTags (not required — tag-free visual memory works automatically!).
@@ -1525,7 +1830,7 @@ mod tests {
             }
         }
         let rgb: Vec<u8> = gray.iter().flat_map(|&v| [v, v, v]).collect();
-        let (detected, cx, sz, dist) = detect_native_charger_marker(&rgb, &gray, w, h);
+        let (detected, cx, sz, dist, _, _, _) = detect_native_charger_marker(&rgb, &gray, w, h);
         assert!(detected);
         assert!(cx.abs() < 0.15);
         assert!(sz > 0.08);
@@ -1553,7 +1858,7 @@ mod tests {
             }
         }
         let rgb: Vec<u8> = gray.iter().flat_map(|&v| [v, v, v]).collect();
-        let (detected, cx, sz, dist) = detect_native_charger_marker(&rgb, &gray, w, h);
+        let (detected, cx, sz, dist, _, _, _) = detect_native_charger_marker(&rgb, &gray, w, h);
         assert!(detected, "expected adaptive contrast detector to find charger in dim light");
         assert!(cx.abs() < 0.15);
         assert!(sz > 0.08);
@@ -1581,7 +1886,7 @@ mod tests {
             }
         }
         let rgb: Vec<u8> = gray.iter().flat_map(|&v| [v, v, v]).collect();
-        let (detected, _, _, _) = detect_native_charger_marker(&rgb, &gray, w, h);
+        let (detected, _, _, _, _, _, _) = detect_native_charger_marker(&rgb, &gray, w, h);
         assert!(!detected, "lift frame + floor reflection must NOT trigger charger detection");
     }
 
@@ -1667,10 +1972,10 @@ mod tests {
                 }
             }
         }
-        let (hit, cx, _, _) = detect_native_charger_marker(&rgb, &gray, w, h);
+        let (hit, cx, _, _, _, _, _) = detect_native_charger_marker(&rgb, &gray, w, h);
         assert!(!hit, "solid tree bulbs must NOT false-trigger charger detector (cx={})", cx);
         let enh = enhance_low_light_curve(&gray, w, h);
-        let (ncc_hit, ncc_cx, _, _) = detect_charger_ncc(&rgb, &gray, &enh, w, h);
+        let (ncc_hit, ncc_cx, _, _, _, _, _) = detect_charger_ncc(&rgb, &gray, &enh, w, h);
         assert!(!ncc_hit, "NCC must also reject solid tree bulbs (cx={})", ncc_cx);
     }
 
@@ -1733,9 +2038,46 @@ mod tests {
         }
         let rgb: Vec<u8> = gray.iter().flat_map(|&v| [v, v, v]).collect();
         let enh = enhance_low_light_curve(&gray, w, h);
-        let (hit, cx, _, dist) = detect_charger_ncc(&rgb, &gray, &enh, w, h);
+        let (hit, cx, _, dist, _, _, _) = detect_charger_ncc(&rgb, &gray, &enh, w, h);
         assert!(hit, "NCC must detect dim thin-outline charger (gray 24 on 8)");
         assert!(cx.abs() < 0.15, "expected centered cx, got {}", cx);
         assert!(dist > 100.0 && dist < 800.0, "expected sane dist_mm, got {}", dist);
+    }
+
+    #[test]
+    fn visual_slip_detector_catches_snags_and_ignores_flat_walls_and_darkness() {
+        // Textured 40x30 thumbnail (table leg / basket edges)
+        let mut tex = [60u8; 40 * 30];
+        for y in 0..30 {
+            for x in 0..40 {
+                tex[y * 40 + x] = if (x / 3 + y / 3) % 2 == 0 { 160 } else { 40 };
+            }
+        }
+        let mut det = VisualSlipDetector::default();
+        // Initial frame + frozen textured frames while encoders advance >= 18 ticks over >= 1.2s -> SLIP!
+        assert!(!det.update(0, &tex, 50.0, [0, 0], true));
+        assert!(!det.update(400, &tex, 50.0, [8, -8], true));
+        assert!(!det.update(1000, &tex, 50.0, [16, -16], true));
+        assert!(det.update(1600, &tex, 50.0, [24, -24], true), "must detect visual slip on frozen textured scene");
+
+        // Flat untextured corridor wall must NEVER false-trip visual slip
+        let flat = [95u8; 40 * 30];
+        det.reset();
+        assert!(!det.update(0, &flat, 50.0, [0, 0], true));
+        assert!(!det.update(1500, &flat, 50.0, [40, -40], true));
+        assert!(!det.update(2500, &flat, 50.0, [80, -80], true));
+
+        // Pitch darkness must NEVER false-trip visual slip
+        det.reset();
+        assert!(!det.update(0, &tex, 6.0, [0, 0], true));
+        assert!(!det.update(1600, &tex, 6.0, [40, -40], true));
+
+        // Center-cone floor helper requires >= 3 center cols < max_mm
+        let mut rays = [None; 16];
+        rays[6] = Some(150.0);
+        rays[7] = Some(180.0);
+        assert_eq!(center_floor_blocked_mm(&rays, 240.0), None);
+        rays[8] = Some(190.0);
+        assert_eq!(center_floor_blocked_mm(&rays, 240.0), Some(150.0));
     }
 }
