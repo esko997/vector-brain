@@ -465,29 +465,31 @@ pub fn analyze_rgb_gray(
                 obstacle_rays_mm,
             };
         }
-    }
 
-    // Priority 3: Tag-free saved visual charger keyframe match (works in day & flashlight-lit night, zero stickers!)
-    let mut best_tpl_sim = 0.0f32;
-    let mut best_tpl_cx = 0.0f32;
-    for tpl in charger_templates {
-        let (sim, cx) = fingerprint.match_target_cx(tpl);
-        if sim > best_tpl_sim {
-            best_tpl_sim = sim;
-            best_tpl_cx = cx;
+        // Priority 3 (only when no trained ChargerCnn is loaded): Tag-free saved visual charger
+        // keyframe match. When ChargerCnn IS loaded, trust its 0-FP classification instead of
+        // letting coarse 16x12 shadow templates hijack docking at the wrong heading!
+        let mut best_tpl_sim = 0.0f32;
+        let mut best_tpl_cx = 0.0f32;
+        for tpl in charger_templates {
+            let (sim, cx) = fingerprint.match_target_cx(tpl);
+            if sim > best_tpl_sim {
+                best_tpl_sim = sim;
+                best_tpl_cx = cx;
+            }
         }
-    }
-    if best_tpl_sim >= 0.83 {
-        return VisionResult {
-            charger_detected: true,
-            charger_cx_norm: best_tpl_cx,
-            charger_size_norm: 0.22,
-            charger_dist_mm: 260.0,
-            charger_source: "visual_memory",
-            tags,
-            fingerprint,
-            obstacle_rays_mm,
-        };
+        if best_tpl_sim >= 0.83 {
+            return VisionResult {
+                charger_detected: true,
+                charger_cx_norm: best_tpl_cx,
+                charger_size_norm: 0.22,
+                charger_dist_mm: 260.0,
+                charger_source: "visual_memory",
+                tags,
+                fingerprint,
+                obstacle_rays_mm,
+            };
+        }
     }
 
     VisionResult {
