@@ -339,7 +339,8 @@ pub struct DockingController {
     rev_start_enc: Option<[i32; 2]>,
     rev_max_mm: f32,
     rev_anchor_enc: Option<[i32; 2]>,
-    rev_progress_at_ms: u64,
+    rev_l_progress_ms: u64,
+    rev_r_progress_ms: u64,
     approach_lost_since_ms: Option<u64>,
     last_seen_cx: f32,
     last_seen_dist: f32,
@@ -369,7 +370,8 @@ impl Default for DockingController {
             rev_start_enc: None,
             rev_max_mm: 270.0,
             rev_anchor_enc: None,
-            rev_progress_at_ms: 0,
+            rev_l_progress_ms: 0,
+            rev_r_progress_ms: 0,
             approach_lost_since_ms: None,
             last_seen_cx: 0.0,
             last_seen_dist: 400.0,
@@ -754,8 +756,12 @@ impl DockingController {
                     if let Some(fp) = latest_fp {
                         map.save_charger_template(fp.clone());
                     }
-                    // Spin 180° opposite current visually-centered heading (immune to odometry yaw drift!)
-                    self.spin_target_yaw = normalize_angle(pose.yaw_rad + std::f32::consts::PI);
+                    // Aim Vector's REAR directly at the exact pixel center of the charger icon!
+                    // Without `-cx * HFOV/2`, even `cx = +0.10` (~4.5 deg) offsets the rear by ~16mm
+                    // over 200mm (exceeding the dock's 10mm per-side rail clearance!).
+                    let bear_to_charger = -cx * (crate::charger_pose::POSE_HFOV_RAD * 0.5);
+                    self.spin_target_yaw =
+                        normalize_angle(pose.yaw_rad + bear_to_charger + std::f32::consts::PI);
                     self.stage = DockStage::Spinning180;
                     self.stage_since_ms = now_ms;
                     act.dock_stage = Some(self.stage.as_str());
@@ -765,8 +771,9 @@ impl DockingController {
                     act.log = Some((
                         "dock",
                         format!(
-                            "Centered at dock standoff (dist={:.0}mm{}, axis_err={:.0}deg) -> turning 180°",
+                            "Centered at dock standoff (dist={:.0}mm, cx={:+.2}{}, axis_err={:.0}deg) -> turning 180°",
                             est_dist,
+                            cx,
                             lat_note,
                             axis_err.to_degrees()
                         ),
@@ -922,7 +929,8 @@ impl DockingController {
                     // missed dock entry NEVER backs 20cm past the charger under nearby furniture!
                     self.rev_max_mm = (self.last_seen_dist + 85.0).clamp(215.0, 300.0);
                     self.rev_anchor_enc = Some(enc_now);
-                    self.rev_progress_at_ms = now_ms;
+                    self.rev_l_progress_ms = now_ms;
+                    self.rev_r_progress_ms = now_ms;
                     act.dock_stage = Some(self.stage.as_str());
                     act.face = Some((Emotion::Docking, Some("REVERSING IN".to_string()), (0.0, 0.0)));
                 } else if timed_out {
@@ -947,14 +955,22 @@ impl DockingController {
             }
             DockStage::BackingOntoDock => {
                 let cur_enc = [telem.encoders[0].pos, telem.encoders[1].pos];
-                if let Some(anchor) = self.rev_anchor_enc {
-                    if (cur_enc[0] - anchor[0]).abs() >= 6 || (cur_enc[1] - anchor[1]).abs() >= 6 {
-                        self.rev_anchor_enc = Some(cur_enc);
-                        self.rev_progress_at_ms = now_ms;
+                if let Some(mut anchor) = self.rev_anchor_enc {
+                    // Track LEFT and RIGHT treads INDEPENDENTLY! If one rear corner catches a
+                    // dock side rail, that tread stops dead while the other spins freely in air.
+                    if (cur_enc[0] - anchor[0]).abs() >= 6 {
+                        anchor[0] = cur_enc[0];
+                        self.rev_l_progress_ms = now_ms;
                     }
+                    if (cur_enc[1] - anchor[1]).abs() >= 6 {
+                        anchor[1] = cur_enc[1];
+                        self.rev_r_progress_ms = now_ms;
+                    }
+                    self.rev_anchor_enc = Some(anchor);
                 } else {
                     self.rev_anchor_enc = Some(cur_enc);
-                    self.rev_progress_at_ms = now_ms;
+                    self.rev_l_progress_ms = now_ms;
+                    self.rev_r_progress_ms = now_ms;
                 }
 
                 let partial_contact = telem.charger_volts > 0.8 && !telem.on_charger;
@@ -962,9 +978,17 @@ impl DockingController {
                     0.5 * ((cur_enc[0] - s[0]).abs() + (cur_enc[1] - s[1]).abs()) as f32 * 0.1269
                 });
                 let overshot_dock = !partial_contact && rev_traveled_mm >= self.rev_max_mm;
+                let left_stalled = now_ms.saturating_sub(self.rev_l_progress_ms) >= 650;
+                let right_stalled = now_ms.saturating_sub(self.rev_r_progress_ms) >= 650;
+                // Rail deflection: yaw twisted > 15 deg from spin_target_yaw OR chassis rolled > 0.20g up a rail!
+                let rev_yaw_deflect = normalize_angle(pose.yaw_rad - self.spin_target_yaw);
+                let rail_climb_roll = telem.imu.accel_g[1].abs() > 0.20;
                 let rail_snag = !partial_contact
                     && now_ms.saturating_sub(self.stage_since_ms) > 650
-                    && (now_ms.saturating_sub(self.rev_progress_at_ms) > 950
+                    && (left_stalled
+                        || right_stalled
+                        || rev_yaw_deflect.abs() > 0.26
+                        || rail_climb_roll
                         || telem.safety_trip == SafetyTrip::Stall
                         || vis.visual_slip);
                 let timed_out = overshot_dock || now_ms.saturating_sub(self.stage_since_ms) > 6500;
@@ -983,10 +1007,24 @@ impl DockingController {
                         act.face = Some((Emotion::Alert, Some("DOCK RETRY".to_string()), (0.0, 0.0)));
                         self.reset();
                     } else {
-                        self.retry_anchor_yaw = pose.yaw_rad;
+                        self.retry_anchor_yaw = self.spin_target_yaw;
+                        // Determine exact rail side directly from per-wheel stall / yaw deflection:
+                        // - Right tread pinned (or CW negative yaw deflect): hit RIGHT rail -> shift LEFT (-1.0)
+                        // - Left tread pinned (or CCW positive yaw deflect): hit LEFT rail -> shift RIGHT (+1.0)
+                        let known_side = if right_stalled && !left_stalled {
+                            Some(-1.0f32)
+                        } else if left_stalled && !right_stalled {
+                            Some(1.0f32)
+                        } else if rev_yaw_deflect.abs() > 0.14 {
+                            Some(rev_yaw_deflect.signum())
+                        } else {
+                            None
+                        };
                         let snag_yaw_err = normalize_angle(pose.yaw_rad - charger_pose.yaw_rad);
                         let abs_err = snag_yaw_err.abs();
-                        if self.retries == 1 {
+                        if let Some(dir) = known_side {
+                            self.retry_shift_dir = dir;
+                        } else if self.retries == 1 {
                             self.retry_shift_dir = if abs_err > 0.06 {
                                 snag_yaw_err.signum()
                             } else {
@@ -1002,12 +1040,22 @@ impl DockingController {
                         }
                         self.last_attempt_axis_err = Some(abs_err);
                         self.align_maneuvers = 0; // Fresh centerline budget on retry!
+                        let snag_reason = if right_stalled && !left_stalled {
+                            "snagged right rail (shift left)"
+                        } else if left_stalled && !right_stalled {
+                            "snagged left rail (shift right)"
+                        } else if rail_climb_roll || rev_yaw_deflect.abs() > 0.26 {
+                            "climbed side rail"
+                        } else if rail_snag {
+                            "snagged rail"
+                        } else {
+                            "missed contacts"
+                        };
                         act.log = Some((
                             "dock",
                             format!(
                                 "Dock attempt {}/4 {} -> pulling forward to re-align",
-                                self.retries,
-                                if rail_snag { "snagged rail" } else { "missed contacts" }
+                                self.retries, snag_reason
                             ),
                         ));
                         self.stage = DockStage::RetryPullout;
@@ -1016,15 +1064,16 @@ impl DockingController {
                     }
                 } else if partial_contact {
                     let wig = if (now_ms / 160) % 2 == 0 { 1.0 } else { -1.0 };
-                    let b = (0.39 * batt_boost).min(0.52);
-                    act.motors = Some((-b + 0.06 * wig, -b - 0.06 * wig, 0.0, 0.0, 200));
+                    let b = (0.42 * batt_boost).min(0.55);
+                    act.motors = Some((-b + 0.07 * wig, -b - 0.07 * wig, 0.0, 0.0, 200));
                 } else {
                     let yaw_err = normalize_angle(self.spin_target_yaw - pose.yaw_rad);
                     let yaw_corr = (yaw_err * 0.45).clamp(-0.10, 0.10);
-                    let base_rev = (0.46 * batt_boost).min(0.58);
+                    // Firm reverse (-0.52) to climb the charger's front ramp lip cleanly!
+                    let base_rev = (0.52 * batt_boost).min(0.62);
                     act.motors = Some((
-                        (-base_rev - yaw_corr).clamp(-0.62, -0.34),
-                        (-base_rev + yaw_corr).clamp(-0.62, -0.34),
+                        (-base_rev - yaw_corr).clamp(-0.66, -0.36),
+                        (-base_rev + yaw_corr).clamp(-0.66, -0.36),
                         0.0,
                         0.0,
                         240,
