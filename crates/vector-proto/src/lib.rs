@@ -86,6 +86,24 @@ pub struct ProxSample {
     pub spad_count: u16,
 }
 
+impl ProxSample {
+    /// Return a real obstacle range in millimeters after rejecting lowered lift-bar / cover-glass
+    /// optical crosstalk (`22..105 mm` at `~1,450..2,150` milli-MCPS when facing open space).
+    /// Real close obstacles (`< 110 mm`) return strong `1/r^2` IR signal (`>= 2,800` milli-MCPS),
+    /// while distant real walls (`110..1200 mm`) exceed `2,200` milli-MCPS.
+    pub fn filtered_range_mm(&self) -> Option<u16> {
+        if self.raw_range_mm <= 20 || self.raw_range_mm > 1200 {
+            return None;
+        }
+        let min_signal = if self.raw_range_mm < 110 { 2800 } else { 2200 };
+        if self.signal_rate_mcps >= min_signal {
+            Some(self.raw_range_mm)
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum SafetyTrip {
@@ -231,4 +249,60 @@ pub enum BodyCommand {
         mode: FlashlightMode,
     },
     EmergencyStop,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ProxSample;
+
+    #[test]
+    fn filtered_range_rejects_lift_crosstalk_and_keeps_real_obstacles() {
+        // Open-space lowered lift-bar crosstalk (22..95mm @ 1460..2050 milli-MCPS) -> None
+        let ghost_open = ProxSample {
+            raw_range_mm: 36,
+            sigma_mm: 0,
+            signal_rate_mcps: 1789,
+            ambient: 210,
+            spad_count: 183,
+        };
+        assert_eq!(ghost_open.filtered_range_mm(), None);
+
+        let ghost_ramp = ProxSample {
+            raw_range_mm: 91,
+            sigma_mm: 0,
+            signal_rate_mcps: 2031,
+            ambient: 210,
+            spad_count: 183,
+        };
+        assert_eq!(ghost_ramp.filtered_range_mm(), None);
+
+        let sig_fail = ProxSample {
+            raw_range_mm: 8191,
+            sigma_mm: 4,
+            signal_rate_mcps: 0,
+            ambient: 242,
+            spad_count: 183,
+        };
+        assert_eq!(sig_fail.filtered_range_mm(), None);
+
+        // Real close obstacle (<110mm) has strong 1/r^2 return
+        let close_wall = ProxSample {
+            raw_range_mm: 78,
+            sigma_mm: 0,
+            signal_rate_mcps: 6500,
+            ambient: 200,
+            spad_count: 183,
+        };
+        assert_eq!(close_wall.filtered_range_mm(), Some(78));
+
+        // Real mid-range wall/basket
+        let basket = ProxSample {
+            raw_range_mm: 210,
+            sigma_mm: 0,
+            signal_rate_mcps: 4800,
+            ambient: 240,
+            spad_count: 183,
+        };
+        assert_eq!(basket.filtered_range_mm(), Some(210));
+    }
 }

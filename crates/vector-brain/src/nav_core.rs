@@ -177,8 +177,7 @@ impl HomingController {
                 if rem_ms > 550 {
                     act.motors = Some((0.42 * self.detour_dir, -0.42 * self.detour_dir, 0.0, 0.0, 220));
                 } else {
-                    let clear =
-                        !(telem.prox.signal_rate_mcps > 1200 && telem.prox.raw_range_mm < 115);
+                    let clear = !telem.prox.filtered_range_mm().map_or(false, |d| d < 115);
                     if clear {
                         act.motors = Some((0.40, 0.40, 0.0, 0.0, 220));
                     } else {
@@ -211,7 +210,7 @@ impl HomingController {
                 let look_y = pose.y_mm + 130.0 * pose.yaw_rad.sin();
                 let barrier_ahead = map.is_near_keepout_line(look_x, look_y);
                 let obstacle = barrier_ahead
-                    || (telem.prox.signal_rate_mcps > 1200 && telem.prox.raw_range_mm < 115);
+                    || telem.prox.filtered_range_mm().map_or(false, |d| d < 115);
                 let blocked_now = (obstacle && err.abs() <= 0.35)
                     || matches!(telem.safety_trip, SafetyTrip::Cliff | SafetyTrip::Stall);
                 if blocked_now {
@@ -427,8 +426,7 @@ impl DockingController {
             if vis.charger_source == "apriltag" {
                 true
             } else {
-                let tof_contradicts = telem.prox.signal_rate_mcps > 1500
-                    && telem.prox.raw_range_mm > 380
+                let tof_contradicts = telem.prox.filtered_range_mm().map_or(false, |d| d > 380)
                     && vis.charger_dist_mm > 20.0
                     && vis.charger_dist_mm < 175.0;
                 let dist_to_dock = (pose.x_mm - charger_pose.x_mm).hypot(pose.y_mm - charger_pose.y_mm);
@@ -558,8 +556,8 @@ impl DockingController {
                 let cx = vis.charger_cx_norm;
                 let est_dist = if vis.charger_dist_mm > 30.0 {
                     vis.charger_dist_mm
-                } else if telem.prox.signal_rate_mcps > 1500 {
-                    telem.prox.raw_range_mm as f32
+                } else if let Some(d) = telem.prox.filtered_range_mm() {
+                    d as f32
                 } else {
                     400.0
                 };
@@ -568,8 +566,7 @@ impl DockingController {
                 let is_cnn = vis.charger_source == "charger_cnn";
                 // When ChargerCnn is active, never let flanking furniture (basket/table leg) hitting
                 // ToF < 195mm trigger an early 180° spin while CNN still reports > 230mm standoff!
-                let prox_close = telem.prox.signal_rate_mcps > 1800
-                    && telem.prox.raw_range_mm < 195
+                let prox_close = telem.prox.filtered_range_mm().map_or(false, |d| d < 195)
                     && (!is_cnn || vis.charger_dist_mm < 230.0);
                 let vision_close = if is_cnn {
                     vis.charger_dist_mm > 20.0 && vis.charger_dist_mm < 205.0
@@ -765,7 +762,7 @@ impl DockingController {
                         _ => (charger_pose.x_mm + 560.0, charger_pose.y_mm + 170.0),
                     };
                     let dist = (target.0 - pose.x_mm).hypot(target.1 - pose.y_mm);
-                    let blocked = telem.prox.signal_rate_mcps > 1200 && telem.prox.raw_range_mm < 115;
+                    let blocked = telem.prox.filtered_range_mm().map_or(false, |d| d < 115);
                     if dist < 95.0 || elapsed >= 4500 || (blocked && elapsed > 800) {
                         let bear = (charger_pose.y_mm - pose.y_mm).atan2(charger_pose.x_mm - pose.x_mm);
                         let err = normalize_angle(bear - pose.yaw_rad);

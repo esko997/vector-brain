@@ -507,11 +507,18 @@ impl SpatialMap {
             }
         }
 
-        // Raycast metric ToF laser sensor (high weight: laser ground truth)
-        let range_mm = t.prox.raw_range_mm as f32;
-        if t.prox.signal_rate_mcps > 1500 && range_mm >= 35.0 && range_mm <= 850.0 {
-            let hit = range_mm < 650.0;
-            self.raycast_angle(self.pose.yaw_rad, range_mm.min(650.0), hit, -5, 18, 100);
+        // Raycast metric ToF laser sensor (high weight: laser ground truth).
+        // Use filtered_range_mm() so lowered lift-bar crosstalk (~36mm @ 1.6 MCPS in open space)
+        // never paints phantom walls in front of Vector's nose!
+        if let Some(r_mm) = t.prox.filtered_range_mm() {
+            let range_mm = r_mm as f32;
+            if range_mm >= 35.0 && range_mm <= 850.0 {
+                let hit = range_mm < 650.0;
+                self.raycast_angle(self.pose.yaw_rad, range_mm.min(650.0), hit, -5, 18, 100);
+            }
+        } else {
+            // Open space ahead: gently carve free corridor cells without erasing confirmed walls.
+            self.raycast_open_free(self.pose.yaw_rad, 480.0, -2);
         }
     }
 
@@ -576,6 +583,26 @@ impl SpatialMap {
             if let Some((cx, cy)) = Self::world_to_cell(wx, wy) {
                 self.adjust_cell_capped(cx, cy, hit_delta, hit_cap);
             }
+        }
+    }
+
+    /// Carve free cells along an open-space ToF ray, stopping immediately before any confirmed
+    /// hard wall (`>= OCC_THRESH`) so faint dark obstacles are never erased.
+    fn raycast_open_free(&mut self, angle_rad: f32, dist_mm: f32, free_delta: i8) {
+        let steps = (dist_mm / (CELL_MM * 0.5)).ceil() as usize;
+        let cos = angle_rad.cos();
+        let sin = angle_rad.sin();
+        for s in 1..=steps {
+            let d = (s as f32) * (CELL_MM * 0.5);
+            let wx = self.pose.x_mm + d * cos;
+            let wy = self.pose.y_mm + d * sin;
+            let Some((cx, cy)) = Self::world_to_cell(wx, wy) else {
+                break;
+            };
+            if self.grid[cy * GRID_W + cx] >= OCC_THRESH {
+                break;
+            }
+            self.adjust_cell(cx, cy, free_delta);
         }
     }
 

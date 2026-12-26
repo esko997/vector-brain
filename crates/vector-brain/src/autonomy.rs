@@ -213,7 +213,7 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                         if vision_usable && !picked_up {
                             if let Some((kf_id, score)) = map.process_visual_keyframe(
                                 &vres.fingerprint,
-                                telem.prox.raw_range_mm,
+                                telem.prox.filtered_range_mm().unwrap_or(0),
                                 ts,
                                 allow_record,
                             ) {
@@ -759,9 +759,8 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                     continue;
                 }
 
-                let obstacle_mm = telem.prox.raw_range_mm;
-                let prox_valid = telem.prox.signal_rate_mcps > 1200 && obstacle_mm > 20;
-                let too_close = prox_valid && obstacle_mm < 155;
+                let filtered_prox = telem.prox.filtered_range_mm();
+                let too_close = filtered_prox.map_or(false, |d| d < 155);
                 let cliff_or_stall = matches!(telem.safety_trip, SafetyTrip::Cliff | SafetyTrip::Stall);
 
                 let now = Instant::now();
@@ -891,7 +890,7 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                         let live_clear_ahead = !too_close
                             && !cliff_or_stall
                             && !near_keepout
-                            && (!prox_valid || obstacle_mm > 340);
+                            && filtered_prox.map_or(true, |d| d > 340);
                         let open_unexplored_ahead = live_clear_ahead
                             && state.map.read().await.is_open_corridor_ahead(600.0);
 
