@@ -134,9 +134,11 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
                 cliff_this_tick = true;
             }
 
-            // Differential-drive motion with realistic wheel asymmetry + slip
-            let vl = ml * MAX_WHEEL_MM_S * cfg.left_wheel_scale;
-            let vr = mr * MAX_WHEEL_MM_S * cfg.right_wheel_scale;
+            // Differential-drive motion with realistic tread static-friction deadband (~0.27) + asymmetry!
+            let eff_l = if ml.abs() < 0.27 { 0.0 } else { ml };
+            let eff_r = if mr.abs() < 0.27 { 0.0 } else { mr };
+            let vl = eff_l * MAX_WHEEL_MM_S * cfg.left_wheel_scale;
+            let vr = eff_r * MAX_WHEEL_MM_S * cfg.right_wheel_scale;
             let v_lin = 0.5 * (vl + vr);
             let omega = (vr - vl) / WHEELBASE_MM;
             let nx = true_x + v_lin * dt * (true_yaw + 0.5 * omega * dt).cos();

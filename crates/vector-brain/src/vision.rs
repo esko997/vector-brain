@@ -262,7 +262,8 @@ pub fn analyze_rgb_gray(
     }
 
     // Priority 2: Native black-and-white Vector charger chevron icon (adaptive contrast for dim & flashlight scenes!)
-    let (native_hit, native_cx, native_sz, native_dist) = detect_native_charger_marker(gray, w, h);
+    let (native_hit, native_cx, native_sz, native_dist) =
+        detect_native_charger_marker(rgb, gray, w, h);
     if native_hit {
         return VisionResult {
             charger_detected: true,
@@ -633,7 +634,7 @@ fn pack_6x6_rotated(bits: &[bool; 36], rot: usize) -> u64 {
 /// with the matte-black charger tray and side rails!), then verifies a uniform matte-black 4-sided
 /// backplate halo, bilateral symmetry, dark interior cutout, and sharp printed stroke edges.
 /// Returns `(detected, cx_norm, size_norm, est_dist_mm)`.
-fn detect_native_charger_marker(gray: &[u8], w: usize, h: usize) -> (bool, f32, f32, f32) {
+fn detect_native_charger_marker(rgb: &[u8], gray: &[u8], w: usize, h: usize) -> (bool, f32, f32, f32) {
     let mut integ = vec![0u32; (w + 1) * (h + 1)];
     for y in 0..h {
         let mut row_sum = 0u32;
@@ -751,28 +752,56 @@ fn detect_native_charger_marker(gray: &[u8], w: usize, h: usize) -> (bool, f32, 
             }
             let surround_mean = 0.25 * (top_m + bot_m + lft_m + rgt_m);
 
-            // Inspect inside the bright icon: contrast, hollow dark center, bilateral symmetry & crisp stroke edges
+            // Inspect inside the bright icon:
+            // - monochrome white/gray neutrality (rejects colorful Christmas tree lights / LEDs!)
+            // - real hollow dark interior at the center (rejects solid glowing light bulbs!)
+            // - bilateral symmetry & crisp printed stroke edges
             let bright_cut = surround_mean + 28.0;
             let dark_cut = surround_mean + 16.0;
             let mut inner_bright = 0u32;
             let mut inner_bright_sum = 0u32;
+            let mut inner_chroma_sum = 0u32;
             let mut inner_dark = 0u32;
             let mut sym_diff = 0u32;
             let mut sym_n = 0u32;
             let mut sharp_edges = 0u32;
             let inner_px = (iw * ih) as u32;
 
+            // Core interior box (center ~30%x30% where the charger home icon is HOLLOW dark,
+            // whereas any solid light bulb / LED / specular reflection is maximally BRIGHT!)
+            let hx0 = (iw * 35) / 100;
+            let hx1 = ((iw * 65) / 100).max(hx0 + 1).min(iw);
+            let hy0 = (ih * 40) / 100;
+            let hy1 = ((ih * 68) / 100).max(hy0 + 1).min(ih);
+            let mut hole_sum = 0u32;
+            let mut hole_min = 255u32;
+            let mut hole_n = 0u32;
+
             for dy in 0..ih {
                 let py = min_y + dy;
                 for dx in 0..iw {
                     let px = min_x + dx;
-                    let v = gray[py * w + px] as u32;
+                    let idx = py * w + px;
+                    let v = gray[idx] as u32;
                     let vf = v as f32;
                     if vf >= bright_cut {
                         inner_bright += 1;
                         inner_bright_sum += v;
+                        let ri = idx * 3;
+                        if ri + 2 < rgb.len() {
+                            let r = rgb[ri];
+                            let g = rgb[ri + 1];
+                            let b = rgb[ri + 2];
+                            let chroma = r.max(g).max(b) - r.min(g).min(b);
+                            inner_chroma_sum += chroma as u32;
+                        }
                     } else if vf <= dark_cut {
                         inner_dark += 1;
+                    }
+                    if dx >= hx0 && dx < hx1 && dy >= hy0 && dy < hy1 {
+                        hole_sum += v;
+                        hole_min = hole_min.min(v);
+                        hole_n += 1;
                     }
                     if dx < iw / 2 {
                         let mv = gray[py * w + (min_x + iw - 1 - dx)] as i32;
@@ -789,17 +818,25 @@ fn detect_native_charger_marker(gray: &[u8], w: usize, h: usize) -> (bool, f32, 
 
             let min_bright = if iw < 8 { 4 } else if iw < 10 { 6 } else { 12 };
             let min_dark = if iw < 8 { 1 } else if iw < 10 { 2 } else { 6 };
-            if inner_bright < min_bright || inner_dark < min_dark {
+            if inner_bright < min_bright || inner_dark < min_dark || hole_n == 0 {
                 continue;
             }
             let bright_mean = inner_bright_sum as f32 / inner_bright as f32;
+            let mean_chroma = inner_chroma_sum as f32 / inner_bright as f32;
+            let hole_mean = hole_sum as f32 / hole_n as f32;
             let contrast = bright_mean - surround_mean;
             let sym_err = sym_diff as f32 / sym_n.max(1) as f32;
             let sym_norm = sym_err / contrast.max(30.0);
             let dark_frac = inner_dark as f32 / inner_px.max(1) as f32;
             let edge_frac = sharp_edges as f32 / inner_px.max(1) as f32;
 
-            if contrast >= 36.0
+            // Reject colored light bulbs (chroma > 32) and solid glowing dots (no hollow dark center!)
+            let has_hollow_center =
+                (bright_mean - hole_mean) >= 20.0 && (hole_min as f32) <= surround_mean + 38.0;
+
+            if mean_chroma <= 32.0
+                && has_hollow_center
+                && contrast >= 36.0
                 && dark_frac >= 0.06
                 && sym_norm < 0.45
                 && edge_frac >= 0.07
@@ -948,7 +985,8 @@ mod tests {
                 gray[y * w + x] = 25;
             }
         }
-        let (detected, cx, sz, dist) = detect_native_charger_marker(&gray, w, h);
+        let rgb: Vec<u8> = gray.iter().flat_map(|&v| [v, v, v]).collect();
+        let (detected, cx, sz, dist) = detect_native_charger_marker(&rgb, &gray, w, h);
         assert!(detected);
         assert!(cx.abs() < 0.15);
         assert!(sz > 0.08);
@@ -975,7 +1013,8 @@ mod tests {
                 gray[y * w + x] = 24;
             }
         }
-        let (detected, cx, sz, dist) = detect_native_charger_marker(&gray, w, h);
+        let rgb: Vec<u8> = gray.iter().flat_map(|&v| [v, v, v]).collect();
+        let (detected, cx, sz, dist) = detect_native_charger_marker(&rgb, &gray, w, h);
         assert!(detected, "expected adaptive contrast detector to find charger in dim light");
         assert!(cx.abs() < 0.15);
         assert!(sz > 0.08);
@@ -1002,7 +1041,8 @@ mod tests {
                 gray[y * w + x] = (55.0 + 140.0 * (-d2).exp()).clamp(0.0, 255.0) as u8;
             }
         }
-        let (detected, _, _, _) = detect_native_charger_marker(&gray, w, h);
+        let rgb: Vec<u8> = gray.iter().flat_map(|&v| [v, v, v]).collect();
+        let (detected, _, _, _) = detect_native_charger_marker(&rgb, &gray, w, h);
         assert!(!detected, "lift frame + floor reflection must NOT trigger charger detection");
     }
 
@@ -1060,5 +1100,35 @@ mod tests {
         assert!(detected >= 12, "expected obstacle boundary across wide FOV, got {}", detected);
         let mid = rays[8].unwrap();
         assert!(mid > 100.0 && mid < 450.0, "expected reasonable range mm, got {}", mid);
+    }
+
+    #[test]
+    fn rejects_christmas_tree_lights_and_solid_bulbs() {
+        let (w, h) = (320, 240);
+        let mut rgb = vec![14u8; w * h * 3];
+        let mut gray = vec![14u8; w * h];
+        // Draw solid glowing round bulbs (both warm-white & colored) against dark tree foliage
+        for &(cx, cy, r_rad, col) in &[
+            (205isize, 110isize, 4isize, [255u8, 250, 240]),
+            (220, 128, 5, [255, 190, 40]),
+            (195, 132, 4, [60, 230, 80]),
+            (212, 95, 3, [245, 245, 245]),
+        ] {
+            for dy in -r_rad..=r_rad {
+                for dx in -r_rad..=r_rad {
+                    if dx * dx + dy * dy <= r_rad * r_rad {
+                        let x = (cx + dx) as usize;
+                        let y = (cy + dy) as usize;
+                        let idx = y * w + x;
+                        rgb[idx * 3] = col[0];
+                        rgb[idx * 3 + 1] = col[1];
+                        rgb[idx * 3 + 2] = col[2];
+                        gray[idx] = ((col[0] as u32 * 77 + col[1] as u32 * 150 + col[2] as u32 * 29) >> 8) as u8;
+                    }
+                }
+            }
+        }
+        let (hit, cx, _, _) = detect_native_charger_marker(&rgb, &gray, w, h);
+        assert!(!hit, "solid tree bulbs must NOT false-trigger charger detector (cx={})", cx);
     }
 }

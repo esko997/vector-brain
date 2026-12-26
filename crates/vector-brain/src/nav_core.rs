@@ -453,8 +453,8 @@ impl DockingController {
                             vis.charger_source, vis.charger_cx_norm, vis.charger_dist_mm
                         ),
                     ));
-                } else if now_ms.saturating_sub(self.stage_since_ms) > 6200 && self.search_relocates < 4 {
-                    // Finished a full monotonic 360° scan without seeing the dock:
+                } else if now_ms.saturating_sub(self.stage_since_ms) > 7400 && self.search_relocates < 4 {
+                    // Finished a full monotonic 360° step-scan without seeing the dock:
                     // relocate systematically across the front of the charger!
                     self.search_relocates += 1;
                     self.stage = DockStage::RetryPullout;
@@ -467,7 +467,7 @@ impl DockingController {
                             self.search_relocates
                         ),
                     ));
-                } else if now_ms.saturating_sub(self.stage_since_ms) > 14_000 {
+                } else if now_ms.saturating_sub(self.stage_since_ms) > 15_000 {
                     act.log = Some(("dock", "Dock not found in 360 scan; pausing".to_string()));
                     act.stop_motors = true;
                     act.next_mode = Some(AutonomyMode::Idle);
@@ -476,19 +476,31 @@ impl DockingController {
                     act.face = Some((Emotion::Curious, Some("NO DOCK SEEN".to_string()), (0.0, 0.0)));
                     self.reset();
                 } else {
-                    // Monotonic deliberate 360° scan (~88deg/s, 4.1s/rev) so 5 FPS frames overlap cleanly!
-                    act.motors = Some((-0.20 * self.search_dir, 0.20 * self.search_dir, 0.0, head_level_cmd, 250));
+                    // Pulsed step-scan: 200ms @ +-0.43 (overcomes real tread static friction ~0.28!)
+                    // followed by 150ms hold-still so the 5 FPS camera captures crisp blur-free frames!
+                    let phase_ms = now_ms.saturating_sub(self.stage_since_ms) % 350;
+                    if phase_ms < 200 {
+                        act.motors = Some((-0.43 * self.search_dir, 0.43 * self.search_dir, 0.0, head_level_cmd, 220));
+                    } else {
+                        act.motors = Some((0.0, 0.0, 0.0, head_level_cmd, 220));
+                    }
                 }
             }
             DockStage::Approaching => {
                 if !charger_seen {
                     let lost_since = *self.approach_lost_since_ms.get_or_insert(now_ms);
                     let lost_ms = now_ms.saturating_sub(lost_since);
-                    // If we lost a far-away lock (> 380mm where icon is only 5-6px), creep gently
-                    // toward the last-seen bearing so it grows larger instead of freezing at edge of range!
+                    // If we lost a far-away lock (> 360mm), creep gently above tread stiction (>=0.32)
+                    // toward the last-seen bearing so the icon grows larger!
                     if self.last_seen_dist > 360.0 && lost_ms < 1200 {
-                        let steer = (self.last_seen_cx * 0.22).clamp(-0.14, 0.14);
-                        act.motors = Some((0.24 + steer, 0.24 - steer, 0.0, head_level_cmd, 220));
+                        let steer = (self.last_seen_cx * 0.16).clamp(-0.07, 0.07);
+                        act.motors = Some((
+                            (0.39 + steer).clamp(0.32, 0.48),
+                            (0.39 - steer).clamp(0.32, 0.48),
+                            0.0,
+                            head_level_cmd,
+                            220,
+                        ));
                     } else {
                         act.stop_motors = true;
                     }
@@ -541,46 +553,62 @@ impl DockingController {
                         ),
                     ));
                     act.face = Some((Emotion::Docking, Some("ALIGNING 180".to_string()), (0.0, 0.0)));
-                } else if cx.abs() > 0.44 {
-                    // Gently pivot in place to center charger before driving forward (prevents overshooting out of FOV!)
-                    let spd = (0.14 + cx.abs() * 0.10).clamp(0.14, 0.22);
+                } else if cx.abs() > 0.42 {
+                    // Pulsed in-place pivot above tread stiction (>=0.38) so Vector centers cleanly without stalling!
                     let s = cx.signum();
-                    act.motors = Some((spd * s, -spd * s, 0.0, head_level_cmd, 220));
+                    if (now_ms % 300) < 200 {
+                        act.motors = Some((0.40 * s, -0.40 * s, 0.0, head_level_cmd, 220));
+                    } else {
+                        act.motors = Some((0.0, 0.0, 0.0, head_level_cmd, 220));
+                    }
                 } else {
                     // Strong axis-centering S-curve on initial approach (retries == 0) when > 175mm out;
-                    // keeps the charger icon well inside the FOV (|cx_target| <= 0.40) while sweeping
-                    // Vector smoothly onto y=0 before the 180° spin. On retries (>= 1), trust pure
-                    // visual cx=0 so odometry yaw drift can never steer back onto the same rail!
+                    // every ON wheel command stays >= 0.31 to clear Vector's real tread stiction (~0.27),
+                    // with crisp differential steer (+/-0.15) and gentle 200ms/100ms pulsing near standoff
+                    // (< 260mm) for sharp 5 FPS centering without rushing!
                     let axis_weight = if self.retries == 0 {
                         ((est_dist - 175.0) / 160.0).clamp(0.0, 1.0)
                     } else {
                         0.0
                     };
-                    let cx_target = (axis_err * 1.15 * axis_weight).clamp(-0.40, 0.40);
+                    let cx_target = (axis_err * 1.20 * axis_weight).clamp(-0.40, 0.40);
                     let cx_err = cx - cx_target;
-                    let steer = (cx_err * 0.30).clamp(-0.18, 0.18);
-                    let base_fwd = if est_dist < 250.0 { 0.20 } else { 0.29 };
-                    act.motors = Some((
-                        (base_fwd + steer).clamp(-0.44, 0.44),
-                        (base_fwd - steer).clamp(-0.44, 0.44),
-                        0.0,
-                        head_level_cmd,
-                        250,
-                    ));
+                    let steer = (cx_err * 0.32).clamp(-0.15, 0.15);
+                    let near_pause = est_dist < 260.0 && (now_ms % 300) >= 200;
+                    if near_pause {
+                        act.motors = Some((0.0, 0.0, 0.0, head_level_cmd, 220));
+                    } else {
+                        let base_fwd = 0.46;
+                        act.motors = Some((
+                            (base_fwd + steer).clamp(0.31, 0.61),
+                            (base_fwd - steer).clamp(0.31, 0.61),
+                            0.0,
+                            head_level_cmd,
+                            250,
+                        ));
+                    }
                 }
             }
             DockStage::Spinning180 => {
                 let err = normalize_angle(self.spin_target_yaw - pose.yaw_rad);
-                if err.abs() < 0.06 || now_ms.saturating_sub(self.stage_since_ms) > 3200 {
+                if err.abs() < 0.06 || now_ms.saturating_sub(self.stage_since_ms) > 3500 {
                     self.stage = DockStage::BackingOntoDock;
                     self.stage_since_ms = now_ms;
                     self.rev_anchor_enc = Some([telem.encoders[0].pos, telem.encoders[1].pos]);
                     self.rev_progress_at_ms = now_ms;
                     act.dock_stage = Some(self.stage.as_str());
                     act.face = Some((Emotion::Docking, Some("REVERSING IN".to_string()), (0.0, 0.0)));
+                } else if err.abs() < 0.26 {
+                    // Fine pulsed trim above stiction so we land within 3.4° without overshooting or stalling!
+                    let s = err.signum();
+                    if (now_ms % 200) < 100 {
+                        act.motors = Some((-0.38 * s, 0.38 * s, 0.0, 0.0, 180));
+                    } else {
+                        act.motors = Some((0.0, 0.0, 0.0, 0.0, 180));
+                    }
                 } else {
                     let s = err.signum();
-                    let spd = (0.15 + err.abs() * 0.16).clamp(0.15, 0.34);
+                    let spd = (0.36 + err.abs() * 0.05).clamp(0.36, 0.46);
                     act.motors = Some((-spd * s, spd * s, 0.0, 0.0, 220));
                 }
             }
@@ -644,13 +672,13 @@ impl DockingController {
                     }
                 } else if partial_contact {
                     let wig = if (now_ms / 160) % 2 == 0 { 1.0 } else { -1.0 };
-                    act.motors = Some((-0.22 + 0.12 * wig, -0.22 - 0.12 * wig, 0.0, 0.0, 200));
+                    act.motors = Some((-0.37 + 0.06 * wig, -0.37 - 0.06 * wig, 0.0, 0.0, 200));
                 } else {
                     let yaw_err = normalize_angle(self.spin_target_yaw - pose.yaw_rad);
-                    let yaw_corr = (yaw_err * 0.55).clamp(-0.14, 0.14);
+                    let yaw_corr = (yaw_err * 0.45).clamp(-0.10, 0.10);
                     act.motors = Some((
-                        (-0.38 - yaw_corr).clamp(-0.50, -0.20),
-                        (-0.38 + yaw_corr).clamp(-0.50, -0.20),
+                        (-0.41 - yaw_corr).clamp(-0.54, -0.31),
+                        (-0.41 + yaw_corr).clamp(-0.54, -0.31),
                         0.0,
                         0.0,
                         240,
@@ -696,10 +724,16 @@ impl DockingController {
                         let err = normalize_angle(des_yaw - pose.yaw_rad);
                         if err.abs() > 0.32 {
                             let s = err.signum();
-                            act.motors = Some((-0.30 * s, 0.30 * s, 0.0, head_level_cmd, 240));
+                            act.motors = Some((-0.42 * s, 0.42 * s, 0.0, head_level_cmd, 240));
                         } else {
-                            let turn = (err * 0.50).clamp(-0.15, 0.15);
-                            act.motors = Some((0.36 - turn, 0.36 + turn, 0.0, head_level_cmd, 240));
+                            let turn = (err * 0.40).clamp(-0.10, 0.10);
+                            act.motors = Some((
+                                (0.42 - turn).clamp(0.32, 0.56),
+                                (0.42 + turn).clamp(0.32, 0.56),
+                                0.0,
+                                head_level_cmd,
+                                240,
+                            ));
                         }
                     }
                 } else {
@@ -722,10 +756,10 @@ impl DockingController {
                         normalize_angle(self.retry_anchor_yaw - self.retry_shift_dir * 0.25)
                     };
                     let yaw_err = normalize_angle(target_yaw - pose.yaw_rad);
-                    let turn = (yaw_err * 0.48).clamp(-0.26, 0.26);
+                    let turn = (yaw_err * 0.48).clamp(-0.20, 0.20);
                     act.motors = Some((
-                        (0.48 - turn).clamp(0.10, 0.64),
-                        (0.48 + turn).clamp(0.10, 0.64),
+                        (0.52 - turn).clamp(0.32, 0.72),
+                        (0.52 + turn).clamp(0.32, 0.72),
                         0.0,
                         head_level_cmd,
                         250,
