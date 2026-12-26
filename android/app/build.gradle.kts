@@ -10,9 +10,25 @@ val defaultServerUrl = (project.findProperty("vectorBrainDefaultUrl") as String?
     ?.replace("\"", "")
     ?: ""
 
+val customDebugKeystorePath = (project.findProperty("androidDebugKeystore") as String?)
+    ?.trim()
+    ?.takeIf { it.isNotEmpty() }
+    ?: System.getenv("ANDROID_DEBUG_KEYSTORE")?.trim()?.takeIf { it.isNotEmpty() }
+
 android {
     namespace = "io.github.esko997.vectorbrain"
     compileSdk = 35
+
+    signingConfigs {
+        getByName("debug") {
+            if (customDebugKeystorePath != null) {
+                storeFile = file(customDebugKeystorePath)
+                storePassword = (project.findProperty("androidDebugStorePassword") as String?) ?: "android"
+                keyAlias = (project.findProperty("androidDebugKeyAlias") as String?) ?: "androiddebugkey"
+                keyPassword = (project.findProperty("androidDebugKeyPassword") as String?) ?: "android"
+            }
+        }
+    }
 
     defaultConfig {
         applicationId = "io.github.esko997.vectorbrain"
