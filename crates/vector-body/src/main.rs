@@ -392,6 +392,7 @@ fn run_daemon(esn: &str, hw: u32, brain_url: &str, cam_fps: u8) -> Result<()> {
                     battery_volts: snap.battery_volts,
                     charger_volts: snap.charger_volts,
                     on_charger: snap.charger_volts > 4.0,
+                    battery_flags: snap.battery_flags,
                     body_temp_c: snap.body_temp_c,
                     touch_raw: snap.touch_raw,
                     touched,

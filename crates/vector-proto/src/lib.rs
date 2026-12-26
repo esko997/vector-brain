@@ -130,6 +130,9 @@ pub struct TelemetryFrame {
     pub battery_volts: f32,
     pub charger_volts: f32,
     pub on_charger: bool,
+    /// Raw Spine `battery_flags` bitmask (e.g. syscon battery-disconnected float after full charge)
+    #[serde(default)]
+    pub battery_flags: u16,
     pub body_temp_c: i16,
     pub touch_raw: u16,
     pub touched: bool,

@@ -519,7 +519,13 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
             let now_epoch = now_ms();
             let launch = {
                 let mut sched = state.schedule.write().await;
-                if sched.due_to_launch(now_epoch, local_hour, telem.on_charger, telem.battery_volts) {
+                // Recognize Anki syscon's post-full-charge battery-disconnect float rail (~3.56V on dock)
+                let eff_launch_v = if telem.on_charger && (3.52..=3.61).contains(&telem.battery_volts) {
+                    4.18
+                } else {
+                    telem.battery_volts
+                };
+                if sched.due_to_launch(now_epoch, local_hour, telem.on_charger, eff_launch_v) {
                     sched.last_run_ms = now_epoch;
                     Some((sched.max_run_mins, sched.silent_night_mode))
                 } else {

@@ -468,12 +468,12 @@ impl SafetyGuardian {
                         let delta_rad = pitch_rad - base;
                         pitch_drop_deg = (-delta_rad).to_degrees();
                         let net_fwd = out.left + out.right;
+                        // Require an actual low front IR reading (near mid-air threshold, NEVER a
+                        // wood-plank / rug drop from 700 -> 480!) to corroborate a 5° pitch tilt.
                         let front_low = spine.cliffs[0]
                             < self.config.cliff_thresholds[0].saturating_add(75)
                             || spine.cliffs[1]
-                                < self.config.cliff_thresholds[1].saturating_add(75)
-                            || (self.floor_ema[0] as u16).saturating_sub(spine.cliffs[0]) >= 140
-                            || (self.floor_ema[1] as u16).saturating_sub(spine.cliffs[1]) >= 140;
+                                < self.config.cliff_thresholds[1].saturating_add(75);
                         if net_fwd > 0.10 && pitch_drop_deg > 28.0 {
                             self.nose_drop_frames = self.nose_drop_frames.saturating_add(1).min(20);
                         } else {
@@ -893,6 +893,14 @@ mod tests {
         let (m_ok, trip_ok) = g.evaluate(&snap, Some(&accel_jerk), now);
         assert_eq!(trip_ok, SafetyTrip::None);
         assert!(m_ok.left > 0.4);
+
+        // Rolling from light hardwood (720) onto a darker plank/rug (474) with 6.5 deg accel pitch
+        // MUST NOT false-trip (474 is still solidly on the floor, 7x above mid-air!).
+        snap.cliffs = [474, 772, 599, 440];
+        let plank_pitch = ImuSample { gyro_dps: [0.0; 3], accel_g: [-0.993, 0.0, -0.113] };
+        let (m_plank, trip_plank) = g.evaluate(&snap, Some(&plank_pitch), now);
+        assert_eq!(trip_plank, SafetyTrip::None, "solid dark plank/rug must NOT trigger IMU cliff veto");
+        assert!(m_plank.left > 0.4);
 
         // Real 8-degree nose-down pitch corroborated by low front IR -> instant cliff veto!
         snap.cliffs = [110, 820, 660, 700];

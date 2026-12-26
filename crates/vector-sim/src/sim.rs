@@ -270,6 +270,7 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
             battery_volts: 3.92,
             charger_volts,
             on_charger,
+            battery_flags: 0,
             body_temp_c: 34,
             touch_raw: 650,
             touched: false,

@@ -52,8 +52,11 @@ pub struct BatteryStatus {
 }
 
 /// Estimate Vector 2.0 1S 600 mAh LiPo percentage & health from pack voltage.
-/// Compensates for ~0.10 V charging IR rise so percentage stays smooth on/off the charger.
+/// Compensates for ~0.10 V charging IR rise so percentage stays smooth on/off the charger,
+/// and recognizes Anki `syscon`'s post-full-charge battery-disconnect float rail (~3.55..3.61 V
+/// while sitting on a 5 V charger after charge completion).
 pub fn estimate_battery_status(volts: f32, on_charger: bool, return_volts: f32) -> BatteryStatus {
+    let syscon_full_float = on_charger && (3.52..=3.61).contains(&volts);
     let eff_v = if on_charger { volts - 0.10 } else { volts };
     const CURVE: [(f32, f32); 8] = [
         (3.50, 0.0),
@@ -65,7 +68,9 @@ pub fn estimate_battery_status(volts: f32, on_charger: bool, return_volts: f32) 
         (3.98, 85.0),
         (4.12, 100.0),
     ];
-    let pct_f = if volts < 2.0 {
+    let pct_f = if syscon_full_float {
+        100.0
+    } else if volts < 2.0 {
         0.0
     } else if eff_v <= CURVE[0].0 {
         0.0
@@ -885,6 +890,11 @@ mod tests {
         let full = estimate_battery_status(4.22, true, 3.65);
         assert_eq!(full.percent, 100);
         assert_eq!(full.state, "full");
+
+        // Anki syscon disconnects the pack on charger once full, reading ~3.56V Vsys float rail
+        let float_full = estimate_battery_status(3.565, true, 3.65);
+        assert_eq!(float_full.percent, 100);
+        assert_eq!(float_full.state, "full");
 
         // Charging voltage rise compensation: 3.90V on charger should read lower % than 3.90V off charger
         let on_chg = estimate_battery_status(3.90, true, 3.65);
