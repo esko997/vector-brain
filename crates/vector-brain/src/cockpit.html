@@ -334,7 +334,17 @@ function appendLog(entry) {
   const d = document.createElement('div');
   d.className = 'log-line';
   const t = new Date(entry.ts_ms).toLocaleTimeString();
-  d.innerHTML = `<span style="color:#60748a">${t}</span> <span class="log-k">[${entry.kind}]</span>${entry.message}`;
+  // Log text comes from the robot / LLM / transcripts: never interpret it as HTML
+  const ts = document.createElement('span');
+  ts.style.color = '#60748a';
+  ts.textContent = t;
+  const kind = document.createElement('span');
+  kind.className = 'log-k';
+  kind.textContent = `[${entry.kind}]`;
+  d.appendChild(ts);
+  d.appendChild(document.createTextNode(' '));
+  d.appendChild(kind);
+  d.appendChild(document.createTextNode(String(entry.message ?? '')));
   box.appendChild(d);
   while (box.children.length > 80) box.removeChild(box.firstChild);
   box.scrollTop = box.scrollHeight;

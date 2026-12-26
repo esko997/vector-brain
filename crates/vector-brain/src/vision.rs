@@ -189,7 +189,8 @@ pub struct VisionResult {
     pub charger_source: &'static str,
     pub tags: Vec<DetectedTag>,
     pub fingerprint: VisualFingerprint,
-    /// 16-column wide-FOV monocular floor-obstacle distance estimates (mm) across [-HFOV/2..+HFOV/2]
+    /// 16-column wide-FOV monocular floor-obstacle range estimates (mm, measured along each column's
+    /// bearing, not forward depth) across [-HFOV/2..+HFOV/2]
     pub obstacle_rays_mm: [Option<f32>; 16],
 }
 
@@ -399,7 +400,13 @@ pub fn scan_floor_obstacles(
         if let Some(hy) = hit_y {
             let dy_below_horizon = (hy as f32 - horizon_y).max(4.0);
             // Ground-plane projection: dist = cam_height * fy / dy_below_horizon
-            let dist_mm = (CAM_HEIGHT_MM * fy / dy_below_horizon).clamp(90.0, 1400.0);
+            let depth_mm = CAM_HEIGHT_MM * fy / dy_below_horizon;
+            // That is forward depth along the optical axis; the map casts each ray along its
+            // column bearing, so convert to range along that bearing (same linear column->bearing
+            // mapping as `SpatialMap::project_vision_obstacles`).
+            let cx_norm = ((col as f32 + 0.5) / 16.0) * 2.0 - 1.0;
+            let bearing = cx_norm * CAM_HFOV_RAD * 0.5;
+            let dist_mm = (depth_mm / bearing.cos().max(0.5)).clamp(90.0, 1400.0);
             rays[col] = Some(dist_mm);
         }
     }

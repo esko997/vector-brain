@@ -1,11 +1,31 @@
 use crate::spine::SpineSnapshot;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::Path;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use vector_proto::{CliffCalibStage, ImuSample, SafetyTrip};
 
 const SAFETY_CONFIG_PATH: &str = "/data/dev/safety.json";
+
+/// Floor/caps for cliff thresholds; also applied to remotely supplied and persisted values so a
+/// bad `SetSafetyConfig` (e.g. zeros) can never disable cliff stops.
+const CLIFF_THRESHOLD_MIN: u16 = 15;
+const CLIFF_THRESHOLD_MAX: u16 = 95;
+/// Cap once a two-point Air calibration exists.
+const CLIFF_THRESHOLD_MAX_AIR_CALIBRATED: u16 = 115;
+const LOW_BATTERY_VOLTS_MIN: f32 = 3.4;
+const LOW_BATTERY_VOLTS_MAX: f32 = 4.0;
+const LOW_BATTERY_VOLTS_DEFAULT: f32 = 3.65;
+
+/// Spine sensor data older than this is treated as invalid (motors forced to zero).
+const SENSOR_STALE_AFTER: Duration = Duration::from_millis(100);
+/// Consecutive failed IMU reads before the IMU is considered faulted (motors forced to zero).
+const IMU_FAULT_AFTER_FAILURES: u8 = 10;
+/// |accel| at or below this (g) from a successful read counts as free-fall...
+const FREEFALL_ACCEL_G: f32 = 0.1;
+/// ...once seen on this many consecutive successful reads (rejects a single glitched sample).
+const FREEFALL_FRAMES: u8 = 3;
 
 fn default_air_baseline() -> [u16; 4] {
     // Typical Vector 2.0 open mid-air IR cliff readings [FL, FR, BL, BR]
@@ -37,7 +57,7 @@ impl Default for SafetyConfig {
             cliff_baseline: [240, 240, 240, 240],
             cliff_air: default_air_baseline(),
             air_calibrated: false,
-            low_battery_volts: 3.65,
+            low_battery_volts: LOW_BATTERY_VOLTS_DEFAULT,
             max_body_temp_c: 62,
             quiet_mode: false,
         }
@@ -46,13 +66,15 @@ impl Default for SafetyConfig {
 
 impl SafetyConfig {
     pub fn load() -> Self {
-        if Path::new(SAFETY_CONFIG_PATH).exists() {
-            if let Ok(text) = fs::read_to_string(SAFETY_CONFIG_PATH) {
+        Self::load_from(Path::new(SAFETY_CONFIG_PATH))
+    }
+
+    fn load_from(path: &Path) -> Self {
+        if path.exists() {
+            if let Ok(text) = fs::read_to_string(path) {
                 if let Ok(mut cfg) = serde_json::from_str::<Self>(&text) {
-                    let cap = if cfg.air_calibrated { 115 } else { 95 };
-                    for t in &mut cfg.cliff_thresholds {
-                        *t = (*t).clamp(15, cap);
-                    }
+                    // Clamp legacy over-high thresholds and any out-of-range persisted values
+                    cfg.sanitize();
                     return cfg;
                 }
             }
@@ -60,10 +82,70 @@ impl SafetyConfig {
         Self::default()
     }
 
-    pub fn save(&self) {
-        if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = fs::write(SAFETY_CONFIG_PATH, json);
+    fn threshold_cap(&self) -> u16 {
+        if self.air_calibrated {
+            CLIFF_THRESHOLD_MAX_AIR_CALIBRATED
+        } else {
+            CLIFF_THRESHOLD_MAX
         }
+    }
+
+    /// Clamp all remotely settable / persisted values into their safe ranges.
+    pub fn sanitize(&mut self) {
+        let cap = self.threshold_cap();
+        for t in &mut self.cliff_thresholds {
+            *t = (*t).clamp(CLIFF_THRESHOLD_MIN, cap);
+        }
+        self.low_battery_volts = if self.low_battery_volts.is_finite() {
+            self.low_battery_volts
+                .clamp(LOW_BATTERY_VOLTS_MIN, LOW_BATTERY_VOLTS_MAX)
+        } else {
+            LOW_BATTERY_VOLTS_DEFAULT
+        };
+    }
+
+    /// Apply a (remote) partial config update; every value is clamped before use.
+    pub fn apply_update(
+        &mut self,
+        cliff_thresholds: Option<[u16; 4]>,
+        quiet_mode: Option<bool>,
+        low_battery_volts: Option<f32>,
+    ) {
+        if let Some(t) = cliff_thresholds {
+            self.cliff_thresholds = t;
+        }
+        if let Some(q) = quiet_mode {
+            self.quiet_mode = q;
+        }
+        if let Some(v) = low_battery_volts {
+            self.low_battery_volts = v;
+        }
+        self.sanitize();
+    }
+
+    pub fn save(&self) {
+        if let Err(e) = self.save_to(Path::new(SAFETY_CONFIG_PATH)) {
+            eprintln!("[safety] Failed to save {}: {}", SAFETY_CONFIG_PATH, e);
+        }
+    }
+
+    /// Atomic save: write a temp file in the same directory, fsync, then rename over the target.
+    fn save_to(&self, path: &Path) -> std::io::Result<()> {
+        let json = serde_json::to_string_pretty(self)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        let mut tmp_name = path.as_os_str().to_os_string();
+        tmp_name.push(".tmp");
+        let tmp = PathBuf::from(tmp_name);
+        let res = (|| -> std::io::Result<()> {
+            let mut f = fs::File::create(&tmp)?;
+            f.write_all(json.as_bytes())?;
+            f.sync_all()?;
+            fs::rename(&tmp, path)
+        })();
+        if res.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        res
     }
 
     /// Compute optimal per-sensor thresholds from two-point (air, dark_floor) baselines.
@@ -71,7 +153,7 @@ impl SafetyConfig {
     /// never pushes thresholds into adjacent dark wood grain while pitch-black rugs still stay safe.
     pub fn recompute_thresholds(&mut self) -> [u16; 4] {
         let mut thresh = [0u16; 4];
-        let hard_cap = if self.air_calibrated { 115 } else { 95 };
+        let hard_cap = self.threshold_cap();
         for i in 0..4 {
             let air = self.cliff_air[i].min(95);
             let floor = self.cliff_baseline[i];
@@ -125,13 +207,18 @@ pub struct SafetyGuardian {
     pitch_ema: Option<f32>,
     head_quiet_frames: u16,
     last_head_enc: Option<i32>,
+    imu_fail_count: u8,
+    freefall_count: u8,
     touch_baseline: f32,
 }
 
 impl SafetyGuardian {
     pub fn new() -> Self {
+        Self::with_config(SafetyConfig::load())
+    }
+
+    fn with_config(config: SafetyConfig) -> Self {
         let now = Instant::now();
-        let config = SafetyConfig::load();
         let floor_ema = config.cliff_baseline.map(|v| v as f32);
         Self {
             config,
@@ -152,6 +239,8 @@ impl SafetyGuardian {
             pitch_ema: None,
             head_quiet_frames: 0,
             last_head_enc: None,
+            imu_fail_count: 0,
+            freefall_count: 0,
             touch_baseline: 0.0,
         }
     }
@@ -229,7 +318,28 @@ impl SafetyGuardian {
     }
 
     /// Evaluate all local <20ms safety reflexes and return safe motor outputs.
-    pub fn evaluate(&mut self, spine: &SpineSnapshot, imu: &ImuSample, now: Instant) -> (MotorRequest, SafetyTrip) {
+    /// `imu` is `None` when this tick's IMU read failed.
+    pub fn evaluate(
+        &mut self,
+        spine: &SpineSnapshot,
+        imu: Option<&ImuSample>,
+        now: Instant,
+    ) -> (MotorRequest, SafetyTrip) {
+        // 0. Stale / missing Spine data: nothing below can be trusted, so stop everything.
+        //    (Reported as LinkTimeout: the closest existing trip, here meaning the body-board link.)
+        if !spine.is_fresh(now, SENSOR_STALE_AFTER) {
+            self.stall_since = None;
+            self.last_trip = SafetyTrip::LinkTimeout;
+            self.last_trip_detail = match spine.rx_at {
+                Some(t) => format!(
+                    "spine sensor data stale ({} ms)",
+                    now.saturating_duration_since(t).as_millis()
+                ),
+                None => "no spine sensor data".to_string(),
+            };
+            return (MotorRequest::default(), SafetyTrip::LinkTimeout);
+        }
+
         let mut out = if now <= self.motor_deadline {
             self.motor_req
         } else {
@@ -311,7 +421,25 @@ impl SafetyGuardian {
         }
 
         // 3. BMI160 IMU pitch-drop hard veto (detects nose tipping down over a stair/ledge!)
-        let accel_mag = (imu.accel_g[0].powi(2) + imu.accel_g[1].powi(2) + imu.accel_g[2].powi(2)).sqrt();
+        let accel_mag = imu.map(|s| {
+            (s.accel_g[0].powi(2) + s.accel_g[1].powi(2) + s.accel_g[2].powi(2)).sqrt()
+        });
+        match accel_mag {
+            Some(a) => {
+                self.imu_fail_count = 0;
+                // Sustained near-zero |a| from a good read is true free-fall (or a dead sensor): either way stop.
+                if a <= FREEFALL_ACCEL_G {
+                    self.freefall_count = self.freefall_count.saturating_add(1);
+                } else {
+                    self.freefall_count = 0;
+                }
+            }
+            None => {
+                self.imu_fail_count = self.imu_fail_count.saturating_add(1);
+            }
+        }
+        let imu_fault = self.imu_fail_count >= IMU_FAULT_AFTER_FAILURES;
+        let freefall = self.freefall_count >= FREEFALL_FRAMES;
         let head_enc = spine.encoders[3].pos;
         let head_delta = self.last_head_enc.map(|p| (head_enc - p).abs()).unwrap_or(0);
         self.last_head_enc = Some(head_enc);
@@ -324,6 +452,7 @@ impl SafetyGuardian {
 
         let mut imu_nose_drop = false;
         let mut pitch_drop_deg = 0.0f32;
+        if let (Some(imu), Some(accel_mag)) = (imu, accel_mag) {
         if accel_mag > 0.65 && accel_mag < 1.45 && self.head_quiet_frames >= 10 {
             // Level head: accel_g[0] ≈ -1g, accel_g[2] ≈ 0; nose dipping down makes pitch more negative
             let pitch_rad = imu.accel_g[2].atan2((-imu.accel_g[0]).max(0.1));
@@ -343,15 +472,26 @@ impl SafetyGuardian {
                 }
             }
         }
+        }
 
         // 4. Pickup / severe tilt detection from IMU accel + all-4-cliff drop
         let all_cliffs_open = mask == 0b1111;
-        let shock_or_freefall = accel_mag > 0.1 && (accel_mag < 0.55 || accel_mag > 1.75);
-        if all_cliffs_open || shock_or_freefall {
+        let shock_or_tilt =
+            matches!(accel_mag, Some(a) if a > FREEFALL_ACCEL_G && (a < 0.55 || a > 1.75));
+        if imu_fault {
+            // No pickup/tilt protection without the IMU: stop all motors.
+            // (Reported as PickedUp: the closest existing trip variant.)
+            out = MotorRequest::default();
+            trip = SafetyTrip::PickedUp;
+            detail = format!("imu fault: {} consecutive read failures", self.imu_fail_count);
+        } else if all_cliffs_open || shock_or_tilt || freefall {
             out.left = 0.0;
             out.right = 0.0;
             trip = SafetyTrip::PickedUp;
-            detail = format!("picked_up cliffs={:?} |a|={:.2}g", spine.cliffs, accel_mag);
+            detail = match accel_mag {
+                Some(a) => format!("picked_up cliffs={:?} |a|={:.2}g", spine.cliffs, a),
+                None => format!("picked_up cliffs={:?} |a|=n/a", spine.cliffs),
+            };
         } else if imu_nose_drop {
             out.left = 0.0;
             out.right = 0.0;
@@ -445,6 +585,226 @@ impl SafetyGuardian {
 mod tests {
     use super::*;
 
+    const LEVEL: ImuSample = ImuSample {
+        gyro_dps: [0.0; 3],
+        accel_g: [-1.0, 0.0, 0.0],
+    };
+
+    fn good_snapshot(rx_at: Instant) -> SpineSnapshot {
+        SpineSnapshot {
+            valid: true,
+            rx_at: Some(rx_at),
+            cliffs: [400; 4],
+            battery_volts: 4.0,
+            body_temp_c: 30,
+            ..SpineSnapshot::default()
+        }
+    }
+
+    fn driving_guardian() -> SafetyGuardian {
+        let mut g = SafetyGuardian::with_config(SafetyConfig::default());
+        g.set_motor_request(
+            MotorRequest {
+                left: 0.2,
+                right: 0.2,
+                lift: 0.1,
+                head: 0.1,
+            },
+            2000,
+        );
+        g
+    }
+
+    #[test]
+    fn sanitize_clamps_thresholds_and_battery() {
+        let mut cfg = SafetyConfig::default();
+        cfg.apply_update(Some([0, 14, 96, 60_000]), Some(true), Some(0.0));
+        assert_eq!(
+            cfg.cliff_thresholds,
+            [
+                CLIFF_THRESHOLD_MIN,
+                CLIFF_THRESHOLD_MIN,
+                CLIFF_THRESHOLD_MAX,
+                CLIFF_THRESHOLD_MAX
+            ]
+        );
+        assert!(cfg.quiet_mode);
+        assert_eq!(cfg.low_battery_volts, LOW_BATTERY_VOLTS_MIN);
+
+        cfg.apply_update(None, None, Some(9.9));
+        assert_eq!(cfg.low_battery_volts, LOW_BATTERY_VOLTS_MAX);
+        cfg.apply_update(None, None, Some(f32::NAN));
+        assert_eq!(cfg.low_battery_volts, LOW_BATTERY_VOLTS_DEFAULT);
+
+        // In-range values pass through untouched
+        cfg.apply_update(Some([20, 40, 60, 80]), Some(false), Some(3.7));
+        assert_eq!(cfg.cliff_thresholds, [20, 40, 60, 80]);
+        assert!(!cfg.quiet_mode);
+        assert_eq!(cfg.low_battery_volts, 3.7);
+    }
+
+    #[test]
+    fn save_is_atomic_and_load_clamps() {
+        let dir = std::env::temp_dir().join(format!("vector-body-safety-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("safety.json");
+
+        // Missing file -> defaults
+        assert_eq!(
+            SafetyConfig::load_from(&path).cliff_thresholds,
+            SafetyConfig::default().cliff_thresholds
+        );
+
+        // A persisted file with disabled cliff stops / absurd battery level is clamped on load
+        let mut bad = SafetyConfig::default();
+        bad.cliff_thresholds = [0, 0, 500, 0];
+        bad.low_battery_volts = 1.0;
+        bad.save_to(&path).unwrap();
+        assert!(path.exists());
+        assert!(!dir.join("safety.json.tmp").exists(), "temp file must be renamed away");
+
+        let loaded = SafetyConfig::load_from(&path);
+        assert_eq!(
+            loaded.cliff_thresholds,
+            [
+                CLIFF_THRESHOLD_MIN,
+                CLIFF_THRESHOLD_MIN,
+                CLIFF_THRESHOLD_MAX,
+                CLIFF_THRESHOLD_MIN
+            ]
+        );
+        assert_eq!(loaded.low_battery_volts, LOW_BATTERY_VOLTS_MIN);
+
+        // Overwriting an existing file works too
+        SafetyConfig::default().save_to(&path).unwrap();
+        assert_eq!(
+            SafetyConfig::load_from(&path).cliff_thresholds,
+            SafetyConfig::default().cliff_thresholds
+        );
+
+        // Corrupt file -> defaults
+        fs::write(&path, b"{ not json").unwrap();
+        assert_eq!(
+            SafetyConfig::load_from(&path).cliff_thresholds,
+            SafetyConfig::default().cliff_thresholds
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fresh_data_passes_motor_request() {
+        let mut g = driving_guardian();
+        let now = Instant::now();
+        let (out, trip) = g.evaluate(&good_snapshot(now), Some(&LEVEL), now);
+        assert_eq!(trip, SafetyTrip::None);
+        assert_eq!(out.left, 0.2);
+        assert_eq!(out.right, 0.2);
+        assert_eq!(out.lift, 0.1);
+        assert_eq!(out.head, 0.1);
+    }
+
+    #[test]
+    fn stale_spine_data_stops_all_motors() {
+        let mut g = driving_guardian();
+        let rx = Instant::now();
+
+        let (out, trip) = g.evaluate(&good_snapshot(rx), Some(&LEVEL), rx + Duration::from_millis(90));
+        assert_eq!(trip, SafetyTrip::None);
+        assert_eq!(out.left, 0.2);
+
+        let (out, trip) = g.evaluate(&good_snapshot(rx), Some(&LEVEL), rx + Duration::from_millis(150));
+        assert_eq!(trip, SafetyTrip::LinkTimeout);
+        assert_eq!((out.left, out.right, out.lift, out.head), (0.0, 0.0, 0.0, 0.0));
+        assert!(g.last_trip_detail.contains("stale"));
+
+        // Never-received snapshot is also invalid
+        let (out, trip) = g.evaluate(&SpineSnapshot::default(), Some(&LEVEL), rx);
+        assert_eq!(trip, SafetyTrip::LinkTimeout);
+        assert_eq!((out.left, out.right, out.lift, out.head), (0.0, 0.0, 0.0, 0.0));
+
+        // Recovers once data is fresh again
+        let (out, trip) = g.evaluate(&good_snapshot(rx), Some(&LEVEL), rx);
+        assert_eq!(trip, SafetyTrip::None);
+        assert_eq!(out.left, 0.2);
+    }
+
+    #[test]
+    fn repeated_imu_failures_stop_all_motors() {
+        let mut g = driving_guardian();
+        let now = Instant::now();
+        let snap = good_snapshot(now);
+
+        for _ in 0..(IMU_FAULT_AFTER_FAILURES - 1) {
+            let (out, trip) = g.evaluate(&snap, None, now);
+            assert_eq!(trip, SafetyTrip::None);
+            assert_eq!(out.left, 0.2);
+        }
+        let (out, trip) = g.evaluate(&snap, None, now);
+        assert_eq!(trip, SafetyTrip::PickedUp);
+        assert_eq!((out.left, out.right, out.lift, out.head), (0.0, 0.0, 0.0, 0.0));
+        assert!(g.last_trip_detail.contains("imu fault"));
+
+        // A good read clears the fault
+        let (out, trip) = g.evaluate(&snap, Some(&LEVEL), now);
+        assert_eq!(trip, SafetyTrip::None);
+        assert_eq!(out.left, 0.2);
+    }
+
+    #[test]
+    fn sustained_zero_accel_is_freefall() {
+        let mut g = driving_guardian();
+        let now = Instant::now();
+        let snap = good_snapshot(now);
+        let zero = ImuSample::default();
+
+        for _ in 0..(FREEFALL_FRAMES - 1) {
+            let (out, trip) = g.evaluate(&snap, Some(&zero), now);
+            assert_eq!(trip, SafetyTrip::None);
+            assert_eq!(out.left, 0.2);
+        }
+        let (out, trip) = g.evaluate(&snap, Some(&zero), now);
+        assert_eq!(trip, SafetyTrip::PickedUp);
+        assert_eq!((out.left, out.right), (0.0, 0.0));
+
+        let (_, trip) = g.evaluate(&snap, Some(&LEVEL), now);
+        assert_eq!(trip, SafetyTrip::None);
+    }
+
+    #[test]
+    fn low_or_high_accel_is_pickup() {
+        let mut g = driving_guardian();
+        let now = Instant::now();
+        let snap = good_snapshot(now);
+        for a in [0.3f32, 2.0] {
+            let s = ImuSample {
+                gyro_dps: [0.0; 3],
+                accel_g: [a, 0.0, 0.0],
+            };
+            let (out, trip) = g.evaluate(&snap, Some(&s), now);
+            assert_eq!(trip, SafetyTrip::PickedUp);
+            assert_eq!((out.left, out.right), (0.0, 0.0));
+        }
+    }
+
+    #[test]
+    fn front_cliff_blocks_forward_after_debounce() {
+        let mut g = driving_guardian();
+        let now = Instant::now();
+        let mut snap = good_snapshot(now);
+        snap.cliffs = [10, 400, 400, 400];
+
+        let (out, trip) = g.evaluate(&snap, Some(&LEVEL), now);
+        assert_eq!(trip, SafetyTrip::None, "first frame is debounced");
+        assert_eq!(out.left, 0.2);
+
+        let (out, trip) = g.evaluate(&snap, Some(&LEVEL), now);
+        assert_eq!(trip, SafetyTrip::Cliff);
+        assert_eq!((out.left, out.right), (0.0, 0.0));
+        assert_eq!(g.cliff_mask, 0b0001);
+    }
+
+
     #[test]
     fn two_point_calibration_balances_air_and_dark_floors() {
         let mut cfg = SafetyConfig::default();
@@ -469,47 +829,47 @@ mod tests {
 
     #[test]
     fn multi_sensor_cliff_halts_on_first_frame_while_single_debounces() {
-        let mut g = SafetyGuardian::new();
+        let mut g = SafetyGuardian::with_config(SafetyConfig::default());
         g.config.cliff_thresholds = [60, 75, 55, 45];
         let now = Instant::now();
         g.set_motor_request(MotorRequest { left: 0.5, right: 0.5, lift: 0.0, head: 0.0 }, 500);
         let imu = ImuSample { gyro_dps: [0.0; 3], accel_g: [-1.0, 0.0, 0.0] };
 
         // 1-frame single-sensor glitch -> tolerated (debounced)
-        let mut snap = SpineSnapshot::default();
+        let mut snap = good_snapshot(now);
         snap.cliffs = [40, 600, 600, 600];
-        let (m1, t1) = g.evaluate(&snap, &imu, now);
+        let (m1, t1) = g.evaluate(&snap, Some(&imu), now);
         assert_eq!(t1, SafetyTrip::None);
         assert!(m1.left > 0.4);
 
         // 2nd consecutive frame on single sensor -> trips!
-        let (m2, t2) = g.evaluate(&snap, &imu, now);
+        let (m2, t2) = g.evaluate(&snap, Some(&imu), now);
         assert_eq!(t2, SafetyTrip::Cliff);
         assert_eq!(m2.left, 0.0);
 
         // Reset, then test 2-sensor simultaneous drop -> instant 1-frame halt!
         snap.cliffs = [600, 600, 600, 600];
-        let _ = g.evaluate(&snap, &imu, now);
+        let _ = g.evaluate(&snap, Some(&imu), now);
         snap.cliffs = [40, 50, 600, 600];
-        let (m3, t3) = g.evaluate(&snap, &imu, now);
+        let (m3, t3) = g.evaluate(&snap, Some(&imu), now);
         assert_eq!(t3, SafetyTrip::Cliff);
         assert_eq!(m3.left, 0.0);
     }
 
     #[test]
     fn imu_nose_drop_triggers_cliff_veto() {
-        let mut g = SafetyGuardian::new();
+        let mut g = SafetyGuardian::with_config(SafetyConfig::default());
         let now = Instant::now();
         g.set_motor_request(MotorRequest { left: 0.45, right: 0.45, lift: 0.0, head: 0.0 }, 500);
-        let mut snap = SpineSnapshot::default();
+        let mut snap = good_snapshot(now);
         snap.cliffs = [450, 450, 450, 450];
         let level = ImuSample { gyro_dps: [0.0; 3], accel_g: [-1.0, 0.0, 0.0] };
         for _ in 0..14 {
-            let _ = g.evaluate(&snap, &level, now);
+            let _ = g.evaluate(&snap, Some(&level), now);
         }
         // Sudden 10-degree nose-down pitch over stair edge
         let pitched = ImuSample { gyro_dps: [0.0; 3], accel_g: [-0.985, 0.0, -0.174] };
-        let (m, trip) = g.evaluate(&snap, &pitched, now);
+        let (m, trip) = g.evaluate(&snap, Some(&pitched), now);
         assert_eq!(trip, SafetyTrip::Cliff);
         assert_eq!(m.left, 0.0);
     }

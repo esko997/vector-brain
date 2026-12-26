@@ -1,5 +1,8 @@
 use crate::mcp;
-use crate::state::{now_ms, AutonomyMode, BrainState, FlashlightPolicy};
+use crate::state::{
+    now_ms, sanitize_body_command, AutonomyMode, BodyLink, BrainState, ControlQueue,
+    FlashlightPolicy,
+};
 use crate::vision;
 use crate::voice::process_user_prompt;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -10,13 +13,23 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc;
 use vector_proto::{
     frame_tag, BodyCommand, BodyEvent, ChirpPreset, CliffCalibStage, Emotion, FlashlightMode,
 };
 
 const COCKPIT_HTML: &str = include_str!("cockpit.html");
+
+/// Close the body socket when nothing (telemetry, mic, pong) arrived for this long.
+const BODY_READ_TIMEOUT: Duration = Duration::from_secs(5);
+/// Interval of WebSocket pings to the body so half-open sockets are noticed.
+const BODY_PING_INTERVAL: Duration = Duration::from_secs(2);
+/// Give up on a body socket whose send buffer stays blocked this long.
+const BODY_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub fn router(state: Arc<BrainState>) -> Router {
     Router::new()
@@ -103,7 +116,8 @@ async fn api_command(
     State(state): State<Arc<BrainState>>,
     Json(cmd): Json<BodyCommand>,
 ) -> Json<Value> {
-    let ok = state.send_body_cmd(cmd).await;
+    // Never forward raw client values: clamp to the ranges the body accepts
+    let ok = state.send_body_cmd(sanitize_body_command(cmd)).await;
     Json(json!({ "ok": ok }))
 }
 
@@ -354,11 +368,13 @@ async fn api_quiet(
     Json(json!({ "ok": true, "quiet_enabled": enabled, "quiet_now": now }))
 }
 
-async fn api_mcp(
-    State(state): State<Arc<BrainState>>,
-    Json(req): Json<Value>,
-) -> Json<Value> {
-    Json(mcp::handle_jsonrpc(state, req).await)
+async fn api_mcp(State(state): State<Arc<BrainState>>, body: axum::body::Bytes) -> Response {
+    // Parsed by hand (no `Json` extractor) so malformed input gets a JSON-RPC -32700 error
+    match mcp::handle_jsonrpc_bytes(state, &body).await {
+        Some(resp) => Json(resp).into_response(),
+        // Notifications get no JSON-RPC response at all
+        None => StatusCode::ACCEPTED.into_response(),
+    }
 }
 
 async fn ws_cockpit_handler(
@@ -370,9 +386,16 @@ async fn ws_cockpit_handler(
 
 async fn handle_cockpit_socket(mut socket: WebSocket, state: Arc<BrainState>) {
     let mut rx = state.cockpit_tx.subscribe();
-    while let Ok(msg) = rx.recv().await {
-        if socket.send(Message::Text(msg.into())).await.is_err() {
-            break;
+    loop {
+        match rx.recv().await {
+            Ok(msg) => {
+                if socket.send(Message::Text(msg.into())).await.is_err() {
+                    break;
+                }
+            }
+            // A slow cockpit only misses some broadcasts; keep the socket open
+            Err(RecvError::Lagged(_)) => continue,
+            Err(RecvError::Closed) => break,
         }
     }
 }
@@ -386,21 +409,66 @@ async fn ws_body_handler(
 
 async fn handle_body_socket(socket: WebSocket, state: Arc<BrainState>) {
     let (mut ws_tx, mut ws_rx) = socket.split();
-    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(128);
+    // Speaker PCM (bulk, back-pressured) and control commands (priority) travel separately
+    let (pcm_tx, mut pcm_rx) = mpsc::channel::<(u64, Vec<u8>)>(128);
+    let ctrl = Arc::new(ControlQueue::new());
+    let generation = state.body_generation.fetch_add(1, Ordering::SeqCst) + 1;
 
-    *state.body_tx.write().await = Some(tx);
-    state.robot.write().await.connected = true;
+    {
+        let mut link = state.body_tx.write().await;
+        *link = Some(BodyLink {
+            generation,
+            pcm_tx,
+            ctrl: Arc::clone(&ctrl),
+        });
+        state.robot.write().await.connected = true;
+    }
     state.log("body", "Vector body WebSocket connected!").await;
 
-    let writer = tokio::spawn(async move {
-        while let Some(frame) = rx.recv().await {
-            if ws_tx.send(Message::Binary(frame.into())).await.is_err() {
-                break;
+    let writer_state = Arc::clone(&state);
+    let mut writer = tokio::spawn(async move {
+        let mut ping = tokio::time::interval(BODY_PING_INTERVAL);
+        ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            let msg = tokio::select! {
+                biased;
+                // Control commands (emergency stop, motors, face...) always go out first
+                frame = ctrl.recv() => Message::Binary(frame.into()),
+                _ = ping.tick() => Message::Ping(Default::default()),
+                item = pcm_rx.recv() => match item {
+                    Some((epoch, frame)) => {
+                        if epoch != writer_state.speech_epoch.load(Ordering::SeqCst) {
+                            // Speech was cleared (stop / tap) after this audio was queued
+                            continue;
+                        }
+                        Message::Binary(frame.into())
+                    }
+                    None => break,
+                },
+            };
+            match tokio::time::timeout(BODY_WRITE_TIMEOUT, ws_tx.send(msg)).await {
+                Ok(Ok(())) => {}
+                _ => break,
             }
         }
     });
 
-    while let Some(Ok(msg)) = ws_rx.next().await {
+    loop {
+        let next = tokio::select! {
+            // Writer gone (send error / blocked socket): the link is unusable
+            _ = &mut writer => break,
+            next = tokio::time::timeout(BODY_READ_TIMEOUT, ws_rx.next()) => next,
+        };
+        let msg = match next {
+            Ok(Some(Ok(msg))) => msg,
+            Ok(_) => break,
+            Err(_) => {
+                state
+                    .log("body", "Vector body link silent for 5 s; closing socket")
+                    .await;
+                break;
+            }
+        };
         match msg {
             Message::Binary(data) => {
                 if data.is_empty() {
@@ -435,9 +503,24 @@ async fn handle_body_socket(socket: WebSocket, state: Arc<BrainState>) {
     }
 
     writer.abort();
-    *state.body_tx.write().await = None;
-    state.robot.write().await.connected = false;
-    state.log("body", "Vector body disconnected").await;
+    // Only tear down shared state if no newer connection has replaced this one meanwhile
+    let was_current = {
+        let mut link = state.body_tx.write().await;
+        if link.as_ref().map(|l| l.generation) == Some(generation) {
+            *link = None;
+            state.robot.write().await.connected = false;
+            true
+        } else {
+            false
+        }
+    };
+    if was_current {
+        state.log("body", "Vector body disconnected").await;
+    } else {
+        state
+            .log("body", "Stale Vector body socket closed (newer connection active)")
+            .await;
+    }
 }
 
 async fn handle_body_event(state: &Arc<BrainState>, ev: BodyEvent) {

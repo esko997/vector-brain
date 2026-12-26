@@ -3,6 +3,7 @@ use crate::state::{AutonomyMode, BrainState};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
+use tokio::task::{JoinError, JoinHandle};
 use vector_proto::{BodyCommand, ChirpPreset, Emotion};
 
 /// Runs the LAN-side voice loop:
@@ -21,19 +22,25 @@ pub async fn run_voice_loop(
     let mut last_voice_at = Instant::now();
     let mut capture_started_at = Instant::now();
     let mut last_wake_prompt_at: Option<Instant> = None;
+    // In-flight STT/LLM/TTS turn. It runs as its own task so taps stay responsive meanwhile.
+    let mut turn: Option<JoinHandle<bool>> = None;
 
     loop {
         tokio::select! {
             Some(()) = touch_rx.recv() => {
-                // Stop any ongoing speech and immediately open the listening window
+                // Cancel any in-flight turn, stop ongoing speech and immediately open the listening window
+                if let Some(handle) = turn.take() {
+                    handle.abort();
+                }
                 state.send_body_cmd(BodyCommand::ClearAudio).await;
                 *state.speaking_mute_until.write().await = Instant::now();
                 active_capture = true;
                 forced_listen = true;
                 capture_buf.clear();
+                pre_roll.clear();
                 capture_started_at = Instant::now();
                 last_voice_at = Instant::now();
-                state.set_mode(AutonomyMode::Listening).await;
+                state.enter_transient_mode(AutonomyMode::Listening).await;
                 state.set_face(Emotion::Listening, Some("LISTENING...".to_string()), (0.0, -0.1)).await;
                 state.send_body_cmd(BodyCommand::SetLeds {
                     front: [0, 180, 255],
@@ -42,7 +49,35 @@ pub async fn run_voice_loop(
                 }).await;
                 state.log("voice", "Back-touch tap: listening for command").await;
             }
+            res = wait_turn(&mut turn), if turn.is_some() => {
+                turn = None;
+                // Anything heard while the turn was running is stale: start from a clean slate
+                pre_roll.clear();
+                capture_buf.clear();
+                match res {
+                    Ok(true) => {
+                        // Wake word only: keep listening for the actual question
+                        last_wake_prompt_at = Some(Instant::now());
+                        active_capture = true;
+                        forced_listen = true;
+                        capture_started_at = Instant::now();
+                        last_voice_at = Instant::now();
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        if !e.is_cancelled() {
+                            state.log("voice", format!("Voice turn failed: {}", e)).await;
+                            state.restore_mode().await;
+                        }
+                    }
+                }
+            }
             Some(chunk) = mic_rx.recv() => {
+                // Discard mic audio that arrives while a turn is being processed / spoken
+                if turn.is_some() {
+                    pre_roll.clear();
+                    continue;
+                }
                 // Echo suppression while Vector is speaking
                 let muted = Instant::now() < *state.speaking_mute_until.read().await;
                 if muted && !forced_listen {
@@ -100,27 +135,28 @@ pub async fn run_voice_loop(
                         if audio.len() < 4800 {
                             if was_forced {
                                 state.set_face(Emotion::Neutral, None, (0.0, 0.0)).await;
-                                state.set_mode(AutonomyMode::Idle).await;
+                                state.restore_mode().await;
                             }
                             continue;
                         }
 
                         let normalized = normalize_mic_pcm(&audio);
                         let st = Arc::clone(&state);
-                        let follow_up_open = handle_utterance(st, normalized, was_forced).await;
-                        if follow_up_open {
-                            last_wake_prompt_at = Some(Instant::now());
-                            active_capture = true;
-                            forced_listen = true;
-                            capture_buf.clear();
-                            capture_started_at = Instant::now();
-                            last_voice_at = Instant::now();
-                        }
+                        // Run the turn off-loop; its result is picked up by the `wait_turn` branch
+                        turn = Some(tokio::spawn(handle_utterance(st, normalized, was_forced)));
                     }
                 }
             }
             else => break,
         }
+    }
+}
+
+/// Resolves when the in-flight turn task finishes; pends forever when there is none.
+async fn wait_turn(turn: &mut Option<JoinHandle<bool>>) -> Result<bool, JoinError> {
+    match turn.as_mut() {
+        Some(handle) => handle.await,
+        None => std::future::pending().await,
     }
 }
 
@@ -134,7 +170,7 @@ async fn handle_utterance(state: Arc<BrainState>, pcm16k: Vec<i16>, direct_turn:
                 state.log("stt", format!("STT error: {:#}", e)).await;
                 state.play_chirp(ChirpPreset::Error).await;
                 state.set_face(Emotion::Neutral, None, (0.0, 0.0)).await;
-                state.set_mode(AutonomyMode::Idle).await;
+                state.restore_mode().await;
             }
             return false;
         }
@@ -144,7 +180,7 @@ async fn handle_utterance(state: Arc<BrainState>, pcm16k: Vec<i16>, direct_turn:
     if cleaned.is_empty() || is_hallucinated_silence(cleaned) {
         if direct_turn {
             state.set_face(Emotion::Neutral, None, (0.0, 0.0)).await;
-            state.set_mode(AutonomyMode::Idle).await;
+            state.restore_mode().await;
         }
         return false;
     }
@@ -157,7 +193,7 @@ async fn handle_utterance(state: Arc<BrainState>, pcm16k: Vec<i16>, direct_turn:
             Some(rest) if rest.is_empty() => {
                 // Wake word heard cleanly with no question yet — perk up and listen!
                 state.log("wake", format!("Wake word heard ({}ms): {:?}", t0.elapsed().as_millis(), cleaned)).await;
-                state.set_mode(AutonomyMode::Listening).await;
+                state.enter_transient_mode(AutonomyMode::Listening).await;
                 state.set_face(Emotion::Listening, Some("YES?".to_string()), (0.0, -0.15)).await;
                 state.play_chirp(ChirpPreset::Listening).await;
                 state.send_body_cmd(BodyCommand::SetLeds {
@@ -180,33 +216,108 @@ async fn handle_utterance(state: Arc<BrainState>, pcm16k: Vec<i16>, direct_turn:
     false
 }
 
+/// Robot commands recognised locally (no LLM round trip), matched on whole words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalIntent {
+    Stop,
+    GoHome,
+    Explore,
+    Scan,
+    CalibrateCliffs,
+    DescribeScene,
+}
+
+/// Lowercased alphanumeric words of `text` (every other character is a separator).
+fn tokenize(text: &str) -> Vec<String> {
+    text.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(|w| w.to_string())
+        .collect()
+}
+
+/// Index of the first whole-word occurrence of `phrase` in `tokens`.
+fn find_phrase(tokens: &[String], phrase: &[String]) -> Option<usize> {
+    if phrase.is_empty() || phrase.len() > tokens.len() {
+        return None;
+    }
+    (0..=tokens.len() - phrase.len()).find(|&i| tokens[i..i + phrase.len()] == *phrase)
+}
+
+/// Whole-word (word-boundary) phrase match: "dock" matches "please dock" but not "doctor".
+fn has_phrase(tokens: &[String], phrase: &str) -> bool {
+    find_phrase(tokens, &tokenize(phrase)).is_some()
+}
+
+fn local_intent(prompt: &str) -> Option<LocalIntent> {
+    let tokens = tokenize(prompt);
+    let has = |p: &str| has_phrase(&tokens, p);
+
+    if has("stop") && (prompt.trim().len() < 24 || has("vector stop")) {
+        return Some(LocalIntent::Stop);
+    }
+    if has("go home") || has("go to your charger") || has("dock") {
+        return Some(LocalIntent::GoHome);
+    }
+    if has("explore") || has("roam") || has("look around") {
+        return Some(LocalIntent::Explore);
+    }
+    if has("scan") && (has("room") || has("360") || has("around")) {
+        return Some(LocalIntent::Scan);
+    }
+    if has("calibrate cliff") || has("calibrate cliffs") || has("dark floor") {
+        return Some(LocalIntent::CalibrateCliffs);
+    }
+    if has("what do you see") || has("describe what you see") {
+        return Some(LocalIntent::DescribeScene);
+    }
+    None
+}
+
 /// Process a spoken or text prompt: check local robot intent first, else ask Familiar/LLM and speak reply.
 pub async fn process_user_prompt(state: Arc<BrainState>, prompt: &str) -> String {
     state.log("user", prompt.to_string()).await;
     let lower = prompt.to_lowercase();
+    let intent = local_intent(&lower);
 
-    // Instant local robot commands for ultra-low latency physical responsiveness
-    if lower.contains("stop") && (lower.len() < 24 || lower.contains("vector stop")) {
+    // Instant local robot commands for ultra-low latency physical responsiveness.
+    // "Stop" never waits behind another conversational turn.
+    if intent == Some(LocalIntent::Stop) {
         state.send_body_cmd(BodyCommand::EmergencyStop).await;
         state.set_mode(AutonomyMode::Idle).await;
         state.play_chirp(ChirpPreset::Ack).await;
         state.set_face(Emotion::Neutral, Some("STOPPED".to_string()), (0.0, 0.0)).await;
         return "Stopped!".to_string();
     }
-    if lower.contains("go home") || lower.contains("go to your charger") || lower.contains("dock") {
+
+    // One conversational turn at a time (/api/ask vs voice turns)
+    let _turn = state.turn_lock.lock().await;
+    let reply = run_prompt_turn(&state, prompt, &lower, intent).await;
+    // Resume whatever autonomy mode the Listening/Thinking phase interrupted (no-op if the turn
+    // itself selected a new mode such as roam or navigation)
+    state.restore_mode().await;
+    reply
+}
+
+async fn run_prompt_turn(
+    state: &Arc<BrainState>,
+    prompt: &str,
+    lower: &str,
+    intent: Option<LocalIntent>,
+) -> String {
+    if intent == Some(LocalIntent::GoHome) {
         state.set_mode(AutonomyMode::ReturningHome).await;
         let msg = "Heading back to my charger!".to_string();
         state.speak_text(&msg, Emotion::Docking).await;
-        state.set_mode(AutonomyMode::ReturningHome).await;
         return msg;
     }
-    if lower.contains("explore") || lower.contains("roam") || lower.contains("look around") {
+    if intent == Some(LocalIntent::Explore) {
         let msg = "Ooh, let's explore!".to_string();
         state.speak_text(&msg, Emotion::Curious).await;
         state.set_mode(AutonomyMode::CuriousRoam).await;
         return msg;
     }
-    if lower.contains("scan") && (lower.contains("room") || lower.contains("360") || lower.contains("around")) {
+    if intent == Some(LocalIntent::Scan) {
         let msg = "Scanning the room 360 degrees!".to_string();
         state.speak_text(&msg, Emotion::Curious).await;
         state.set_mode(AutonomyMode::Scan360).await;
@@ -229,15 +340,15 @@ pub async fn process_user_prompt(state: Arc<BrainState>, prompt: &str) -> String
             return msg;
         }
     }
-    if lower.contains("calibrate cliff") || lower.contains("dark floor") {
+    if intent == Some(LocalIntent::CalibrateCliffs) {
         state.send_body_cmd(BodyCommand::CalibrateCliffs).await;
         let msg = "Calibrating my cliff sensors for this floor.".to_string();
         state.speak_text(&msg, Emotion::Happy).await;
         return msg;
     }
-    if lower.contains("what do you see") || lower.contains("describe what you see") {
+    if intent == Some(LocalIntent::DescribeScene) {
         if state.ai.is_vlm_configured() {
-            state.set_mode(AutonomyMode::Thinking).await;
+            state.enter_transient_mode(AutonomyMode::Thinking).await;
             state.set_face(Emotion::Curious, Some("LOOKING...".to_string()), (0.0, -0.1)).await;
             state.play_chirp(ChirpPreset::Curious).await;
             let jpeg = state.latest_jpeg.read().await.1.clone();
@@ -277,7 +388,7 @@ pub async fn process_user_prompt(state: Arc<BrainState>, prompt: &str) -> String
         prompt.to_string()
     };
 
-    state.set_mode(AutonomyMode::Thinking).await;
+    state.enter_transient_mode(AutonomyMode::Thinking).await;
     state.set_face(Emotion::Thinking, Some("THINKING...".to_string()), (0.2, -0.25)).await;
     state.play_chirp(ChirpPreset::Thinking).await;
 
@@ -292,25 +403,21 @@ pub async fn process_user_prompt(state: Arc<BrainState>, prompt: &str) -> String
             state.log("error", msg.clone()).await;
             state.play_chirp(ChirpPreset::Error).await;
             state.set_face(Emotion::Alert, Some("AI ERROR".to_string()), (0.0, 0.0)).await;
-            state.set_mode(AutonomyMode::Idle).await;
             msg
         }
     }
 }
 
 fn strip_wake_word(text: &str, wake_words: &[String]) -> Option<String> {
-    let lower = text.to_lowercase();
-    let clean: String = lower
-        .chars()
-        .map(|c| if c.is_alphanumeric() || c.is_whitespace() { c } else { ' ' })
-        .collect();
-    let trimmed = clean.trim();
+    let tokens = tokenize(text);
     for ww in wake_words {
-        if let Some(pos) = trimmed.find(ww.as_str()) {
+        let ww_tokens = tokenize(ww);
+        // Whole-word match only: "vector" must not fire on "vectors" or "convector"
+        if let Some(idx) = find_phrase(&tokens, &ww_tokens) {
             // Wake word must appear near the beginning of the utterance
-            if pos <= 12 {
-                let after = trimmed[pos + ww.len()..].trim();
-                return Some(after.to_string());
+            let char_pos: usize = tokens[..idx].iter().map(|t| t.len() + 1).sum();
+            if char_pos <= 12 {
+                return Some(tokens[idx + ww_tokens.len()..].join(" "));
             }
         }
     }
@@ -347,5 +454,47 @@ mod tests {
         assert_eq!(strip_wake_word("hello world how are you", &wws), None);
         assert!(is_hallucinated_silence("Thank you."));
         assert!(!is_hallucinated_silence("go home"));
+    }
+
+    #[test]
+    fn wake_word_requires_word_boundaries() {
+        let wws = vec!["hey vector".to_string(), "vector".to_string()];
+        // Substrings of longer words are not the wake word
+        assert_eq!(strip_wake_word("Vectors are fun in maths", &wws), None);
+        assert_eq!(strip_wake_word("The convector heater is on", &wws), None);
+        // Punctuation still counts as a boundary
+        assert_eq!(strip_wake_word("Vector: stop", &wws), Some("stop".to_string()));
+        assert_eq!(strip_wake_word("ok, vector... dock", &wws), Some("dock".to_string()));
+        // Wake word far into the sentence is ignored
+        assert_eq!(
+            strip_wake_word("I was telling my friend about vector yesterday", &wws),
+            None
+        );
+    }
+
+    #[test]
+    fn local_intents_match_whole_words_only() {
+        assert_eq!(local_intent("dock"), Some(LocalIntent::GoHome));
+        assert_eq!(local_intent("please dock now"), Some(LocalIntent::GoHome));
+        assert_eq!(local_intent("Go home!"), Some(LocalIntent::GoHome));
+        assert_eq!(local_intent("call the doctor"), None);
+        assert_eq!(local_intent("what is a docker container"), None);
+
+        assert_eq!(local_intent("stop"), Some(LocalIntent::Stop));
+        assert_eq!(local_intent("Vector, stop!"), Some(LocalIntent::Stop));
+        assert_eq!(local_intent("unstoppable"), None);
+        assert_eq!(local_intent("nonstop"), None);
+
+        assert_eq!(local_intent("explore"), Some(LocalIntent::Explore));
+        assert_eq!(local_intent("look around"), Some(LocalIntent::Explore));
+        assert_eq!(local_intent("tell me about roaming charges"), None);
+
+        assert_eq!(local_intent("scan the room"), Some(LocalIntent::Scan));
+        assert_eq!(local_intent("scandinavian rooms"), None);
+
+        assert_eq!(local_intent("calibrate cliffs"), Some(LocalIntent::CalibrateCliffs));
+        assert_eq!(local_intent("calibrate cliff sensors"), Some(LocalIntent::CalibrateCliffs));
+        assert_eq!(local_intent("What do you see?"), Some(LocalIntent::DescribeScene));
+        assert_eq!(local_intent("how tall is mount everest"), None);
     }
 }

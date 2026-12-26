@@ -3,9 +3,10 @@ use crate::familiar::AiBridge;
 use crate::map::SpatialMap;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::{broadcast, mpsc, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::{broadcast, mpsc, Mutex, Notify, RwLock};
 use vector_proto::{frame_tag, BodyCommand, ChirpPreset, Emotion, FaceState, TelemetryFrame};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,6 +88,90 @@ impl Default for RobotInfo {
     }
 }
 
+/// Max queued control frames per body connection before the oldest non-stop command is dropped.
+pub const BODY_CTRL_QUEUE_CAP: usize = 64;
+/// Extra echo-suppression time after the last queued speaker audio should have finished playing.
+pub const SPEAKING_MUTE_TAIL: Duration = Duration::from_millis(450);
+/// Echo-suppression window covering one body-synthesised chirp.
+pub const CHIRP_MUTE: Duration = Duration::from_millis(700);
+
+/// Priority queue for Brain -> Body control frames. The body-socket writer drains it before any
+/// speaker PCM, and stop commands are never dropped: when full, the oldest non-stop frame goes.
+pub struct ControlQueue {
+    inner: std::sync::Mutex<VecDeque<(bool, Vec<u8>)>>,
+    notify: Notify,
+}
+
+impl ControlQueue {
+    pub fn new() -> Self {
+        Self {
+            inner: std::sync::Mutex::new(VecDeque::with_capacity(BODY_CTRL_QUEUE_CAP)),
+            notify: Notify::new(),
+        }
+    }
+
+    /// Queue a frame. `critical` marks stop / zero-motor commands. Returns false only when a
+    /// non-critical frame had to be rejected because the queue is full of stop commands.
+    pub fn push(&self, frame: Vec<u8>, critical: bool) -> bool {
+        {
+            let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if q.len() >= BODY_CTRL_QUEUE_CAP {
+                if let Some(pos) = q.iter().position(|(crit, _)| !*crit) {
+                    q.remove(pos);
+                } else if critical {
+                    // Queue holds nothing but stops: the newest stop supersedes the oldest one
+                    q.pop_front();
+                } else {
+                    return false;
+                }
+            }
+            q.push_back((critical, frame));
+        }
+        self.notify.notify_one();
+        true
+    }
+
+    pub fn try_pop(&self) -> Option<Vec<u8>> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop_front()
+            .map(|(_, frame)| frame)
+    }
+
+    /// Wait for the next control frame (cancel-safe: nothing is dequeued until it is returned).
+    pub async fn recv(&self) -> Vec<u8> {
+        loop {
+            if let Some(frame) = self.try_pop() {
+                return frame;
+            }
+            self.notify.notified().await;
+        }
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+}
+
+impl Default for ControlQueue {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Handle to the currently connected body socket.
+#[derive(Clone)]
+pub struct BodyLink {
+    /// Connection generation id; cleanup only clears state that still belongs to its own generation
+    pub generation: u64,
+    /// Speaker PCM frames tagged with the speech epoch they were queued under
+    pub pcm_tx: mpsc::Sender<(u64, Vec<u8>)>,
+    /// Priority control-command queue (drained before PCM)
+    pub ctrl: Arc<ControlQueue>,
+}
+
 pub struct BrainState {
     pub cfg: RwLock<BrainConfig>,
     pub ai: AiBridge,
@@ -102,7 +187,19 @@ pub struct BrainState {
     pub speaking_mute_until: RwLock<Instant>,
     pub touch_listen_tx: mpsc::Sender<()>,
     pub mic_tx: mpsc::Sender<Vec<i16>>,
-    pub body_tx: RwLock<Option<mpsc::Sender<Vec<u8>>>>,
+    pub body_tx: RwLock<Option<BodyLink>>,
+    /// Monotonic id handed to each body WebSocket connection
+    pub body_generation: AtomicU64,
+    /// Bumped whenever queued speech must be discarded (EmergencyStop / ClearAudio)
+    pub speech_epoch: AtomicU64,
+    /// Serialises TTS playback so concurrent speak calls never interleave PCM frames
+    pub speech_lock: Mutex<()>,
+    /// Serialises whole conversational turns (/api/ask vs voice turns)
+    pub turn_lock: Mutex<()>,
+    /// Autonomy mode interrupted by a Listening/Thinking turn, restored when the turn ends
+    pub resume_mode: RwLock<Option<AutonomyMode>>,
+    /// Serialises map snapshots so an older save can never overwrite a newer one
+    pub map_save_lock: Mutex<()>,
     pub cockpit_tx: broadcast::Sender<String>,
 }
 
@@ -132,6 +229,12 @@ impl BrainState {
             touch_listen_tx,
             mic_tx,
             body_tx: RwLock::new(None),
+            body_generation: AtomicU64::new(0),
+            speech_epoch: AtomicU64::new(0),
+            speech_lock: Mutex::new(()),
+            turn_lock: Mutex::new(()),
+            resume_mode: RwLock::new(None),
+            map_save_lock: Mutex::new(()),
             cockpit_tx,
         })
     }
@@ -154,7 +257,7 @@ impl BrainState {
     }
 
     pub async fn send_body_cmd(&self, cmd: BodyCommand) -> bool {
-        let Some(tx) = self.body_tx.read().await.clone() else {
+        let Some(link) = self.body_tx.read().await.clone() else {
             return false;
         };
         let Ok(json) = serde_json::to_vec(&cmd) else {
@@ -163,26 +266,58 @@ impl BrainState {
         let mut frame = Vec::with_capacity(1 + json.len());
         frame.push(frame_tag::BODY_CMD_JSON);
         frame.extend_from_slice(&json);
-        tx.try_send(frame).is_ok()
+        if matches!(cmd, BodyCommand::EmergencyStop | BodyCommand::ClearAudio) {
+            // The body drops its audio buffer on these; discard our queued/in-flight PCM too
+            self.speech_epoch.fetch_add(1, Ordering::SeqCst);
+        }
+        if matches!(cmd, BodyCommand::PlayChirp { .. }) {
+            // Chirps are audible to the mics as well: don't let Vector wake itself
+            self.extend_speaking_mute(CHIRP_MUTE).await;
+        }
+        // Control commands use their own priority queue so speaker PCM can never starve them
+        link.ctrl.push(frame, is_stop_command(&cmd))
     }
 
+    /// True while a body WebSocket is registered.
+    pub async fn body_connected(&self) -> bool {
+        self.body_tx.read().await.is_some()
+    }
+
+    /// Extend the echo-suppression window by `audio` worth of queued playback (cumulative).
+    pub async fn extend_speaking_mute(&self, audio: Duration) {
+        let mut until = self.speaking_mute_until.write().await;
+        *until = extended_mute_until(*until, Instant::now(), audio, SPEAKING_MUTE_TAIL);
+    }
+
+    #[allow(dead_code)]
     pub async fn send_speaker_pcm32k(&self, pcm: &[i16]) -> bool {
-        let Some(tx) = self.body_tx.read().await.clone() else {
+        let epoch = self.speech_epoch.load(Ordering::SeqCst);
+        self.send_speaker_pcm_at(pcm, epoch).await
+    }
+
+    /// Queue speaker PCM under `epoch`; stops (returning false) as soon as speech is cleared.
+    async fn send_speaker_pcm_at(&self, pcm: &[i16], epoch: u64) -> bool {
+        let Some(link) = self.body_tx.read().await.clone() else {
             return false;
         };
-        // Set echo suppression window so Vector doesn't wake itself from its own voice
-        let dur_ms = ((pcm.len() as u64) * 1000 / 32000) + 450;
-        *self.speaking_mute_until.write().await =
-            Instant::now() + std::time::Duration::from_millis(dur_ms);
+        if self.speech_epoch.load(Ordering::SeqCst) != epoch {
+            return false;
+        }
+        // Extend echo suppression window so Vector doesn't wake itself from its own voice
+        self.extend_speaking_mute(Duration::from_millis((pcm.len() as u64) * 1000 / 32000))
+            .await;
 
         // Stream in 2048-sample (64 ms) binary WebSocket frames for low time-to-first-audio
         for chunk in pcm.chunks(2048) {
+            if self.speech_epoch.load(Ordering::SeqCst) != epoch {
+                return false;
+            }
             let mut frame = Vec::with_capacity(1 + chunk.len() * 2);
             frame.push(frame_tag::SPEAKER_PCM_32K);
             for &s in chunk {
                 frame.extend_from_slice(&s.to_le_bytes());
             }
-            if tx.send(frame).await.is_err() {
+            if link.pcm_tx.send((epoch, frame)).await.is_err() {
                 return false;
             }
         }
@@ -209,16 +344,49 @@ impl BrainState {
     }
 
     pub async fn set_mode(&self, new_mode: AutonomyMode) {
+        if !is_transient_mode(new_mode) {
+            // An explicit autonomy mode supersedes whatever a conversational turn interrupted
+            *self.resume_mode.write().await = None;
+        }
         *self.mode.write().await = new_mode;
         let _ = self
             .cockpit_tx
             .send(serde_json::json!({"type": "mode", "mode": new_mode}).to_string());
     }
 
+    /// Enter a conversational mode (Listening/Thinking), remembering the autonomy mode it
+    /// interrupts so `restore_mode` can resume roam/navigation/docking afterwards.
+    pub async fn enter_transient_mode(&self, transient: AutonomyMode) {
+        let cur = *self.mode.read().await;
+        if !is_transient_mode(cur) {
+            *self.resume_mode.write().await = Some(cur);
+        }
+        *self.mode.write().await = transient;
+        let _ = self
+            .cockpit_tx
+            .send(serde_json::json!({"type": "mode", "mode": transient}).to_string());
+    }
+
+    /// Leave a conversational mode: resume the interrupted autonomy mode (or Idle). No-op if a
+    /// real autonomy mode was selected in the meantime.
+    pub async fn restore_mode(&self) {
+        let cur = *self.mode.read().await;
+        let prev = self.resume_mode.write().await.take();
+        if is_transient_mode(cur) {
+            self.set_mode(prev.unwrap_or(AutonomyMode::Idle)).await;
+        }
+    }
+
     /// Speak text aloud on Vector via Familiar/Kokoro TTS with synchronized Speaking eyes.
+    /// Does not change the autonomy mode; concurrent calls are played one after another.
     pub async fn speak_text(&self, text: &str, emotion: Emotion) {
+        let epoch = self.speech_epoch.load(Ordering::SeqCst);
+        let _speech = self.speech_lock.lock().await;
+        if self.speech_epoch.load(Ordering::SeqCst) != epoch {
+            // Cancelled (tap / stop) while waiting behind another utterance
+            return;
+        }
         let quiet = self.cfg.read().await.is_quiet_hours_now();
-        self.set_mode(AutonomyMode::Speaking).await;
         let short_cap: String = text.chars().take(24).collect();
         self.set_face(emotion, Some(short_cap), (0.0, 0.0)).await;
         self.send_body_cmd(BodyCommand::SetLeds {
@@ -242,49 +410,168 @@ impl BrainState {
             // Synthesize & immediately stream opening sentence while next sentence synthesizes in parallel!
             match self.ai.speak_to_pcm32k(&chunks[0]).await {
                 Ok(pcm) if !pcm.is_empty() => {
-                    total_audio_ms += (pcm.len() as u64) * 1000 / 32000;
-                    self.send_speaker_pcm32k(&pcm).await;
+                    // `live` turns false once speech is cleared or the body link is gone
+                    let mut live = self.send_speaker_pcm_at(&pcm, epoch).await;
+                    if live {
+                        total_audio_ms += (pcm.len() as u64) * 1000 / 32000;
+                    }
                     if let Some(handle) = next_fut.take() {
-                        if let Ok(Ok(pcm2)) = handle.await {
-                            if !pcm2.is_empty() {
-                                total_audio_ms += (pcm2.len() as u64) * 1000 / 32000;
-                                self.send_speaker_pcm32k(&pcm2).await;
+                        if live {
+                            if let Ok(Ok(pcm2)) = handle.await {
+                                if !pcm2.is_empty() {
+                                    live = self.send_speaker_pcm_at(&pcm2, epoch).await;
+                                    if live {
+                                        total_audio_ms += (pcm2.len() as u64) * 1000 / 32000;
+                                    }
+                                }
                             }
+                        } else {
+                            handle.abort();
                         }
                     }
                     // Remaining sentences if any
                     for extra in chunks.iter().skip(2) {
+                        if !live {
+                            break;
+                        }
                         if let Ok(pcm_x) = self.ai.speak_to_pcm32k(extra).await {
                             if !pcm_x.is_empty() {
-                                total_audio_ms += (pcm_x.len() as u64) * 1000 / 32000;
-                                self.send_speaker_pcm32k(&pcm_x).await;
+                                live = self.send_speaker_pcm_at(&pcm_x, epoch).await;
+                                if live {
+                                    total_audio_ms += (pcm_x.len() as u64) * 1000 / 32000;
+                                }
                             }
                         }
                     }
-                    let wait_ms = total_audio_ms.min(18_000);
-                    tokio::time::sleep(std::time::Duration::from_millis(wait_ms + 150)).await;
+                    if live {
+                        let wait_ms = total_audio_ms.min(18_000);
+                        self.sleep_unless_cleared(wait_ms + 150, epoch).await;
+                    }
                 }
                 Ok(_) => {}
                 Err(e) => {
+                    if let Some(handle) = next_fut.take() {
+                        handle.abort();
+                    }
                     self.log("tts", format!("TTS unavailable ({}); chirping instead", e))
                         .await;
                     self.play_chirp(ChirpPreset::Happy).await;
-                    tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+                    tokio::time::sleep(Duration::from_millis(900)).await;
                 }
             }
         } else {
             self.log("quiet", format!("Quiet hours active — caption only: {}", text))
                 .await;
-            tokio::time::sleep(std::time::Duration::from_millis(1800)).await;
+            self.sleep_unless_cleared(1800, epoch).await;
         }
 
+        if self.speech_epoch.load(Ordering::SeqCst) != epoch {
+            // Interrupted: whoever cleared the audio owns the face now
+            return;
+        }
         self.set_face(Emotion::Neutral, None, (0.0, 0.0)).await;
-        self.set_mode(AutonomyMode::Idle).await;
     }
 
+    /// Sleep up to `ms`, returning early if speech was cleared since `epoch`.
+    async fn sleep_unless_cleared(&self, ms: u64, epoch: u64) {
+        let deadline = Instant::now() + Duration::from_millis(ms);
+        loop {
+            let now = Instant::now();
+            if now >= deadline || self.speech_epoch.load(Ordering::SeqCst) != epoch {
+                return;
+            }
+            tokio::time::sleep((deadline - now).min(Duration::from_millis(50))).await;
+        }
+    }
+
+    /// Persist the map: snapshot under the lock, then write on the blocking pool without it.
     pub async fn save_map(&self) {
         let path = self.cfg.read().await.data_dir.join("spatial_map.json");
-        self.map.read().await.save(&path);
+        let _saving = self.map_save_lock.lock().await;
+        let snapshot = self.map.read().await.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = snapshot.save(&path);
+        })
+        .await;
+    }
+}
+
+/// Conversational modes that pause autonomy only for the duration of a voice/text turn.
+pub fn is_transient_mode(mode: AutonomyMode) -> bool {
+    matches!(
+        mode,
+        AutonomyMode::Listening | AutonomyMode::Thinking | AutonomyMode::Speaking
+    )
+}
+
+/// Commands that must never be dropped: emergency stop and an all-zero motor command.
+pub fn is_stop_command(cmd: &BodyCommand) -> bool {
+    match cmd {
+        BodyCommand::EmergencyStop => true,
+        BodyCommand::SetMotors {
+            left,
+            right,
+            lift,
+            head,
+            ..
+        } => *left == 0.0 && *right == 0.0 && *lift == 0.0 && *head == 0.0,
+        _ => false,
+    }
+}
+
+/// New end of the echo-mute window after queueing `audio` more playback at `now`. While the
+/// window is still open the audio is appended to it (it already carries one `tail`); otherwise a
+/// fresh window of `audio + tail` starts now.
+pub fn extended_mute_until(existing: Instant, now: Instant, audio: Duration, tail: Duration) -> Instant {
+    if existing > now {
+        existing + audio
+    } else {
+        now + audio + tail
+    }
+}
+
+fn clamp_unit(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Clamp an externally supplied command (HTTP / MCP) to the ranges the body accepts.
+pub fn sanitize_body_command(cmd: BodyCommand) -> BodyCommand {
+    match cmd {
+        BodyCommand::SetMotors {
+            left,
+            right,
+            lift,
+            head,
+            ttl_ms,
+        } => BodyCommand::SetMotors {
+            left: clamp_unit(left),
+            right: clamp_unit(right),
+            lift: clamp_unit(lift),
+            head: clamp_unit(head),
+            ttl_ms: ttl_ms.clamp(50, 2500),
+        },
+        BodyCommand::SetSafetyConfig {
+            cliff_thresholds,
+            quiet_mode,
+            low_battery_volts,
+        } => BodyCommand::SetSafetyConfig {
+            cliff_thresholds: cliff_thresholds.map(|t| t.map(|v| v.clamp(8, 400))),
+            quiet_mode,
+            low_battery_volts: low_battery_volts
+                .filter(|v| v.is_finite())
+                .map(|v| v.clamp(3.4, 4.0)),
+        },
+        BodyCommand::SetFace(mut face) => {
+            face.gaze_x = clamp_unit(face.gaze_x);
+            face.gaze_y = clamp_unit(face.gaze_y);
+            face.brightness = face.brightness.map(|b| b.min(20));
+            BodyCommand::SetFace(face)
+        }
+        other => other,
     }
 }
 
@@ -317,5 +604,129 @@ pub fn split_tts_chunks(text: &str) -> Vec<String> {
         vec![trimmed.to_string()]
     } else {
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mute_window_extends_cumulatively() {
+        let now = Instant::now();
+        let tail = Duration::from_millis(450);
+        // Expired window: fresh window of audio + tail
+        let first = extended_mute_until(now, now, Duration::from_millis(1000), tail);
+        assert_eq!(first, now + Duration::from_millis(1450));
+        // Still-open window: second chunk is appended, tail counted once
+        let later = now + Duration::from_millis(200);
+        let second = extended_mute_until(first, later, Duration::from_millis(2000), tail);
+        assert_eq!(second, now + Duration::from_millis(3450));
+        // Long gap: old window is ignored
+        let much_later = now + Duration::from_secs(60);
+        let third = extended_mute_until(second, much_later, Duration::from_millis(500), tail);
+        assert_eq!(third, much_later + Duration::from_millis(950));
+    }
+
+    #[test]
+    fn stop_commands_are_detected() {
+        assert!(is_stop_command(&BodyCommand::EmergencyStop));
+        assert!(is_stop_command(&BodyCommand::SetMotors {
+            left: 0.0,
+            right: 0.0,
+            lift: 0.0,
+            head: 0.0,
+            ttl_ms: 100
+        }));
+        assert!(!is_stop_command(&BodyCommand::SetMotors {
+            left: 0.2,
+            right: 0.0,
+            lift: 0.0,
+            head: 0.0,
+            ttl_ms: 100
+        }));
+        assert!(!is_stop_command(&BodyCommand::ClearAudio));
+    }
+
+    #[test]
+    fn control_queue_never_drops_stop_commands() {
+        let q = ControlQueue::new();
+        assert!(q.push(vec![0xEE], true));
+        for i in 0..(BODY_CTRL_QUEUE_CAP * 2) {
+            assert!(q.push(vec![(i % 200) as u8], false));
+        }
+        assert_eq!(q.len(), BODY_CTRL_QUEUE_CAP);
+        // The stop is still at the head; the oldest ordinary commands were dropped instead
+        assert_eq!(q.try_pop(), Some(vec![0xEE]));
+
+        let full = ControlQueue::new();
+        for _ in 0..BODY_CTRL_QUEUE_CAP {
+            assert!(full.push(vec![1], true));
+        }
+        // Full of stops: ordinary command is rejected, another stop is still accepted
+        assert!(!full.push(vec![2], false));
+        assert!(full.push(vec![3], true));
+        assert_eq!(full.len(), BODY_CTRL_QUEUE_CAP);
+    }
+
+    #[test]
+    fn external_commands_are_clamped() {
+        match sanitize_body_command(BodyCommand::SetMotors {
+            left: 5.0,
+            right: -3.0,
+            lift: f32::NAN,
+            head: 0.5,
+            ttl_ms: 60_000,
+        }) {
+            BodyCommand::SetMotors {
+                left,
+                right,
+                lift,
+                head,
+                ttl_ms,
+            } => {
+                assert_eq!(left, 1.0);
+                assert_eq!(right, -1.0);
+                assert_eq!(lift, 0.0);
+                assert_eq!(head, 0.5);
+                assert_eq!(ttl_ms, 2500);
+            }
+            other => panic!("unexpected {:?}", other),
+        }
+        match sanitize_body_command(BodyCommand::SetMotors {
+            left: 0.1,
+            right: 0.1,
+            lift: 0.0,
+            head: 0.0,
+            ttl_ms: 0,
+        }) {
+            BodyCommand::SetMotors { ttl_ms, .. } => assert_eq!(ttl_ms, 50),
+            other => panic!("unexpected {:?}", other),
+        }
+        match sanitize_body_command(BodyCommand::SetSafetyConfig {
+            cliff_thresholds: Some([0, 9, 400, 60_000]),
+            quiet_mode: None,
+            low_battery_volts: Some(1.0),
+        }) {
+            BodyCommand::SetSafetyConfig {
+                cliff_thresholds,
+                low_battery_volts,
+                ..
+            } => {
+                assert_eq!(cliff_thresholds, Some([8, 9, 400, 400]));
+                assert_eq!(low_battery_volts, Some(3.4));
+            }
+            other => panic!("unexpected {:?}", other),
+        }
+        match sanitize_body_command(BodyCommand::SetSafetyConfig {
+            cliff_thresholds: None,
+            quiet_mode: Some(true),
+            low_battery_volts: Some(f32::NAN),
+        }) {
+            BodyCommand::SetSafetyConfig {
+                low_battery_volts, ..
+            } => assert_eq!(low_battery_volts, None),
+            other => panic!("unexpected {:?}", other),
+        }
     }
 }

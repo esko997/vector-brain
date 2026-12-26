@@ -1,8 +1,8 @@
 use crate::vision::{VisualFingerprint, CAM_HFOV_RAD};
 use serde::{Deserialize, Serialize};
 use std::collections::{BinaryHeap, HashMap, VecDeque};
-use std::path::Path;
-use vector_proto::TelemetryFrame;
+use std::path::{Path, PathBuf};
+use vector_proto::{SafetyTrip, TelemetryFrame};
 
 /// 2D Occupancy Grid: 200x200 cells at 40mm/cell = 8.0m x 8.0m mapped area centered at (0,0) = charger.
 pub const GRID_W: usize = 200;
@@ -13,6 +13,64 @@ pub const CELL_MM: f32 = 40.0;
 const WHEEL_MM_PER_TICK: f32 = 0.1269;
 const WHEELBASE_MM: f32 = 48.0;
 const MAX_VISUAL_KEYFRAMES: usize = 240;
+
+/// On-disk `spatial_map.json` format version (files written before versioning load as 0).
+const MAP_FORMAT_VERSION: u32 = 2;
+/// Serializes in-process saves so two tasks never interleave on the same temp file.
+static SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Cells with log-odds above this are treated as obstacles by the planner.
+const OCC_THRESH: i8 = 20;
+/// Footprint inflation: ~50 mm robot half-width => 1 cell of clearance around occupied cells.
+const INFLATE_CELLS: isize = 1;
+/// Inflated (not occupied) cells stay traversable at a cost within this many cells of start/goal,
+/// so the robot can always leave a tight spot and reach goals that sit next to a wall (e.g. the dock).
+const SOFT_ZONE_CELLS: usize = 2;
+const SOFT_ZONE_COST: i32 = 30;
+/// Longest straight segment (in path cells) produced by waypoint thinning.
+const THIN_MAX_CELLS: usize = 4;
+
+/// Keyframe relocalization: a 16x12 descriptor observes heading, not position.
+const KF_MIN_SIM: f32 = 0.87;
+const KF_MIN_MARGIN: f32 = 0.03;
+const KF_YAW_GAIN: f32 = 0.25;
+/// Largest yaw error a +-4 column shift match can legitimately explain.
+const KF_MAX_YAW_CORR_RAD: f32 = 0.6;
+const KF_POS_MIN_STREAK: u32 = 3;
+const KF_POS_MAX_STEP_MM: f32 = 60.0;
+const KF_POS_MAX_DIST_MM: f32 = 600.0;
+const KF_POS_MIN_INTERVAL_MS: u64 = 2_000;
+/// Keyframes closer than this (and with a similar implied heading) describe the same place.
+const KF_SAME_PLACE_MM: f32 = 400.0;
+
+/// Never stamp hazards on top of the dock / home pose.
+const HAZARD_DOCK_KEEP_CLEAR_MM: f32 = 300.0;
+const CLIFF_HAZARD_TTL_MS: u64 = 30 * 24 * 3600 * 1000;
+const STALL_HAZARD_TTL_MS: u64 = 6 * 3600 * 1000;
+/// A frontier within this distance of a blacklisted point is skipped.
+const FRONTIER_BLACKLIST_RADIUS_MM: f32 = 250.0;
+
+fn hazard_ttl_ms(kind: &str) -> u64 {
+    if kind == "cliff" {
+        CLIFF_HAZARD_TTL_MS
+    } else {
+        STALL_HAZARD_TTL_MS
+    }
+}
+
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+/// Obstacle masks shared by A*, waypoint thinning and frontier reachability.
+struct PlanGrid {
+    occ: Vec<bool>,
+    infl: Vec<bool>,
+    hazard: Vec<i32>,
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Default)]
 pub struct Pose2D {
@@ -124,6 +182,9 @@ pub struct MapSummary {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SpatialMap {
+    /// 0 for files written before versioning existed.
+    #[serde(default)]
+    pub format_version: u32,
     pub pose: Pose2D,
     pub charger_pose: Pose2D,
     /// Log-odds occupancy per cell (-100 = definitely free, 0 = unknown, +100 = definitely wall/obstacle)
@@ -152,11 +213,23 @@ pub struct SpatialMap {
     last_enc: Option<[i32; 2]>,
     #[serde(skip)]
     last_ts_ms: Option<u64>,
+    /// True while telemetry reports the robot is held in the air (no mapping, no pose corrections).
+    #[serde(skip)]
+    picked_up: bool,
+    /// Sign of the last real wheel translation (+1 forward, -1 reverse, 0 unknown).
+    #[serde(skip)]
+    last_motion_sign: f32,
+    /// (keyframe id, consecutive matching frames) for position-correction gating.
+    #[serde(skip)]
+    reloc_streak: (u32, u32),
+    #[serde(skip)]
+    last_pos_reloc_ms: u64,
 }
 
 impl Default for SpatialMap {
     fn default() -> Self {
         Self {
+            format_version: MAP_FORMAT_VERSION,
             pose: Pose2D::default(),
             charger_pose: Pose2D::default(),
             grid: vec![0i8; GRID_W * GRID_H],
@@ -172,35 +245,104 @@ impl Default for SpatialMap {
             active_frontier: None,
             last_enc: None,
             last_ts_ms: None,
+            picked_up: false,
+            last_motion_sign: 0.0,
+            reloc_streak: (0, 0),
+            last_pos_reloc_ms: 0,
         }
     }
 }
 
 impl SpatialMap {
+    fn sibling_path(path: &Path, suffix: &str) -> PathBuf {
+        let mut s = path.as_os_str().to_owned();
+        s.push(suffix);
+        PathBuf::from(s)
+    }
+
+    fn read_map_file(path: &Path) -> Result<Self, String> {
+        let txt = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+        let mut m = serde_json::from_str::<Self>(&txt).map_err(|e| e.to_string())?;
+        if m.grid.len() != GRID_W * GRID_H {
+            return Err(format!("grid has {} cells, expected {}", m.grid.len(), GRID_W * GRID_H));
+        }
+        if m.format_version > MAP_FORMAT_VERSION {
+            eprintln!(
+                "[map] {} has newer format version {} (this build writes {}); loading best-effort",
+                path.display(),
+                m.format_version,
+                MAP_FORMAT_VERSION
+            );
+        }
+        m.format_version = MAP_FORMAT_VERSION;
+        if m.next_keepout_id == 0 {
+            m.next_keepout_id = m.keepout_lines.iter().map(|l| l.id).max().unwrap_or(0) + 1;
+        }
+        if m.next_kf_id == 0 {
+            m.next_kf_id = m.visual_keyframes.iter().map(|k| k.id).max().unwrap_or(0) + 1;
+        }
+        m.last_enc = None;
+        m.last_ts_ms = None;
+        m.active_frontier = None;
+        m.prune_expired_hazards(unix_ms());
+        Ok(m)
+    }
+
+    /// Load the map; on a corrupt main file fall back to `<path>.bak` and move the corrupt file
+    /// aside as `<path>.corrupt-<unix ts>` so the next save can never overwrite the evidence
+    /// (or rotate garbage into the backup slot).
     pub fn load(path: &Path) -> Self {
-        if let Ok(txt) = std::fs::read_to_string(path) {
-            if let Ok(mut m) = serde_json::from_str::<Self>(&txt) {
-                if m.grid.len() == GRID_W * GRID_H {
-                    if m.next_kf_id == 0 {
-                        m.next_kf_id = m.visual_keyframes.iter().map(|k| k.id).max().unwrap_or(0) + 1;
+        let bak = Self::sibling_path(path, ".bak");
+        if path.exists() {
+            match Self::read_map_file(path) {
+                Ok(m) => return m,
+                Err(e) => {
+                    eprintln!("[map] failed to load {}: {}", path.display(), e);
+                    let aside = Self::sibling_path(path, &format!(".corrupt-{}", unix_ms() / 1000));
+                    match std::fs::rename(path, &aside) {
+                        Ok(()) => eprintln!("[map] moved unreadable map aside to {}", aside.display()),
+                        Err(e2) => eprintln!("[map] could not move {} aside: {}", path.display(), e2),
                     }
-                    if m.next_keepout_id == 0 {
-                        m.next_keepout_id = m.keepout_lines.iter().map(|l| l.id).max().unwrap_or(0) + 1;
-                    }
-                    m.last_enc = None;
-                    m.last_ts_ms = None;
-                    m.active_frontier = None;
+                }
+            }
+        }
+        if bak.exists() {
+            match Self::read_map_file(&bak) {
+                Ok(m) => {
+                    eprintln!("[map] restored map from backup {}", bak.display());
                     return m;
                 }
+                Err(e) => eprintln!("[map] failed to load backup {}: {}", bak.display(), e),
             }
         }
         Self::default()
     }
 
+    /// Atomic save: write a temp file in the same directory, keep the previous good file as
+    /// `<path>.bak`, then rename the temp file into place.
     pub fn save(&self, path: &Path) {
-        if let Ok(json) = serde_json::to_string(self) {
-            let _ = std::fs::write(path, json);
+        if let Err(e) = self.save_atomic(path) {
+            eprintln!("[map] failed to save {}: {}", path.display(), e);
         }
+    }
+
+    fn save_atomic(&self, path: &Path) -> std::io::Result<()> {
+        use std::io::Write;
+        let json = serde_json::to_string(self).map_err(std::io::Error::from)?;
+        let _guard = SAVE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let tmp = Self::sibling_path(path, ".tmp");
+        {
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(json.as_bytes())?;
+            f.sync_all()?;
+        }
+        if path.exists() {
+            let bak = Self::sibling_path(path, ".bak");
+            if let Err(e) = std::fs::rename(path, &bak) {
+                eprintln!("[map] could not rotate {} to backup: {}", path.display(), e);
+            }
+        }
+        std::fs::rename(&tmp, path)
     }
 
     pub fn world_to_cell(x_mm: f32, y_mm: f32) -> Option<(usize, usize)> {
@@ -224,9 +366,17 @@ impl SpatialMap {
         let l_enc = t.encoders[0].pos;
         let r_enc = -t.encoders[1].pos; // MOTOR_RIGHT is inverted in Anki HAL
 
-        if t.on_charger {
+        // Held in the air: wheels spin free and the ToF sees the room from an arbitrary pose.
+        let picked_up = t.safety_trip == SafetyTrip::PickedUp;
+        self.picked_up = picked_up;
+
+        if t.on_charger && !picked_up {
             self.pose.x_mm = self.pose.x_mm * 0.8 + self.charger_pose.x_mm * 0.2;
             self.pose.y_mm = self.pose.y_mm * 0.8 + self.charger_pose.y_mm * 0.2;
+            // The rear contacts only mate one way round, so the docked heading is the charger
+            // pose yaw (0 = +X, forward off the charger).
+            let dyaw = normalize_angle(self.charger_pose.yaw_rad - self.pose.yaw_rad);
+            self.pose.yaw_rad = normalize_angle(self.pose.yaw_rad + 0.2 * dyaw);
         }
 
         if let (Some(prev_enc), Some(prev_ts)) = (self.last_enc, self.last_ts_ms) {
@@ -235,8 +385,15 @@ impl SpatialMap {
             let dr = (r_enc - prev_enc[1]) as f32 * WHEEL_MM_PER_TICK;
 
             if dr.abs() < 120.0 && dl.abs() < 120.0 {
-                let ds = 0.5 * (dr + dl);
-                let dyaw_wheel = (dr - dl) / WHEELBASE_MM;
+                // While picked up ignore the encoders entirely (gyro heading only).
+                let (ds, dyaw_wheel) = if picked_up {
+                    (0.0, 0.0)
+                } else {
+                    (0.5 * (dr + dl), (dr - dl) / WHEELBASE_MM)
+                };
+                if ds.abs() > 0.3 {
+                    self.last_motion_sign = ds.signum();
+                }
 
                 let ax = t.imu.accel_g[0];
                 let ay = t.imu.accel_g[1];
@@ -269,6 +426,11 @@ impl SpatialMap {
         self.last_enc = Some([l_enc, r_enc]);
         self.last_ts_ms = Some(t.timestamp_ms);
 
+        // Do not carve the map from mid-air.
+        if picked_up {
+            return;
+        }
+
         // Mark robot footprint as free
         if let Some((rx, ry)) = Self::world_to_cell(self.pose.x_mm, self.pose.y_mm) {
             self.adjust_cell(rx, ry, -8);
@@ -284,7 +446,11 @@ impl SpatialMap {
 
     /// Gently project wide-FOV monocular floor-obstacle rays into the 2D occupancy grid.
     /// Uses lighter weights than ToF so laser ground truth always dominates while wide vision catches chair legs!
+    /// `rays_mm` are ranges along each column's bearing (see `vision::scan_floor_obstacles`).
     pub fn project_vision_obstacles(&mut self, rays_mm: &[Option<f32>; 16]) {
+        if self.picked_up {
+            return;
+        }
         for (col, maybe_d) in rays_mm.iter().enumerate() {
             let Some(dist) = *maybe_d else { continue };
             if dist < 110.0 || dist > 1100.0 {
@@ -333,12 +499,14 @@ impl SpatialMap {
         now_ms: u64,
         allow_record: bool,
     ) -> Option<(u32, f32)> {
-        // 1. Search existing visual keyframes for a strong, unambiguous match
-        let mut best_idx: Option<usize> = None;
-        let mut best_sim = 0.0f32;
-        let mut second_sim = 0.0f32;
-        let mut best_yaw_off = 0.0f32;
+        // Never match, correct or record from mid-air.
+        if self.picked_up {
+            self.reloc_streak = (0, 0);
+            return None;
+        }
 
+        // 1. Score every (not brand new) keyframe
+        let mut scores: Vec<(usize, f32, f32)> = Vec::with_capacity(self.visual_keyframes.len());
         for (i, kf) in self.visual_keyframes.iter().enumerate() {
             // Skip very recent keyframes (< 10s old) so we don't self-match while sitting still
             if now_ms.saturating_sub(kf.created_ms) < 10_000 {
@@ -351,44 +519,90 @@ impl SpatialMap {
             } else {
                 0.0
             };
-            let score = (sim + tof_bonus).min(1.0);
-            if score > best_sim {
-                second_sim = best_sim;
-                best_sim = score;
-                best_idx = Some(i);
-                best_yaw_off = yaw_off;
-            } else if score > second_sim {
-                second_sim = score;
-            }
+            scores.push((i, (sim + tof_bonus).min(1.0), yaw_off));
         }
+        let best = scores
+            .iter()
+            .copied()
+            .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
 
         let mut relocalized = None;
-        if let Some(idx) = best_idx {
-            let kf = &mut self.visual_keyframes[idx];
-            let dist_from_est = ((self.pose.x_mm - kf.x_mm).powi(2) + (self.pose.y_mm - kf.y_mm).powi(2)).sqrt();
-            // Require high similarity + distinct margin (or within reasonable 1.5m drift radius)
-            if best_sim >= 0.87 && (best_sim - second_sim >= 0.03 || dist_from_est < 1200.0) {
-                if dist_from_est > 45.0 && dist_from_est < 2200.0 {
-                    // Gently pull estimated pose toward remembered visual landmark!
-                    self.pose.x_mm = self.pose.x_mm * 0.70 + kf.x_mm * 0.30;
-                    self.pose.y_mm = self.pose.y_mm * 0.70 + kf.y_mm * 0.30;
-                    let target_yaw = normalize_angle(kf.yaw_rad + best_yaw_off);
-                    let dyaw = normalize_angle(target_yaw - self.pose.yaw_rad);
-                    self.pose.yaw_rad = normalize_angle(self.pose.yaw_rad + dyaw * 0.25);
+        if let Some((idx, best_sim, best_yaw_off)) = best {
+            let (kf_id, kx, ky, target_yaw) = {
+                let kf = &self.visual_keyframes[idx];
+                (kf.id, kf.x_mm, kf.y_mm, normalize_angle(kf.yaw_rad + best_yaw_off))
+            };
+            // Runner-up among keyframes that imply a *different* pose: neighbours describing the
+            // same place and heading corroborate the match, they do not make it ambiguous.
+            let mut second_sim = 0.0f32;
+            for &(i, s, yo) in &scores {
+                if i == idx {
+                    continue;
                 }
-                kf.hits += 1;
-                relocalized = Some((kf.id, best_sim));
+                let k = &self.visual_keyframes[i];
+                let d = ((k.x_mm - kx).powi(2) + (k.y_mm - ky).powi(2)).sqrt();
+                let dyaw = normalize_angle(k.yaw_rad + yo - target_yaw).abs();
+                if (d > KF_SAME_PLACE_MM || dyaw > 0.5) && s > second_sim {
+                    second_sim = s;
+                }
+            }
+
+            // Always require high similarity AND a distinct margin.
+            if best_sim >= KF_MIN_SIM && best_sim - second_sim >= KF_MIN_MARGIN {
+                let dist_from_est = ((self.pose.x_mm - kx).powi(2) + (self.pose.y_mm - ky).powi(2)).sqrt();
+                self.reloc_streak = if self.reloc_streak.0 == kf_id {
+                    (kf_id, self.reloc_streak.1 + 1)
+                } else {
+                    (kf_id, 1)
+                };
+                if dist_from_est < 2200.0 {
+                    // Heading is what the descriptor actually observes (column shift).
+                    let dyaw = normalize_angle(target_yaw - self.pose.yaw_rad);
+                    if dyaw.abs() < KF_MAX_YAW_CORR_RAD {
+                        self.pose.yaw_rad = normalize_angle(self.pose.yaw_rad + dyaw * KF_YAW_GAIN);
+                    }
+                    // Position: only a small, rate-limited nudge after several consecutive
+                    // consistent matches to the same keyframe.
+                    if self.reloc_streak.1 >= KF_POS_MIN_STREAK
+                        && dist_from_est > 45.0
+                        && dist_from_est < KF_POS_MAX_DIST_MM
+                        && now_ms.saturating_sub(self.last_pos_reloc_ms) >= KF_POS_MIN_INTERVAL_MS
+                    {
+                        let step = (dist_from_est * 0.30).min(KF_POS_MAX_STEP_MM);
+                        self.pose.x_mm += (kx - self.pose.x_mm) / dist_from_est * step;
+                        self.pose.y_mm += (ky - self.pose.y_mm) / dist_from_est * step;
+                        self.last_pos_reloc_ms = now_ms;
+                    }
+                }
+                self.visual_keyframes[idx].hits += 1;
+                relocalized = Some((kf_id, best_sim));
             }
         }
+        if relocalized.is_none() {
+            self.reloc_streak = (0, 0);
+        }
 
-        // 2. Record a new keyframe if Vector moved > 360 mm or rotated > 50° from nearest stored keyframe
-        if allow_record && self.visual_keyframes.len() < MAX_VISUAL_KEYFRAMES {
+        // 2. Record a new keyframe if Vector moved > 360 mm, or rotated > 50° (even on the spot,
+        //    so a Scan360 leaves several) relative to every stored keyframe.
+        if allow_record {
             let far_enough = self.visual_keyframes.iter().all(|kf| {
                 let d = ((self.pose.x_mm - kf.x_mm).powi(2) + (self.pose.y_mm - kf.y_mm).powi(2)).sqrt();
                 let dy = normalize_angle(self.pose.yaw_rad - kf.yaw_rad).abs();
-                d > 360.0 || (d > 140.0 && dy > 0.88)
+                d > 360.0 || dy > 0.88
             });
             if far_enough {
+                // Store full: evict the least-matched (oldest on ties) instead of stopping forever.
+                if self.visual_keyframes.len() >= MAX_VISUAL_KEYFRAMES {
+                    if let Some(evict) = self
+                        .visual_keyframes
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, k)| (k.hits, k.created_ms))
+                        .map(|(i, _)| i)
+                    {
+                        self.visual_keyframes.remove(evict);
+                    }
+                }
                 let id = self.next_kf_id;
                 self.next_kf_id += 1;
                 self.visual_keyframes.push(VisualKeyframe {
@@ -414,10 +628,50 @@ impl SpatialMap {
         self.charger_keyframes.push(fp);
     }
 
-    /// Record a persistent hazard keep-out zone (cliff, stall, chair-leg trap) so A* routes around it!
-    pub fn record_hazard(&mut self, kind: &str, forward_offset_mm: f32, radius_mm: f32, now_ms: u64) {
+    /// +1.0 if the last real wheel motion was forward (or unknown), -1.0 if it was reverse.
+    pub fn travel_sign(&self) -> f32 {
+        if self.last_motion_sign < 0.0 {
+            -1.0
+        } else {
+            1.0
+        }
+    }
+
+    /// Drop hazards not re-observed within their lifetime (cliffs long-lived, stalls a few hours)
+    /// and soften the obstacle core they stamped. Returns how many expired.
+    pub fn prune_expired_hazards(&mut self, now_ms: u64) -> usize {
+        let mut expired: Vec<(f32, f32)> = Vec::new();
+        self.hazards.retain(|h| {
+            let keep = now_ms.saturating_sub(h.last_seen_ms) < hazard_ttl_ms(&h.kind);
+            if !keep {
+                expired.push((h.x_mm, h.y_mm));
+            }
+            keep
+        });
+        for &(x, y) in &expired {
+            if let Some((cx, cy)) = Self::world_to_cell(x, y) {
+                let idx = cy * GRID_W + cx;
+                if self.grid[idx] > 0 {
+                    self.grid[idx] = (self.grid[idx] as i16 - 45).max(0) as i8;
+                }
+            }
+        }
+        expired.len()
+    }
+
+    /// Record a hazard keep-out zone (cliff, stall, chair-leg trap) so A* routes around it.
+    /// `forward_offset_mm` is signed along the heading: positive = ahead of the robot, negative =
+    /// behind it (trip while reversing). Returns false (nothing stamped) inside the dock keep-clear
+    /// radius. Hazards expire when not re-observed, see `prune_expired_hazards`.
+    pub fn record_hazard(&mut self, kind: &str, forward_offset_mm: f32, radius_mm: f32, now_ms: u64) -> bool {
+        self.prune_expired_hazards(now_ms);
         let hx = self.pose.x_mm + forward_offset_mm * self.pose.yaw_rad.cos();
         let hy = self.pose.y_mm + forward_offset_mm * self.pose.yaw_rad.sin();
+
+        let dock_d = ((hx - self.charger_pose.x_mm).powi(2) + (hy - self.charger_pose.y_mm).powi(2)).sqrt();
+        if dock_d < HAZARD_DOCK_KEEP_CLEAR_MM {
+            return false;
+        }
 
         // Stamp soft obstacle core into grid too
         if let Some((cx, cy)) = Self::world_to_cell(hx, hy) {
@@ -431,7 +685,7 @@ impl SpatialMap {
                 h.y_mm = h.y_mm * 0.7 + hy * 0.3;
                 h.hits += 1;
                 h.last_seen_ms = now_ms;
-                return;
+                return true;
             }
         }
         if self.hazards.len() >= 60 {
@@ -445,6 +699,7 @@ impl SpatialMap {
             hits: 1,
             last_seen_ms: now_ms,
         });
+        true
     }
 
     pub fn add_keepout_line(
@@ -611,7 +866,14 @@ impl SpatialMap {
     }
 
     /// Find the highest-value unexplored frontier cluster (free cell bordering unknown space, outside hazards).
+    #[cfg(test)]
     pub fn find_best_frontier(&self) -> Option<(f32, f32)> {
+        self.find_best_frontier_excluding(&[])
+    }
+
+    /// Like `find_best_frontier`, but skips frontiers near any `blacklist_mm` point and strongly
+    /// prefers frontiers the planner can plausibly reach from the current pose.
+    pub fn find_best_frontier_excluding(&self, blacklist_mm: &[(f32, f32)]) -> Option<(f32, f32)> {
         let mut is_frontier = vec![false; GRID_W * GRID_H];
         let mut count = 0usize;
 
@@ -643,6 +905,8 @@ impl SpatialMap {
         if count < 2 {
             return None;
         }
+
+        let reach = self.reachable_mask();
 
         // Cluster adjacent frontier cells via BFS and pick the best utility = size / (dist + 300)
         let mut visited = vec![false; GRID_W * GRID_H];
@@ -697,7 +961,26 @@ impl SpatialMap {
                 if dist < 160.0 {
                     continue;
                 }
-                let score = (n as f32).sqrt() / (dist + 350.0);
+                if blacklist_mm
+                    .iter()
+                    .any(|b| ((b.0 - wx).powi(2) + (b.1 - wy).powi(2)).sqrt() < FRONTIER_BLACKLIST_RADIUS_MM)
+                {
+                    continue;
+                }
+                // Reachable if the flood from the robot gets within the goal soft zone of the cell.
+                let reachable = reach.as_ref().map_or(true, |r| {
+                    let mut any = false;
+                    for ry in (cy - SOFT_ZONE_CELLS)..=(cy + SOFT_ZONE_CELLS) {
+                        for rx in (cx - SOFT_ZONE_CELLS)..=(cx + SOFT_ZONE_CELLS) {
+                            any |= r[ry * GRID_W + rx];
+                        }
+                    }
+                    any
+                });
+                let mut score = (n as f32).sqrt() / (dist + 350.0);
+                if !reachable {
+                    score *= 0.02;
+                }
                 if score > best_score {
                     best_score = score;
                     best_target = Some((wx, wy));
@@ -768,21 +1051,29 @@ impl SpatialMap {
         out
     }
 
-    /// A* shortest collision- and hazard-free path from current pose to `(goal_x_mm, goal_y_mm)`.
-    pub fn plan_path_mm(&self, goal_x_mm: f32, goal_y_mm: f32) -> Vec<(f32, f32)> {
-        let Some(start) = Self::world_to_cell(self.pose.x_mm, self.pose.y_mm) else {
-            return vec![(goal_x_mm, goal_y_mm)];
-        };
-        let Some(goal) = Self::world_to_cell(goal_x_mm, goal_y_mm) else {
-            return vec![(goal_x_mm, goal_y_mm)];
-        };
-        if start == goal {
-            return vec![(goal_x_mm, goal_y_mm)];
+    fn plan_grid(&self) -> PlanGrid {
+        let mut occ = vec![false; GRID_W * GRID_H];
+        let mut infl = vec![false; GRID_W * GRID_H];
+        for y in 0..GRID_H {
+            for x in 0..GRID_W {
+                if self.grid[y * GRID_W + x] <= OCC_THRESH {
+                    continue;
+                }
+                occ[y * GRID_W + x] = true;
+                for dy in -INFLATE_CELLS..=INFLATE_CELLS {
+                    for dx in -INFLATE_CELLS..=INFLATE_CELLS {
+                        let nx = x as isize + dx;
+                        let ny = y as isize + dy;
+                        if nx >= 0 && ny >= 0 && (nx as usize) < GRID_W && (ny as usize) < GRID_H {
+                            infl[ny as usize * GRID_W + nx as usize] = true;
+                        }
+                    }
+                }
+            }
         }
 
-        // Precompute hazard cell penalty mask & virtual no-go wall blocks for O(1) lookup inside A*
-        let mut hazard_cost = vec![0i32; GRID_W * GRID_H];
-        let mut keepout_blocked = vec![false; GRID_W * GRID_H];
+        // Hazard cell penalty mask for fast O(1) lookup inside A*
+        let mut hazard = vec![0i32; GRID_W * GRID_H];
         for h in &self.hazards {
             if let Some((hcx, hcy)) = Self::world_to_cell(h.x_mm, h.y_mm) {
                 let r_cells = (h.radius_mm / CELL_MM).ceil() as isize;
@@ -792,13 +1083,14 @@ impl SpatialMap {
                             let nx = hcx as isize + dx;
                             let ny = hcy as isize + dy;
                             if nx >= 0 && ny >= 0 && (nx as usize) < GRID_W && (ny as usize) < GRID_H {
-                                hazard_cost[ny as usize * GRID_W + nx as usize] += 140;
+                                hazard[ny as usize * GRID_W + nx as usize] += 140;
                             }
                         }
                     }
                 }
             }
         }
+        // Virtual no-go walls: hard-blocked inside the margin, costly just outside it
         for line in &self.keepout_lines {
             let min_x = line.x1_mm.min(line.x2_mm) - line.margin_mm;
             let max_x = line.x1_mm.max(line.x2_mm) + line.margin_mm;
@@ -813,14 +1105,75 @@ impl SpatialMap {
                     let (wx, wy) = Self::cell_to_world(cx, cy);
                     let d = dist_point_to_segment(wx, wy, line.x1_mm, line.y1_mm, line.x2_mm, line.y2_mm);
                     if d <= line.margin_mm {
-                        keepout_blocked[cy * GRID_W + cx] = true;
+                        occ[cy * GRID_W + cx] = true;
                     } else if d <= line.margin_mm + 90.0 {
-                        hazard_cost[cy * GRID_W + cx] += 180;
+                        hazard[cy * GRID_W + cx] += 180;
                     }
                 }
             }
         }
+        PlanGrid { occ, infl, hazard }
+    }
 
+    /// Traversal cost of entering `c`, or `None` if blocked. Occupied cells are always blocked
+    /// (except the goal cell itself); inflated cells are blocked except near start/goal where
+    /// they only cost extra.
+    fn cell_cost(&self, pg: &PlanGrid, c: (usize, usize), start: (usize, usize), goal: (usize, usize)) -> Option<i32> {
+        let idx = c.1 * GRID_W + c.0;
+        let mut extra = (if self.grid[idx] >= 0 { 4 } else { 0 }) + pg.hazard[idx];
+        if c == goal {
+            return Some(extra);
+        }
+        if pg.occ[idx] {
+            return None;
+        }
+        if pg.infl[idx] {
+            if cheb(c, start) <= SOFT_ZONE_CELLS || cheb(c, goal) <= SOFT_ZONE_CELLS {
+                extra += SOFT_ZONE_COST;
+            } else {
+                return None;
+            }
+        }
+        Some(extra)
+    }
+
+    /// Cells the robot could plausibly drive to from its current pose (same rules as A*, without
+    /// any goal-side exemptions). `None` if the pose is off-grid.
+    fn reachable_mask(&self) -> Option<Vec<bool>> {
+        let start = Self::world_to_cell(self.pose.x_mm, self.pose.y_mm)?;
+        let pg = self.plan_grid();
+        let mut seen = vec![false; GRID_W * GRID_H];
+        let mut queue = VecDeque::new();
+        seen[start.1 * GRID_W + start.0] = true;
+        queue.push_back(start);
+        while let Some((x, y)) = queue.pop_front() {
+            for &(dx, dy, _) in &PLAN_DIRS {
+                let nx = x as isize + dx;
+                let ny = y as isize + dy;
+                if nx < 1 || ny < 1 || nx >= (GRID_W as isize - 1) || ny >= (GRID_H as isize - 1) {
+                    continue;
+                }
+                let n = (nx as usize, ny as usize);
+                let n_idx = n.1 * GRID_W + n.0;
+                if seen[n_idx] || pg.occ[n_idx] {
+                    continue;
+                }
+                if pg.infl[n_idx] && cheb(n, start) > SOFT_ZONE_CELLS {
+                    continue;
+                }
+                if dx != 0 && dy != 0 && (pg.occ[y * GRID_W + n.0] || pg.occ[n.1 * GRID_W + x]) {
+                    continue;
+                }
+                seen[n_idx] = true;
+                queue.push_back(n);
+            }
+        }
+        Some(seen)
+    }
+
+    /// A* over the inflated grid. Returns the full cell path `start..=goal`, or `None` when the
+    /// goal cannot be reached.
+    fn astar_cells(&self, pg: &PlanGrid, start: (usize, usize), goal: (usize, usize)) -> Option<Vec<(usize, usize)>> {
         #[derive(Copy, Clone, Eq, PartialEq)]
         struct Node {
             f: i32,
@@ -853,46 +1206,32 @@ impl SpatialMap {
             y: start.1,
         });
 
-        let dirs: [(isize, isize, i32); 8] = [
-            (1, 0, 10),
-            (-1, 0, 10),
-            (0, 1, 10),
-            (0, -1, 10),
-            (1, 1, 14),
-            (1, -1, 14),
-            (-1, 1, 14),
-            (-1, -1, 14),
-        ];
-
-        let mut expansions = 0;
+        // The octile heuristic is consistent, so every cell is expanded at most once: a full-grid
+        // budget makes "no path" an exact answer rather than a give-up.
+        let mut expansions = 0usize;
         while let Some(cur) = open.pop() {
             let c_idx = cur.y * GRID_W + cur.x;
             if c_idx == g_idx {
-                let mut rev = Vec::new();
+                let mut rev = vec![goal];
                 let mut p = c_idx;
-                while p != s_idx && p != usize::MAX {
-                    let px = p % GRID_W;
-                    let py = p / GRID_W;
-                    rev.push(Self::cell_to_world(px, py));
+                while p != s_idx {
                     p = came_from[p];
+                    if p == usize::MAX {
+                        return None;
+                    }
+                    rev.push((p % GRID_W, p / GRID_W));
                 }
                 rev.reverse();
-                let mut smooth = Vec::new();
-                for (i, pt) in rev.iter().enumerate() {
-                    if i % 4 == 0 || i + 1 == rev.len() {
-                        smooth.push(*pt);
-                    }
-                }
-                return smooth;
+                return Some(rev);
             }
             if cur.g > g_score[c_idx] {
                 continue;
             }
             expansions += 1;
-            if expansions > 18_000 {
+            if expansions > GRID_W * GRID_H {
                 break;
             }
-            for &(dx, dy, step_cost) in &dirs {
+            for &(dx, dy, step_cost) in &PLAN_DIRS {
                 let nx = cur.x as isize + dx;
                 let ny = cur.y as isize + dy;
                 if nx < 1 || ny < 1 || nx >= (GRID_W as isize - 1) || ny >= (GRID_H as isize - 1) {
@@ -901,10 +1240,13 @@ impl SpatialMap {
                 let nxu = nx as usize;
                 let nyu = ny as usize;
                 let n_idx = nyu * GRID_W + nxu;
-                if n_idx != g_idx && (self.grid[n_idx] > 20 || keepout_blocked[n_idx]) {
+                let Some(extra) = self.cell_cost(pg, (nxu, nyu), start, goal) else {
+                    continue;
+                };
+                // No diagonal corner cutting: both orthogonal neighbours must be free of obstacles.
+                if dx != 0 && dy != 0 && (pg.occ[cur.y * GRID_W + nxu] || pg.occ[nyu * GRID_W + cur.x]) {
                     continue;
                 }
-                let extra = (if self.grid[n_idx] >= 0 { 4 } else { 0 }) + hazard_cost[n_idx];
                 let ng = cur.g + step_cost + extra;
                 if ng < g_score[n_idx] {
                     g_score[n_idx] = ng;
@@ -918,8 +1260,69 @@ impl SpatialMap {
                 }
             }
         }
+        None
+    }
 
-        vec![(goal_x_mm, goal_y_mm)]
+    /// True if the straight segment `a -> b` only crosses traversable, hazard-free cells.
+    fn line_clear(&self, pg: &PlanGrid, a: (usize, usize), b: (usize, usize), start: (usize, usize), goal: (usize, usize)) -> bool {
+        let (ax, ay) = (a.0 as f32, a.1 as f32);
+        let (bx, by) = (b.0 as f32, b.1 as f32);
+        let n = (((bx - ax).abs().max((by - ay).abs())) * 4.0).ceil().max(1.0) as usize;
+        for s in 0..=n {
+            let t = s as f32 / n as f32;
+            let (fx, fy) = (ax + (bx - ax) * t, ay + (by - ay) * t);
+            // Check a small box around each sample so a segment can never clip the corner of a
+            // blocked cell between samples.
+            for (ox, oy) in [(-0.3f32, -0.3f32), (0.3, -0.3), (-0.3, 0.3), (0.3, 0.3)] {
+                let c = ((fx + ox).round().max(0.0) as usize, (fy + oy).round().max(0.0) as usize);
+                if c == a || c == b {
+                    continue;
+                }
+                if c.0 >= GRID_W || c.1 >= GRID_H {
+                    return false;
+                }
+                if self.cell_cost(pg, c, start, goal).is_none() || pg.hazard[c.1 * GRID_W + c.0] > 0 {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// A* collision- and hazard-aware path from the current pose to `(goal_x_mm, goal_y_mm)`.
+    /// Returns `None` when there is no route (enclosed goal, pose or goal off the grid): callers
+    /// must treat that as a failure, never as "drive straight at the goal".
+    pub fn try_plan_path_mm(&self, goal_x_mm: f32, goal_y_mm: f32) -> Option<Vec<(f32, f32)>> {
+        let start = Self::world_to_cell(self.pose.x_mm, self.pose.y_mm)?;
+        let goal = Self::world_to_cell(goal_x_mm, goal_y_mm)?;
+        if start == goal {
+            return Some(vec![(goal_x_mm, goal_y_mm)]);
+        }
+
+        let pg = self.plan_grid();
+        let cells = self.astar_cells(&pg, start, goal)?;
+
+        // Thin to sparse waypoints, keeping line-of-sight so no thinned segment crosses an
+        // obstacle, an inflated cell or a hazard that the cell path went around.
+        let mut out = Vec::new();
+        let mut anchor = cells[0];
+        let mut i = 1;
+        while i < cells.len() {
+            let mut j = (i + THIN_MAX_CELLS - 1).min(cells.len() - 1);
+            while j > i && !self.line_clear(&pg, anchor, cells[j], start, goal) {
+                j -= 1;
+            }
+            out.push(Self::cell_to_world(cells[j].0, cells[j].1));
+            anchor = cells[j];
+            i = j + 1;
+        }
+        Some(out)
+    }
+
+    /// Compatibility wrapper around `try_plan_path_mm`: an EMPTY path means planning failed
+    /// (it no longer falls back to a straight line at an unreachable goal).
+    pub fn plan_path_mm(&self, goal_x_mm: f32, goal_y_mm: f32) -> Vec<(f32, f32)> {
+        self.try_plan_path_mm(goal_x_mm, goal_y_mm).unwrap_or_default()
     }
 
     pub fn summary(&self) -> MapSummary {
@@ -991,10 +1394,27 @@ impl SpatialMap {
     }
 }
 
+const PLAN_DIRS: [(isize, isize, i32); 8] = [
+    (1, 0, 10),
+    (-1, 0, 10),
+    (0, 1, 10),
+    (0, -1, 10),
+    (1, 1, 14),
+    (1, -1, 14),
+    (-1, 1, 14),
+    (-1, -1, 14),
+];
+
+/// Octile distance: admissible and consistent with the 10 / 14 step costs.
 fn heur(x0: usize, y0: usize, x1: usize, y1: usize) -> i32 {
     let dx = (x0 as isize - x1 as isize).abs() as i32;
     let dy = (y0 as isize - y1 as isize).abs() as i32;
-    10 * (dx + dy)
+    10 * dx.max(dy) + 4 * dx.min(dy)
+}
+
+/// Chebyshev distance in cells.
+fn cheb(a: (usize, usize), b: (usize, usize)) -> usize {
+    a.0.abs_diff(b.0).max(a.1.abs_diff(b.1))
 }
 
 pub fn dist_point_to_segment(px: f32, py: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
@@ -1074,22 +1494,341 @@ mod tests {
         assert!(fx.hypot(fy) >= 180.0);
     }
 
+    fn test_fp() -> VisualFingerprint {
+        VisualFingerprint {
+            patch: (0..192).map(|i| ((i % 7) as i8 - 3) * 30).collect(),
+            color_hist: [10, 40, 80, 30, 15, 50, 70, 20, 20, 35, 65, 25],
+        }
+    }
+
     #[test]
     fn tag_free_visual_keyframe_relocalizes_pose() {
         let mut map = SpatialMap::default();
-        let fp = VisualFingerprint {
-            patch: (0..192).map(|i| ((i % 7) as i8 - 3) * 30).collect(),
-            color_hist: [10, 40, 80, 30, 15, 50, 70, 20, 20, 35, 65, 25],
-        };
+        let fp = test_fp();
         // Record keyframe at (0, 0) at t=1000
         assert!(map.process_visual_keyframe(&fp, 450, 1000, true).is_none());
         assert_eq!(map.visual_keyframes.len(), 1);
 
-        // Simulate 200mm drift 15 seconds later -> identical scene should pull pose back toward 0!
+        // Simulate 200mm drift + a small heading error 15 seconds later
         map.pose.x_mm = 200.0;
+        map.pose.yaw_rad = 0.2;
         let m = map.process_visual_keyframe(&fp, 440, 16_000, false);
         assert!(m.is_some(), "expected tag-free visual relocalization match");
-        assert!(map.pose.x_mm < 160.0, "expected pose correction toward 0, got {}", map.pose.x_mm);
+        // Heading (observable) is corrected immediately...
+        assert!(map.pose.yaw_rad < 0.2 && map.pose.yaw_rad > 0.0);
+        // ...position only after several consecutive consistent matches, by a capped step.
+        assert!(map.process_visual_keyframe(&fp, 440, 16_200, false).is_some());
+        assert_eq!(map.pose.x_mm, 200.0);
+        assert!(map.process_visual_keyframe(&fp, 440, 16_400, false).is_some());
+        assert!(map.pose.x_mm < 200.0, "expected pose nudge toward 0, got {}", map.pose.x_mm);
+        assert!(map.pose.x_mm >= 200.0 - KF_POS_MAX_STEP_MM - 0.01);
+        // Rate limited: the very next matching frame must not move it again
+        let x_after = map.pose.x_mm;
+        assert!(map.process_visual_keyframe(&fp, 440, 16_600, false).is_some());
+        assert_eq!(map.pose.x_mm, x_after);
+    }
+
+    #[test]
+    fn keyframe_single_match_does_not_move_position() {
+        let mut map = SpatialMap::default();
+        let fp = test_fp();
+        assert!(map.process_visual_keyframe(&fp, 450, 1000, true).is_none());
+        map.pose.x_mm = 200.0;
+        map.pose.y_mm = -80.0;
+        assert!(map.process_visual_keyframe(&fp, 440, 16_000, false).is_some());
+        assert_eq!(map.pose.x_mm, 200.0);
+        assert_eq!(map.pose.y_mm, -80.0);
+
+        // Never matches or corrects while picked up
+        map.picked_up = true;
+        map.pose.yaw_rad = 0.2;
+        for k in 0..5u64 {
+            assert!(map.process_visual_keyframe(&fp, 440, 17_000 + k * 200, true).is_none());
+        }
+        assert_eq!(map.pose.x_mm, 200.0);
+        assert_eq!(map.pose.yaw_rad, 0.2);
+        assert_eq!(map.visual_keyframes.len(), 1);
+    }
+
+    #[test]
+    fn keyframes_recorded_on_yaw_change_and_evicted_when_full() {
+        let mut map = SpatialMap::default();
+        let fp = test_fp();
+        map.process_visual_keyframe(&fp, 450, 1000, true);
+        // Same spot, small turn: no new keyframe; large turn: new keyframe
+        map.pose.yaw_rad = 0.3;
+        map.process_visual_keyframe(&fp, 450, 1100, true);
+        assert_eq!(map.visual_keyframes.len(), 1);
+        map.pose.yaw_rad = 1.2;
+        map.process_visual_keyframe(&fp, 450, 1200, true);
+        assert_eq!(map.visual_keyframes.len(), 2);
+
+        // Fill the store, then a new place must still be recorded (evicting one)
+        let mut t = 2000u64;
+        let mut x = 1000.0f32;
+        while map.visual_keyframes.len() < MAX_VISUAL_KEYFRAMES {
+            map.pose.x_mm = x;
+            map.pose.y_mm = 3000.0;
+            map.process_visual_keyframe(&fp, 0, t, true);
+            // keep everything "brand new" (< 10 s) so nothing matches in this loop
+            t += 1;
+            x -= 400.0;
+            if x < -3800.0 {
+                break;
+            }
+        }
+        while map.visual_keyframes.len() < MAX_VISUAL_KEYFRAMES {
+            let id = map.next_kf_id;
+            map.next_kf_id += 1;
+            map.visual_keyframes.push(VisualKeyframe {
+                id,
+                x_mm: 9000.0,
+                y_mm: 9000.0,
+                yaw_rad: 0.0,
+                tof_mm: 0,
+                fingerprint: fp.clone(),
+                created_ms: t,
+                hits: 5,
+            });
+        }
+        let last_id_before = map.next_kf_id;
+        map.pose.x_mm = -3000.0;
+        map.pose.y_mm = -3000.0;
+        map.process_visual_keyframe(&fp, 0, t + 1, true);
+        assert_eq!(map.visual_keyframes.len(), MAX_VISUAL_KEYFRAMES);
+        assert!(map.visual_keyframes.iter().any(|k| k.id == last_id_before));
+    }
+
+    fn enclose_goal(map: &mut SpatialMap, gx: usize, gy: usize, r: isize) {
+        for dy in -r..=r {
+            for dx in -r..=r {
+                if dx.abs().max(dy.abs()) == r {
+                    let x = (gx as isize + dx) as usize;
+                    let y = (gy as isize + dy) as usize;
+                    map.grid[y * GRID_W + x] = 90;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn astar_reports_failure_for_enclosed_goal() {
+        let mut map = SpatialMap::default();
+        enclose_goal(&mut map, 110, 100, 3);
+        assert!(map.try_plan_path_mm(400.0, 0.0).is_none());
+        assert!(map.plan_path_mm(400.0, 0.0).is_empty(), "failure must not look like a path");
+        // Off-grid goal is a failure too
+        assert!(map.try_plan_path_mm(1.0e6, 0.0).is_none());
+        // Sanity: an open goal still plans
+        assert!(map.try_plan_path_mm(0.0, 400.0).is_some());
+    }
+
+    #[test]
+    fn astar_does_not_cut_corners() {
+        let mut map = SpatialMap::default();
+        // Start (100,100), goal (101,101), obstacles on both orthogonal neighbours of the diagonal
+        map.grid[100 * GRID_W + 101] = 90;
+        map.grid[101 * GRID_W + 100] = 90;
+        let pg = map.plan_grid();
+        let cells = map.astar_cells(&pg, (100, 100), (101, 101)).expect("path around the corner");
+        assert!(cells.len() > 2, "must not step straight through the corner");
+        assert_eq!(cells[0], (100, 100));
+        assert_eq!(*cells.last().unwrap(), (101, 101));
+        for w in cells.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            assert!(map.grid[b.1 * GRID_W + b.0] <= OCC_THRESH);
+            if a.0 != b.0 && a.1 != b.1 {
+                assert!(map.grid[a.1 * GRID_W + b.0] <= OCC_THRESH, "cut corner at {:?}->{:?}", a, b);
+                assert!(map.grid[b.1 * GRID_W + a.0] <= OCC_THRESH, "cut corner at {:?}->{:?}", a, b);
+            }
+        }
+    }
+
+    #[test]
+    fn astar_inflation_keeps_a_cell_of_clearance() {
+        let mut map = SpatialMap::default();
+        for cy in 90..=110 {
+            map.grid[cy * GRID_W + 105] = 90;
+        }
+        let (start, goal) = ((100usize, 100usize), (110usize, 100usize));
+        let pg = map.plan_grid();
+        let cells = map.astar_cells(&pg, start, goal).expect("path around wall");
+        for &(cx, cy) in &cells {
+            for dy in -1isize..=1 {
+                for dx in -1isize..=1 {
+                    let x = (cx as isize + dx) as usize;
+                    let y = (cy as isize + dy) as usize;
+                    assert!(
+                        map.grid[y * GRID_W + x] <= OCC_THRESH,
+                        "path cell ({}, {}) touches obstacle ({}, {})",
+                        cx,
+                        cy,
+                        x,
+                        y
+                    );
+                }
+            }
+        }
+
+        // Thinned waypoints keep line of sight: no segment crosses an occupied or inflated cell
+        let path = map.try_plan_path_mm(400.0, 0.0).expect("thinned path");
+        let mut prev = (0.0f32, 0.0f32);
+        for &(px, py) in &path {
+            for s in 0..=40 {
+                let t = s as f32 / 40.0;
+                let (x, y) = (prev.0 + (px - prev.0) * t, prev.1 + (py - prev.1) * t);
+                let (cx, cy) = SpatialMap::world_to_cell(x, y).unwrap();
+                assert!(!pg.infl[cy * GRID_W + cx], "segment crosses inflated cell ({}, {})", cx, cy);
+            }
+            prev = (px, py);
+        }
+        let last = path.last().unwrap();
+        assert!((last.0 - 400.0).abs() < 1.0 && last.1.abs() < 1.0);
+    }
+
+    #[test]
+    fn frontier_finder_skips_blacklisted_and_prefers_reachable() {
+        let mut map = SpatialMap::default();
+        for cy in 98..=108 {
+            for cx in 98..=108 {
+                map.grid[cy * GRID_W + cx] = -40;
+            }
+        }
+        let (fx, fy) = map.find_best_frontier().unwrap();
+        let next = map.find_best_frontier_excluding(&[(fx, fy)]);
+        if let Some((nx, ny)) = next {
+            assert!(((nx - fx).powi(2) + (ny - fy).powi(2)).sqrt() >= FRONTIER_BLACKLIST_RADIUS_MM);
+        }
+    }
+
+    #[test]
+    fn hazard_not_stamped_near_dock_and_stamped_on_side_of_travel() {
+        let mut map = SpatialMap::default();
+        let now = 1_000_000_000u64;
+        // Right in front of the dock: keep clear
+        map.pose.x_mm = 100.0;
+        assert!(!map.record_hazard("stall", 55.0, 130.0, now));
+        assert!(map.hazards.is_empty());
+        assert!(map.grid.iter().all(|&v| v == 0));
+
+        // Far from the dock, reversing: hazard goes behind the robot
+        map.pose.x_mm = 1000.0;
+        assert!(map.record_hazard("stall", -55.0, 130.0, now));
+        assert_eq!(map.hazards.len(), 1);
+        assert!(map.hazards[0].x_mm < 1000.0);
+        assert!(map.record_hazard("cliff", 65.0, 140.0, now));
+        assert!(map.hazards[1].x_mm > 1000.0);
+
+        // Stalls expire after a few hours, cliffs live much longer
+        assert_eq!(map.prune_expired_hazards(now + STALL_HAZARD_TTL_MS + 1), 1);
+        assert_eq!(map.hazards.len(), 1);
+        assert_eq!(map.hazards[0].kind, "cliff");
+        assert_eq!(map.prune_expired_hazards(now + CLIFF_HAZARD_TTL_MS + 1), 1);
+        assert!(map.hazards.is_empty());
+    }
+
+    #[test]
+    fn picked_up_telemetry_does_not_move_pose_or_carve_map() {
+        let mut map = SpatialMap::default();
+        let mut t = TelemetryFrame::default();
+        t.timestamp_ms = 1000;
+        t.prox.raw_range_mm = 300;
+        t.prox.signal_rate_mcps = 3000;
+        t.safety_trip = SafetyTrip::PickedUp;
+        map.update_from_telemetry(&t);
+        t.timestamp_ms = 1100;
+        t.encoders[0].pos = 400;
+        t.encoders[1].pos = -400;
+        map.update_from_telemetry(&t);
+        assert_eq!(map.pose.x_mm, 0.0);
+        assert!(map.grid.iter().all(|&v| v == 0), "map carved while picked up");
+
+        // Set down: the encoder jump accumulated in the air must not be integrated
+        t.safety_trip = SafetyTrip::None;
+        t.timestamp_ms = 1200;
+        map.update_from_telemetry(&t);
+        assert_eq!(map.pose.x_mm, 0.0);
+        assert!(map.grid.iter().any(|&v| v != 0));
+    }
+
+    #[test]
+    fn docked_pose_reset_also_corrects_yaw() {
+        let mut map = SpatialMap::default();
+        map.pose = Pose2D { x_mm: 120.0, y_mm: -60.0, yaw_rad: 0.8 };
+        let mut t = TelemetryFrame::default();
+        t.on_charger = true;
+        for i in 0..40u64 {
+            t.timestamp_ms = 1000 + i * 100;
+            map.update_from_telemetry(&t);
+        }
+        assert!(map.pose.x_mm.abs() < 5.0 && map.pose.y_mm.abs() < 5.0);
+        assert!(map.pose.yaw_rad.abs() < 0.02, "yaw not pulled to docked heading: {}", map.pose.yaw_rad);
+    }
+
+    #[test]
+    fn save_load_round_trip_and_corrupt_fallback_to_bak() {
+        let dir = std::env::temp_dir().join(format!(
+            "vector-brain-map-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("spatial_map.json");
+        let bak = dir.join("spatial_map.json.bak");
+
+        // Missing file -> default
+        assert_eq!(SpatialMap::load(&path).pose.x_mm, 0.0);
+
+        let mut map = SpatialMap::default();
+        map.pose.x_mm = 123.0;
+        map.grid[5 * GRID_W + 7] = -33;
+        map.process_visual_keyframe(&test_fp(), 450, 1000, true);
+        map.save(&path);
+        assert!(path.exists() && !bak.exists());
+        assert!(!dir.join("spatial_map.json.tmp").exists());
+
+        let loaded = SpatialMap::load(&path);
+        assert_eq!(loaded.pose.x_mm, 123.0);
+        assert_eq!(loaded.grid[5 * GRID_W + 7], -33);
+        assert_eq!(loaded.visual_keyframes.len(), 1);
+        assert_eq!(loaded.format_version, MAP_FORMAT_VERSION);
+
+        // Second save keeps the previous good file as .bak
+        map.pose.x_mm = 456.0;
+        map.save(&path);
+        assert!(bak.exists());
+        assert_eq!(SpatialMap::load(&path).pose.x_mm, 456.0);
+
+        // Corrupt main file -> falls back to .bak and moves the corrupt file aside
+        std::fs::write(&path, b"{ this is not json").unwrap();
+        let restored = SpatialMap::load(&path);
+        assert_eq!(restored.pose.x_mm, 123.0);
+        assert!(!path.exists(), "corrupt file must be renamed aside");
+        let aside = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".corrupt-"))
+            .count();
+        assert_eq!(aside, 1);
+
+        // Both unreadable -> default map, nothing panics
+        std::fs::write(&path, b"garbage").unwrap();
+        std::fs::write(&bak, b"garbage").unwrap();
+        assert_eq!(SpatialMap::load(&path).pose.x_mm, 0.0);
+        assert!(!path.exists());
+
+        // Old files without a format version still load
+        let mut v = serde_json::to_value(&map).unwrap();
+        v.as_object_mut().unwrap().remove("format_version");
+        std::fs::write(&path, serde_json::to_string(&v).unwrap()).unwrap();
+        let old = SpatialMap::load(&path);
+        assert_eq!(old.pose.x_mm, 456.0);
+        assert_eq!(old.format_version, MAP_FORMAT_VERSION);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

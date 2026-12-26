@@ -32,6 +32,58 @@ enum RoamSubState {
     LaserFanCenter,
 }
 
+/// Telemetry / vision older than this is not acted on.
+const TELEMETRY_STALE: Duration = Duration::from_millis(1000);
+const VISION_STALE: Duration = Duration::from_millis(1000);
+/// Unreachable frontiers are skipped for a while; reached ones briefly (so a frontier that cannot
+/// be resolved from where it is does not attract the robot back immediately).
+const FRONTIER_UNREACHABLE_TTL: Duration = Duration::from_secs(180);
+const FRONTIER_VISITED_TTL: Duration = Duration::from_secs(60);
+const FRONTIER_BLACKLIST_MAX: usize = 16;
+const FRONTIER_MAX_ABORTS: u8 = 3;
+/// With no usable frontier: creep forward this long, then pivot, then call exploration done.
+const NO_FRONTIER_CRUISE: Duration = Duration::from_millis(2500);
+const NO_FRONTIER_GRACE: Duration = Duration::from_secs(12);
+/// Navigation limits (Navigating / ReturningHome).
+const MAX_NAV_REPLANS: u8 = 5;
+const NAV_TIMEOUT: Duration = Duration::from_secs(180);
+const RETURN_HOME_TIMEOUT: Duration = Duration::from_secs(240);
+const NAV_WAYPOINT_TIMEOUT: Duration = Duration::from_secs(15);
+const NAV_BLOCKED_REPLAN: Duration = Duration::from_millis(700);
+/// Automatic (low battery / quiet hours) return-home attempts before the robot stays put.
+const MAX_HOME_ATTEMPTS: u8 = 3;
+/// Battery must stay healthy (and quiet hours over) this long before failed attempts are forgotten.
+const HOME_ATTEMPT_RESET: Duration = Duration::from_secs(600);
+
+/// Cooldown after the n-th failed return-home attempt: 60 s, 120 s, 240 s...
+fn home_backoff(fails: u8) -> Duration {
+    Duration::from_secs(60u64 << fails.saturating_sub(1).min(4))
+}
+
+fn blacklist_frontier(list: &mut Vec<(f32, f32, Instant)>, f: (f32, f32), until: Instant) {
+    if list.len() >= FRONTIER_BLACKLIST_MAX {
+        list.remove(0);
+    }
+    list.push((f.0, f.1, until));
+}
+
+/// Zero-motor command (does not clear audio like `EmergencyStop` does).
+async fn stop_motors(state: &Arc<BrainState>) {
+    state
+        .send_body_cmd(BodyCommand::SetMotors { left: 0.0, right: 0.0, lift: 0.0, head: 0.0, ttl_ms: 200 })
+        .await;
+}
+
+/// Stop driving, drop the route, report via log + face, and go Idle.
+async fn stop_with_report(state: &Arc<BrainState>, kind: &str, msg: String, caption: &str) {
+    stop_motors(state).await;
+    state.nav_waypoints.write().await.clear();
+    state.log(kind, msg).await;
+    state.play_chirp(ChirpPreset::Error).await;
+    state.set_face(Emotion::Alert, Some(caption.to_string()), (0.0, 0.0)).await;
+    state.set_mode(AutonomyMode::Idle).await;
+}
+
 /// Runs the autonomous behavior, frontier exploration, active ToF laser sweeps,
 /// tag-free visual place recognition, hazard mapping, visual docking, VLM curiosity,
 /// and SIDE2 attention loop @ 10 Hz.
@@ -41,7 +93,38 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
     let mut last_attention_poll = Instant::now();
     let mut last_map_save = Instant::now();
     let mut seen_attention_titles: Vec<String> = Vec::new();
+    let mut attention_task: Option<tokio::task::JoinHandle<Vec<crate::familiar::AttentionItem>>> = None;
     let mut latest_fp: Option<VisualFingerprint> = None;
+
+    // Telemetry / vision freshness
+    let mut last_telem_key = (0u32, 0u64);
+    let mut last_telem_at = Instant::now();
+    let mut telem_stale = false;
+    let mut head_pitch_filt: Option<f32> = None;
+    let mut vision_task: Option<(tokio::task::JoinHandle<Option<vision::VisionResult>>, Instant)> = None;
+    let mut vision_frame_at = Instant::now() - Duration::from_secs(60);
+    let mut vision_stale_marked = true;
+
+    // Frontier bookkeeping
+    let mut frontier_blacklist: Vec<(f32, f32, Instant)> = Vec::new();
+    let mut roam_frontier: Option<(f32, f32)> = None;
+    let mut roam_frontier_aborts = 0u8;
+    let mut no_frontier_since: Option<Instant> = None;
+
+    // Navigation limits
+    let mut nav_active_mode: Option<AutonomyMode> = None;
+    let mut nav_goal: Option<(f32, f32)> = None;
+    let mut nav_started_at = Instant::now();
+    let mut nav_wp_since = Instant::now();
+    let mut nav_blocked_since: Option<Instant> = None;
+    let mut nav_replans = 0u8;
+
+    // Automatic return-home attempts (low battery / quiet hours)
+    let mut home_fail_count = 0u8;
+    let mut home_backoff_until = Instant::now();
+    let mut home_ok_since: Option<Instant> = None;
+    let mut quiet_return_pending = false;
+    let mut last_stranded_notice = Instant::now() - Duration::from_secs(120);
 
     // Roam & laser sweep state
     let mut roam_sub = RoamSubState::Explore;
@@ -75,70 +158,120 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
 
         let connected = state.robot.read().await.connected;
         if !connected {
+            last_telem_at = Instant::now();
             continue;
         }
 
         let telem = state.telemetry.read().await.clone();
 
-        // Compute head pitch from BMI160 gravity vector (level: ax ≈ -1g, az ≈ 0; looking up tilts az)
-        let head_pitch_rad = telem.imu.accel_g[2].atan2(-telem.imu.accel_g[0].min(-0.1)).clamp(-0.6, 0.7);
+        // 0. Telemetry age: never act on a frozen snapshot of the world
+        let telem_key = (telem.seq, telem.timestamp_ms);
+        if telem_key != last_telem_key {
+            last_telem_key = telem_key;
+            last_telem_at = Instant::now();
+            if telem_stale {
+                telem_stale = false;
+                state.log("safety", "Telemetry resumed").await;
+            }
+        }
+        if last_telem_at.elapsed() > TELEMETRY_STALE {
+            if !telem_stale {
+                telem_stale = true;
+                state.log("safety", "Telemetry stale (>1 s): holding still").await;
+            }
+            stop_motors(&state).await;
+            continue;
+        }
 
-        // 1. Run local pure-Rust vision pipeline on every new JPEG:
+        // Compute head pitch from BMI160 gravity vector (level: ax ≈ -1g, az ≈ 0; looking up tilts az),
+        // low-passed so accelerations while driving do not jerk the horizon around
+        let head_pitch_raw = telem.imu.accel_g[2].atan2(-telem.imu.accel_g[0].min(-0.1)).clamp(-0.6, 0.7);
+        let head_pitch_rad = match head_pitch_filt {
+            Some(prev) => prev * 0.8 + head_pitch_raw * 0.2,
+            None => head_pitch_raw,
+        };
+        head_pitch_filt = Some(head_pitch_rad);
+
+        // 1. Run local pure-Rust vision pipeline on new JPEGs (decoded on the blocking pool, one
+        //    frame at a time, so a slow decode can never stall this loop):
         //    - Tag-free VisualFingerprint extraction + relocalization
         //    - Wide-FOV 16-column floor-obstacle boundary scan -> soft occupancy projection
         //    - Charger detection (optional Tag 0 -> native chevron -> saved visual charger memory)
-        let (jpg_seq, jpg_bytes) = {
-            let g = state.latest_jpeg.read().await;
-            (g.0, if g.0 > last_jpeg_seq { g.1.clone() } else { Vec::new() })
-        };
-        if jpg_seq > last_jpeg_seq && !jpg_bytes.is_empty() {
-            last_jpeg_seq = jpg_seq;
-            let charger_tpls = state.map.read().await.charger_keyframes.clone();
-            if let Some(vres) = vision::analyze_jpeg(&jpg_bytes, head_pitch_rad, &charger_tpls) {
-                let ts = now_ms();
-                let mut reloc_kf = None;
-                let mut reloc_score = 0.0f32;
+        if vision_task.as_ref().map_or(false, |(h, _)| h.is_finished()) {
+            if let Some((handle, frame_at)) = vision_task.take() {
+                if let Ok(Some(vres)) = handle.await {
+                    let ts = now_ms();
+                    let mut reloc_kf = None;
+                    let mut reloc_score = 0.0f32;
+                    let picked_up = telem.safety_trip == SafetyTrip::PickedUp;
 
-                {
-                    let mut map = state.map.write().await;
-                    // Optional AprilTag relocalization if any tags happen to be visible
-                    for t in &vres.tags {
-                        map.observe_apriltag(t.id, t.dist_mm, t.bearing_rad, ts);
-                    }
-                    // Dark-room vision guard: below cam_luma < 14 (pitch dark without flashlight),
-                    // skip noisy monocular floor projection & visual keyframes and trust active IR ToF + IMU!
-                    let vision_usable = telem.cam_luma >= 14.0 || telem.flashlight != FlashlightMode::Off;
-                    if vision_usable && !telem.on_charger && telem.safety_trip != SafetyTrip::PickedUp {
-                        map.project_vision_obstacles(&vres.obstacle_rays_mm);
-                    }
-                    // Tag-free visual keyframe place recognition & memory recording
-                    let allow_record = vision_usable && !telem.on_charger && telem.safety_trip == SafetyTrip::None;
-                    if vision_usable {
-                        if let Some((kf_id, score)) = map.process_visual_keyframe(
-                            &vres.fingerprint,
-                            telem.prox.raw_range_mm,
-                            ts,
-                            allow_record,
-                        ) {
-                            reloc_kf = Some(kf_id);
-                            reloc_score = score;
+                    {
+                        let mut map = state.map.write().await;
+                        // Optional AprilTag relocalization if any tags happen to be visible
+                        if !picked_up {
+                            for t in &vres.tags {
+                                map.observe_apriltag(t.id, t.dist_mm, t.bearing_rad, ts);
+                            }
+                        }
+                        // Dark-room vision guard: below cam_luma < 14 (pitch dark without flashlight),
+                        // skip noisy monocular floor projection & visual keyframes and trust active IR ToF + IMU!
+                        let vision_usable = telem.cam_luma >= 14.0 || telem.flashlight != FlashlightMode::Off;
+                        if vision_usable && !telem.on_charger && !picked_up {
+                            map.project_vision_obstacles(&vres.obstacle_rays_mm);
+                        }
+                        // Tag-free visual keyframe place recognition & memory recording
+                        let allow_record = vision_usable && !telem.on_charger && telem.safety_trip == SafetyTrip::None;
+                        if vision_usable && !picked_up {
+                            if let Some((kf_id, score)) = map.process_visual_keyframe(
+                                &vres.fingerprint,
+                                telem.prox.raw_range_mm,
+                                ts,
+                                allow_record,
+                            ) {
+                                reloc_kf = Some(kf_id);
+                                reloc_score = score;
+                            }
                         }
                     }
-                }
 
-                latest_fp = Some(vres.fingerprint);
+                    latest_fp = Some(vres.fingerprint);
+                    vision_frame_at = frame_at;
+                    vision_stale_marked = false;
 
-                let mut vis = state.vision.write().await;
-                vis.charger_detected = vres.charger_detected;
-                vis.charger_cx_norm = vres.charger_cx_norm;
-                vis.charger_size_norm = vres.charger_size_norm;
-                vis.charger_source = vres.charger_source.to_string();
-                vis.detected_tags = vres.tags.iter().map(|t| t.to_ui()).collect();
-                if reloc_kf.is_some() {
-                    vis.visual_reloc_kf = reloc_kf;
-                    vis.visual_reloc_score = reloc_score;
+                    let mut vis = state.vision.write().await;
+                    vis.charger_detected = vres.charger_detected;
+                    vis.charger_cx_norm = vres.charger_cx_norm;
+                    vis.charger_size_norm = vres.charger_size_norm;
+                    vis.charger_source = vres.charger_source.to_string();
+                    vis.detected_tags = vres.tags.iter().map(|t| t.to_ui()).collect();
+                    if reloc_kf.is_some() {
+                        vis.visual_reloc_kf = reloc_kf;
+                        vis.visual_reloc_score = reloc_score;
+                    }
                 }
             }
+        }
+        if vision_task.is_none() {
+            let (jpg_seq, jpg_bytes) = {
+                let g = state.latest_jpeg.read().await;
+                (g.0, if g.0 > last_jpeg_seq { g.1.clone() } else { Vec::new() })
+            };
+            if jpg_seq > last_jpeg_seq && !jpg_bytes.is_empty() {
+                last_jpeg_seq = jpg_seq;
+                let charger_tpls = state.map.read().await.charger_keyframes.clone();
+                let handle = tokio::task::spawn_blocking(move || {
+                    vision::analyze_jpeg(&jpg_bytes, head_pitch_rad, &charger_tpls)
+                });
+                vision_task = Some((handle, Instant::now()));
+            }
+        }
+        // A charger detection is only as fresh as the frame it came from
+        let vision_fresh = vision_frame_at.elapsed() < VISION_STALE;
+        if !vision_fresh && !vision_stale_marked {
+            vision_stale_marked = true;
+            let mut vis = state.vision.write().await;
+            vis.charger_detected = false;
+            vis.charger_source = "none".to_string();
         }
 
         // 2. Automatically stamp permanent Hazard Keep-Out Zones (and virtual cliff barriers on confirmed 2-sensor edges!)
@@ -168,13 +301,24 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                     state.log("map", "Learned cliff hazard keep-out zone on map").await;
                 }
             } else {
-                state.map.write().await.record_hazard("stall", 55.0, 130.0, now_ms());
-                state.log("map", "Learned stall hazard keep-out zone on map").await;
+                let stamped = {
+                    let mut map = state.map.write().await;
+                    // Stamp on the side of travel (reversing in BackAway / BackingOntoDock)
+                    let side = map.travel_sign();
+                    map.record_hazard("stall", 55.0 * side, 130.0, now_ms())
+                };
+                if stamped {
+                    state.log("map", "Learned stall hazard keep-out zone on map").await;
+                }
             }
         }
 
         // 3. Periodic map auto-save every 25s
         if last_map_save.elapsed() >= Duration::from_secs(25) {
+            let expired = state.map.write().await.prune_expired_hazards(now_ms());
+            if expired > 0 {
+                state.log("map", format!("Forgot {} expired hazard zone(s)", expired)).await;
+            }
             state.save_map().await;
             last_map_save = Instant::now();
         }
@@ -227,61 +371,163 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                 .await;
         }
 
-        // 4. Poll Familiar SIDE2 attention every 25s (honoring quiet hours)
-        if !quiet
-            && last_attention_poll.elapsed() >= Duration::from_secs(25)
-            && matches!(mode, AutonomyMode::Idle | AutonomyMode::CuriousRoam | AutonomyMode::Charging)
-        {
-            last_attention_poll = Instant::now();
-            if let Ok(items) = state.ai.poll_familiar_attention().await {
-                for item in items {
-                    if !seen_attention_titles.contains(&item.title) {
-                        seen_attention_titles.push(item.title.clone());
-                        if seen_attention_titles.len() > 20 {
-                            seen_attention_titles.remove(0);
+        // 4. Poll Familiar SIDE2 attention every 25s (honoring quiet hours). The HTTP request runs
+        //    in its own task so a slow endpoint can never stall the guards below.
+        if attention_task.as_ref().map_or(false, |h| h.is_finished()) {
+            if let Some(handle) = attention_task.take() {
+                let items = handle.await.unwrap_or_default();
+                if !quiet {
+                    for item in items {
+                        if !seen_attention_titles.contains(&item.title) {
+                            seen_attention_titles.push(item.title.clone());
+                            if seen_attention_titles.len() > 20 {
+                                seen_attention_titles.remove(0);
+                            }
+                            state.log("alert", format!("SIDE2/Familiar alert: {} — {}", item.title, item.detail)).await;
+                            state.set_face(Emotion::Alert, Some(item.title.chars().take(20).collect()), (0.0, -0.15)).await;
+                            state.play_chirp(ChirpPreset::Alert).await;
+                            state.send_body_cmd(BodyCommand::SetLeds {
+                                front: [255, 160, 0],
+                                middle: [255, 120, 0],
+                                back: [180, 60, 0],
+                            }).await;
+                            break;
                         }
-                        state.log("alert", format!("SIDE2/Familiar alert: {} — {}", item.title, item.detail)).await;
-                        state.set_face(Emotion::Alert, Some(item.title.chars().take(20).collect()), (0.0, -0.15)).await;
-                        state.play_chirp(ChirpPreset::Alert).await;
-                        state.send_body_cmd(BodyCommand::SetLeds {
-                            front: [255, 160, 0],
-                            middle: [255, 120, 0],
-                            back: [180, 60, 0],
-                        }).await;
-                        break;
                     }
                 }
             }
         }
+        if !quiet
+            && attention_task.is_none()
+            && last_attention_poll.elapsed() >= Duration::from_secs(25)
+            && matches!(mode, AutonomyMode::Idle | AutonomyMode::CuriousRoam | AutonomyMode::Charging)
+        {
+            last_attention_poll = Instant::now();
+            let st = Arc::clone(&state);
+            attention_task = Some(tokio::spawn(async move {
+                match tokio::time::timeout(Duration::from_secs(8), st.ai.poll_familiar_attention()).await {
+                    Ok(Ok(items)) => items,
+                    _ => Vec::new(),
+                }
+            }));
+        }
 
-        // 5. Quiet hours guard
-        if quiet && matches!(mode, AutonomyMode::CuriousRoam | AutonomyMode::Scan360 | AutonomyMode::Idle) {
-            state.set_mode(AutonomyMode::QuietSleep).await;
-            state.send_body_cmd(BodyCommand::SetMotors { left: 0.0, right: 0.0, lift: 0.0, head: -0.35, ttl_ms: 350 }).await;
-            state.set_face(Emotion::Sleepy, Some("QUIET HOURS".to_string()), (0.0, 0.25)).await;
-            state.send_body_cmd(BodyCommand::SetLeds { front: [0, 0, 12], middle: [0, 0, 8], back: [0, 0, 4] }).await;
-            continue;
+        // Automatic return-home bookkeeping
+        let picked_up = telem.safety_trip == SafetyTrip::PickedUp;
+        let low_batt = !telem.on_charger
+            && telem.battery_volts > 2.5
+            && telem.battery_volts <= cfg.low_battery_volts;
+        if telem.on_charger {
+            home_fail_count = 0;
+            quiet_return_pending = false;
+            home_ok_since = None;
+        } else if !low_batt && !quiet {
+            quiet_return_pending = false;
+            let since = *home_ok_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= HOME_ATTEMPT_RESET {
+                home_fail_count = 0;
+            }
+        } else {
+            home_ok_since = None;
+        }
+        let home_attempt_allowed =
+            !picked_up && home_fail_count < MAX_HOME_ATTEMPTS && Instant::now() >= home_backoff_until;
+
+        // 5. Quiet hours guard: a roaming robot first goes home to the charger (bounded attempts),
+        //    and only sleeps where it stands if it was idle or could not get there
+        if quiet
+            && matches!(
+                mode,
+                AutonomyMode::CuriousRoam | AutonomyMode::Scan360 | AutonomyMode::Idle | AutonomyMode::QuietSleep
+            )
+        {
+            if matches!(mode, AutonomyMode::CuriousRoam | AutonomyMode::Scan360) && !telem.on_charger {
+                quiet_return_pending = true;
+            }
+            if quiet_return_pending && !telem.on_charger && home_attempt_allowed {
+                state.log("quiet", "Quiet hours — returning to the charger before sleeping").await;
+                state.set_face(Emotion::Docking, Some("QUIET -> DOCK".to_string()), (0.0, 0.0)).await;
+                state.nav_waypoints.write().await.clear();
+                state.set_mode(AutonomyMode::ReturningHome).await;
+                dock_stage = DockStage::Searching;
+                dock_retries = 0;
+                continue;
+            }
+            if mode != AutonomyMode::QuietSleep {
+                state.nav_waypoints.write().await.clear();
+                state.set_mode(AutonomyMode::QuietSleep).await;
+                state.send_body_cmd(BodyCommand::SetMotors { left: 0.0, right: 0.0, lift: 0.0, head: -0.35, ttl_ms: 350 }).await;
+                state.set_face(Emotion::Sleepy, Some("QUIET HOURS".to_string()), (0.0, 0.25)).await;
+                state.send_body_cmd(BodyCommand::SetLeds { front: [0, 0, 12], middle: [0, 0, 8], back: [0, 0, 4] }).await;
+                continue;
+            }
         }
         if !quiet && mode == AutonomyMode::QuietSleep {
             state.set_mode(AutonomyMode::Idle).await;
             state.set_face(Emotion::Happy, None, (0.0, 0.0)).await;
         }
 
-        // 6. Low battery guard -> automatically head home to dock!
-        if !telem.on_charger
-            && telem.battery_volts > 2.5
-            && telem.battery_volts <= cfg.low_battery_volts
-            && matches!(mode, AutonomyMode::CuriousRoam | AutonomyMode::Scan360 | AutonomyMode::Navigating | AutonomyMode::Idle)
+        // 6. Low battery guard -> head home to dock, with a cooldown between attempts and a hard
+        //    attempt limit (after which the robot stays put and asks for help). Also covers a
+        //    robot sleeping off the charger during quiet hours.
+        if low_batt
+            && matches!(
+                mode,
+                AutonomyMode::CuriousRoam
+                    | AutonomyMode::Scan360
+                    | AutonomyMode::Navigating
+                    | AutonomyMode::Idle
+                    | AutonomyMode::QuietSleep
+            )
         {
-            state.log("battery", format!("Low battery ({:.2}V) — returning to charger", telem.battery_volts)).await;
-            state.play_chirp(ChirpPreset::Dock).await;
-            state.set_face(Emotion::Docking, Some("LOW BATT -> DOCK".to_string()), (0.0, 0.0)).await;
-            let path = state.map.read().await.plan_path_mm(0.0, 0.0);
-            *state.nav_waypoints.write().await = path.into();
-            state.set_mode(AutonomyMode::ReturningHome).await;
-            dock_stage = DockStage::Searching;
-            dock_retries = 0;
+            let driving = matches!(
+                mode,
+                AutonomyMode::CuriousRoam | AutonomyMode::Scan360 | AutonomyMode::Navigating
+            );
+            if home_attempt_allowed {
+                state.log("battery", format!(
+                    "Low battery ({:.2}V) — returning to charger (attempt {}/{})",
+                    telem.battery_volts, home_fail_count + 1, MAX_HOME_ATTEMPTS
+                )).await;
+                state.play_chirp(ChirpPreset::Dock).await;
+                state.set_face(Emotion::Docking, Some("LOW BATT -> DOCK".to_string()), (0.0, 0.0)).await;
+                // The ReturningHome state plans the route itself (and handles "no route")
+                state.nav_waypoints.write().await.clear();
+                state.set_mode(AutonomyMode::ReturningHome).await;
+                dock_stage = DockStage::Searching;
+                dock_retries = 0;
+                continue;
+            }
+            // Cooling down, picked up, or out of attempts: conserve what is left and stay put
+            if driving {
+                stop_motors(&state).await;
+                state.nav_waypoints.write().await.clear();
+                state.set_mode(AutonomyMode::Idle).await;
+            }
+            if home_fail_count >= MAX_HOME_ATTEMPTS && last_stranded_notice.elapsed() >= Duration::from_secs(60) {
+                last_stranded_notice = Instant::now();
+                state.log("battery", format!(
+                    "Low battery ({:.2}V) and the charger could not be reached after {} attempts — staying put, please dock me",
+                    telem.battery_volts, MAX_HOME_ATTEMPTS
+                )).await;
+                state.play_chirp(ChirpPreset::Error).await;
+                state.set_face(Emotion::Alert, Some("LOW BATT: HELP".to_string()), (0.0, 0.0)).await;
+                state.send_body_cmd(BodyCommand::SetLeds { front: [40, 0, 0], middle: [20, 0, 0], back: [8, 0, 0] }).await;
+            }
             continue;
+        }
+
+        // Per-mode state that must not survive leaving the mode
+        if mode != AutonomyMode::Scan360 {
+            // An interrupted scan must not leave a stale anchor that ends the next one instantly
+            scan360_last_yaw = None;
+        }
+        if !matches!(mode, AutonomyMode::Navigating | AutonomyMode::ReturningHome) {
+            nav_active_mode = None;
+            nav_goal = None;
+        }
+        if mode != AutonomyMode::CuriousRoam {
+            no_frontier_since = None;
         }
 
         // 7. Execute active autonomy state machine
@@ -410,6 +656,15 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                     }
                     state.nav_waypoints.write().await.clear();
                     state.map.write().await.active_frontier = None;
+                    // A frontier we keep bouncing off is not worth another try for a while
+                    if let Some(f) = roam_frontier {
+                        roam_frontier_aborts += 1;
+                        if roam_frontier_aborts >= FRONTIER_MAX_ABORTS {
+                            blacklist_frontier(&mut frontier_blacklist, f, now + FRONTIER_UNREACHABLE_TTL);
+                            roam_frontier = None;
+                            roam_frontier_aborts = 0;
+                        }
+                    }
                     state.set_face(Emotion::Curious, None, (roam_turn_dir * 0.5, 0.0)).await;
                 } else if roam_sub == RoamSubState::Explore
                     && last_probe_at.elapsed() >= Duration::from_secs(3)
@@ -470,22 +725,66 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                         }
 
                         // Frontier-driven A* planning: if no active waypoints, pick best unexplored frontier!
-                        let next_wp = {
-                            let mut wps = state.nav_waypoints.write().await;
-                            if wps.is_empty() {
-                                let mut map = state.map.write().await;
-                                if let Some((fx, fy)) = map.find_best_frontier() {
-                                    map.active_frontier = Some((fx, fy));
-                                    let path = map.plan_path_mm(fx, fy);
-                                    for pt in path {
-                                        wps.push_back(pt);
+                        let mut next_wp = state.nav_waypoints.read().await.front().copied();
+                        if next_wp.is_none() {
+                            frontier_blacklist.retain(|b| b.2 > now);
+                            let avoid: Vec<(f32, f32)> = frontier_blacklist.iter().map(|b| (b.0, b.1)).collect();
+                            // Plan under a map read lock only, then store the result: never hold
+                            // nav_waypoints across map locking + A*
+                            let (target, plan) = {
+                                let map = state.map.read().await;
+                                match map.find_best_frontier_excluding(&avoid) {
+                                    Some((fx, fy)) => (Some((fx, fy)), map.try_plan_path_mm(fx, fy)),
+                                    None => (None, None),
+                                }
+                            };
+                            match (target, plan) {
+                                (Some(f), Some(path)) => {
+                                    state.map.write().await.active_frontier = Some(f);
+                                    let same = roam_frontier.map_or(false, |p| (p.0 - f.0).hypot(p.1 - f.1) < 250.0);
+                                    if !same {
+                                        roam_frontier_aborts = 0;
                                     }
-                                } else {
-                                    map.active_frontier = None;
+                                    roam_frontier = Some(f);
+                                    no_frontier_since = None;
+                                    next_wp = path.first().copied();
+                                    *state.nav_waypoints.write().await = path.into();
+                                }
+                                (Some(f), None) => {
+                                    // No route: skip this frontier for a while and pick another next tick
+                                    blacklist_frontier(&mut frontier_blacklist, f, now + FRONTIER_UNREACHABLE_TTL);
+                                    state.map.write().await.active_frontier = None;
+                                    state.log("map", format!(
+                                        "No route to frontier ({:.0}, {:.0}) mm — skipping it for a while", f.0, f.1
+                                    )).await;
+                                    continue;
+                                }
+                                (None, _) => {
+                                    state.map.write().await.active_frontier = None;
+                                    roam_frontier = None;
+                                    let since = *no_frontier_since.get_or_insert(now);
+                                    if now.duration_since(since) >= NO_FRONTIER_GRACE {
+                                        // Nothing left to explore: end cleanly instead of cruising forever
+                                        no_frontier_since = None;
+                                        stop_motors(&state).await;
+                                        state.log("map", "Exploration complete: no reachable unexplored frontier left").await;
+                                        state.save_map().await;
+                                        let home = state.map.read().await.charger_pose;
+                                        if (pose.x_mm - home.x_mm).hypot(pose.y_mm - home.y_mm) > 250.0 {
+                                            state.set_face(Emotion::Docking, Some("EXPLORED -> HOME".to_string()), (0.0, 0.0)).await;
+                                            state.nav_waypoints.write().await.clear();
+                                            state.set_mode(AutonomyMode::ReturningHome).await;
+                                            dock_stage = DockStage::Searching;
+                                            dock_retries = 0;
+                                        } else {
+                                            state.set_face(Emotion::Happy, Some("EXPLORED!".to_string()), (0.0, 0.0)).await;
+                                            state.set_mode(AutonomyMode::Idle).await;
+                                        }
+                                        continue;
+                                    }
                                 }
                             }
-                            wps.front().copied()
-                        };
+                        }
 
                         if let Some((wx, wy)) = next_wp {
                             let dx = wx - pose.x_mm;
@@ -496,6 +795,9 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                                 if state.nav_waypoints.read().await.is_empty() {
                                     // Reached frontier -> trigger immediate laser fan sweep + VLM observation!
                                     next_sweep_at = now;
+                                    if let Some(f) = roam_frontier.take() {
+                                        blacklist_frontier(&mut frontier_blacklist, f, now + FRONTIER_VISITED_TTL);
+                                    }
                                 }
                             } else {
                                 let desired_yaw = dy.atan2(dx);
@@ -520,14 +822,23 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                                     }).await;
                                 }
                             }
-                        } else {
-                            // Open-floor cruise while initial frontier builds
+                        } else if no_frontier_since.map_or(true, |t| now.duration_since(t) < NO_FRONTIER_CRUISE) {
+                            // Short open-floor creep while the initial frontier builds
                             state.send_body_cmd(BodyCommand::SetMotors {
                                 left: 0.46,
                                 right: 0.46,
                                 lift: 0.0,
                                 head: 0.0,
                                 ttl_ms: 280,
+                            }).await;
+                        } else {
+                            // Still nothing: pivot on the spot so the ToF paints the surroundings
+                            state.send_body_cmd(BodyCommand::SetMotors {
+                                left: -0.34,
+                                right: 0.34,
+                                lift: 0.0,
+                                head: 0.0,
+                                ttl_ms: 240,
                             }).await;
                         }
                     }
@@ -657,14 +968,15 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
             }
 
             AutonomyMode::Navigating | AutonomyMode::ReturningHome => {
-                if mode == AutonomyMode::ReturningHome && telem.on_charger {
+                let returning = mode == AutonomyMode::ReturningHome;
+                if returning && telem.on_charger {
                     state.set_mode(AutonomyMode::Charging).await;
                     state.play_chirp(ChirpPreset::Happy).await;
                     state.set_face(Emotion::Charging, Some("DOCKED!".to_string()), (0.0, 0.0)).await;
                     continue;
                 }
 
-                if mode == AutonomyMode::ReturningHome && state.vision.read().await.charger_detected {
+                if returning && vision_fresh && state.vision.read().await.charger_detected {
                     state.log("dock", "Charger locked visually! Entering visual docking").await;
                     state.set_mode(AutonomyMode::VisualDocking).await;
                     dock_stage = DockStage::Approaching;
@@ -672,7 +984,84 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                     continue;
                 }
 
+                let now = Instant::now();
                 let pose = state.map.read().await.pose;
+
+                // (Re)arm the per-trip limits when a trip starts or its goal is replaced
+                let cur_goal = state.nav_waypoints.read().await.back().copied();
+                let goal_changed = match (cur_goal, nav_goal) {
+                    (Some(c), Some(g)) => (c.0 - g.0).hypot(c.1 - g.1) > 60.0,
+                    _ => false,
+                };
+                if nav_active_mode != Some(mode) || goal_changed {
+                    nav_active_mode = Some(mode);
+                    nav_goal = cur_goal;
+                    nav_started_at = now;
+                    nav_wp_since = now;
+                    nav_blocked_since = None;
+                    nav_replans = 0;
+                    if cur_goal.is_none() {
+                        if returning {
+                            // No route supplied (or the caller's plan failed): plan it here
+                            let (plan, home) = {
+                                let map = state.map.read().await;
+                                (
+                                    map.try_plan_path_mm(map.charger_pose.x_mm, map.charger_pose.y_mm),
+                                    map.charger_pose,
+                                )
+                            };
+                            match plan {
+                                Some(path) => {
+                                    nav_goal = path.last().copied();
+                                    *state.nav_waypoints.write().await = path.into();
+                                }
+                                None => {
+                                    if (pose.x_mm - home.x_mm).hypot(pose.y_mm - home.y_mm) < 600.0 {
+                                        state.log("dock", "No planned route home, but the dock should be close — searching visually").await;
+                                        state.set_mode(AutonomyMode::VisualDocking).await;
+                                        dock_stage = DockStage::Searching;
+                                        dock_stage_since = now;
+                                    } else {
+                                        home_fail_count = home_fail_count.saturating_add(1);
+                                        home_backoff_until = now + home_backoff(home_fail_count);
+                                        stop_with_report(
+                                            &state,
+                                            "nav",
+                                            "No route back to the charger — staying put".to_string(),
+                                            "NO ROUTE HOME",
+                                        ).await;
+                                    }
+                                    continue;
+                                }
+                            }
+                        } else {
+                            // `plan_path_mm` returns an empty path when the goal is unreachable
+                            stop_with_report(
+                                &state,
+                                "nav",
+                                "No route to destination — not moving".to_string(),
+                                "NO ROUTE",
+                            ).await;
+                            continue;
+                        }
+                    }
+                }
+
+                let limit = if returning { RETURN_HOME_TIMEOUT } else { NAV_TIMEOUT };
+                if now.duration_since(nav_started_at) > limit {
+                    if returning {
+                        home_fail_count = home_fail_count.saturating_add(1);
+                        home_backoff_until = now + home_backoff(home_fail_count);
+                    }
+                    stop_with_report(
+                        &state,
+                        "nav",
+                        format!("Navigation timed out after {} s — stopping", limit.as_secs()),
+                        "NAV TIMEOUT",
+                    ).await;
+                    continue;
+                }
+
                 let next_wp = state.nav_waypoints.read().await.front().copied();
                 match next_wp {
                     Some((wx, wy)) => {
@@ -681,6 +1070,7 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                         let dist = (dx * dx + dy * dy).sqrt();
                         if dist < 95.0 {
                             state.nav_waypoints.write().await.pop_front();
+                            nav_wp_since = now;
                             continue;
                         }
                         let desired_yaw = dy.atan2(dx);
@@ -690,15 +1080,58 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                         let barrier_ahead = state.map.read().await.is_near_keepout_line(look_x, look_y);
                         let obstacle = barrier_ahead
                             || (telem.prox.signal_rate_mcps > 1200 && telem.prox.raw_range_mm < 115);
-                        if obstacle {
-                            state.send_body_cmd(BodyCommand::SetMotors {
-                                left: -0.40,
-                                right: 0.40,
-                                lift: 0.0,
-                                head: 0.0,
-                                ttl_ms: 250,
-                            }).await;
-                        } else if err.abs() > 0.35 {
+                        // Only an obstacle in the direction of travel blocks the route
+                        let blocked_now = (obstacle && err.abs() <= 0.35)
+                            || matches!(telem.safety_trip, SafetyTrip::Cliff | SafetyTrip::Stall);
+                        if blocked_now {
+                            if nav_blocked_since.is_none() {
+                                nav_blocked_since = Some(now);
+                            }
+                        } else {
+                            nav_blocked_since = None;
+                        }
+                        let blocked = nav_blocked_since.map_or(false, |t| now.duration_since(t) >= NAV_BLOCKED_REPLAN);
+                        let wp_stuck = now.duration_since(nav_wp_since) >= NAV_WAYPOINT_TIMEOUT;
+                        if blocked || wp_stuck {
+                            let goal = nav_goal.unwrap_or((wx, wy));
+                            if blocked && (goal.0 - pose.x_mm).hypot(goal.1 - pose.y_mm) < 250.0 {
+                                // The thing in the way is the destination itself (dock, furniture): close enough
+                                state.nav_waypoints.write().await.clear();
+                                continue;
+                            }
+                            // Bounded replanning around what the ToF has painted into the map by now
+                            let plan = if nav_replans < MAX_NAV_REPLANS {
+                                state.map.read().await.try_plan_path_mm(goal.0, goal.1)
+                            } else {
+                                None
+                            };
+                            match plan {
+                                Some(path) => {
+                                    nav_replans += 1;
+                                    nav_wp_since = now;
+                                    nav_blocked_since = None;
+                                    nav_goal = path.last().copied();
+                                    *state.nav_waypoints.write().await = path.into();
+                                    state.log("nav", format!(
+                                        "Route blocked — replanned ({}/{})", nav_replans, MAX_NAV_REPLANS
+                                    )).await;
+                                }
+                                None => {
+                                    let msg = if nav_replans >= MAX_NAV_REPLANS {
+                                        format!("Still blocked after {} replans — stopping", MAX_NAV_REPLANS)
+                                    } else {
+                                        "No route around the obstacle — stopping".to_string()
+                                    };
+                                    if returning {
+                                        home_fail_count = home_fail_count.saturating_add(1);
+                                        home_backoff_until = now + home_backoff(home_fail_count);
+                                    }
+                                    stop_with_report(&state, "nav", msg, "NAV BLOCKED").await;
+                                }
+                            }
+                            continue;
+                        }
+                        if err.abs() > 0.35 {
                             let s = err.signum();
                             state.send_body_cmd(BodyCommand::SetMotors {
                                 left: -0.42 * s,
@@ -707,6 +1140,9 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                                 head: 0.0,
                                 ttl_ms: 250,
                             }).await;
+                        } else if obstacle {
+                            // Hold still while the ToF confirms the obstacle; the replan above takes over
+                            stop_motors(&state).await;
                         } else {
                             let turn = (err * 0.65).clamp(-0.22, 0.22);
                             state.send_body_cmd(BodyCommand::SetMotors {
@@ -719,7 +1155,7 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                         }
                     }
                     None => {
-                        if mode == AutonomyMode::ReturningHome {
+                        if returning {
                             state.set_mode(AutonomyMode::VisualDocking).await;
                             dock_stage = DockStage::Searching;
                             dock_stage_since = Instant::now();
@@ -751,16 +1187,21 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
 
                 let vis = state.vision.read().await.clone();
                 let pose = state.map.read().await.pose;
+                // A detection older than ~1 s (no new decoded frame) counts as "not detected"
+                let charger_seen = vis.charger_detected && vision_fresh;
 
                 match dock_stage {
                     DockStage::Searching => {
                         state.set_face(Emotion::Docking, Some("FINDING DOCK".to_string()), (0.0, 0.0)).await;
-                        if vis.charger_detected {
+                        if charger_seen {
                             dock_stage = DockStage::Approaching;
                             dock_stage_since = Instant::now();
                             state.log("dock", format!("Charger locked via {} -> approaching", vis.charger_source)).await;
                         } else if dock_stage_since.elapsed() > Duration::from_secs(18) {
                             state.log("dock", "Dock not found in 360 scan; pausing").await;
+                            home_fail_count = home_fail_count.saturating_add(1);
+                            home_backoff_until = Instant::now() + home_backoff(home_fail_count);
+                            stop_motors(&state).await;
                             state.set_mode(AutonomyMode::Idle).await;
                             state.set_face(Emotion::Curious, Some("NO DOCK SEEN".to_string()), (0.0, 0.0)).await;
                         } else {
@@ -774,7 +1215,7 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                         }
                     }
                     DockStage::Approaching => {
-                        if !vis.charger_detected {
+                        if !charger_seen {
                             if dock_stage_since.elapsed() > Duration::from_secs(3) {
                                 dock_stage = DockStage::Searching;
                                 dock_stage_since = Instant::now();
@@ -826,6 +1267,9 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                             dock_retries += 1;
                             if dock_retries >= 3 {
                                 state.log("dock", "Docking retry limit reached; stopping safely").await;
+                                home_fail_count = home_fail_count.saturating_add(1);
+                                home_backoff_until = Instant::now() + home_backoff(home_fail_count);
+                                stop_motors(&state).await;
                                 state.set_mode(AutonomyMode::Idle).await;
                                 state.set_face(Emotion::Alert, Some("DOCK RETRY".to_string()), (0.0, 0.0)).await;
                             } else {
