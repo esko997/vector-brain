@@ -621,11 +621,32 @@ impl SpatialMap {
         relocalized
     }
 
+    /// Save a visual charger template (up to 6 diverse day/night/angle views; skips near-duplicates).
     pub fn save_charger_template(&mut self, fp: VisualFingerprint) {
-        if self.charger_keyframes.len() >= 4 {
+        if self
+            .charger_keyframes
+            .iter()
+            .any(|existing| existing.similarity_with_yaw(&fp).0 >= 0.96)
+        {
+            return;
+        }
+        if self.charger_keyframes.len() >= 6 {
             self.charger_keyframes.remove(0);
         }
         self.charger_keyframes.push(fp);
+    }
+
+    /// Optimal on-axis pre-dock staging waypoint directly in front of the charger dock (`standoff_mm`
+    /// along the charger's outward `+X` axis) so Vector lines up straight before spinning 180°.
+    pub fn pre_dock_staging_mm(&self, standoff_mm: f32) -> (f32, f32) {
+        (
+            self.charger_pose.x_mm + standoff_mm * self.charger_pose.yaw_rad.cos(),
+            self.charger_pose.y_mm + standoff_mm * self.charger_pose.yaw_rad.sin(),
+        )
+    }
+
+    pub fn distance_to_charger_mm(&self) -> f32 {
+        (self.pose.x_mm - self.charger_pose.x_mm).hypot(self.pose.y_mm - self.charger_pose.y_mm)
     }
 
     /// +1.0 if the last real wheel motion was forward (or unknown), -1.0 if it was reverse.
@@ -1842,5 +1863,22 @@ mod tests {
             let d = dist_point_to_segment(px, py, 200.0, -280.0, 200.0, 280.0);
             assert!(d > 110.0, "path violated virtual cliff keep-out barrier at ({}, {}): d={}", px, py, d);
         }
+    }
+
+    #[test]
+    fn pre_dock_staging_and_charger_template_dedup() {
+        let mut map = SpatialMap::default();
+        map.charger_pose = Pose2D { x_mm: 100.0, y_mm: -50.0, yaw_rad: 0.0 };
+        let (sx, sy) = map.pre_dock_staging_mm(260.0);
+        assert!((sx - 360.0).abs() < 1e-2);
+        assert!((sy - -50.0).abs() < 1e-2);
+
+        let fp = VisualFingerprint {
+            patch: (0..192).map(|i| ((i % 7) as i8 - 3) * 30).collect(),
+            color_hist: [10, 40, 80, 30, 15, 50, 70, 20, 20, 35, 65, 25],
+        };
+        map.save_charger_template(fp.clone());
+        map.save_charger_template(fp.clone());
+        assert_eq!(map.charger_keyframes.len(), 1, "identical dock templates should deduplicate");
     }
 }

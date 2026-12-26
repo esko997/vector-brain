@@ -53,6 +53,7 @@ pub fn router(state: Arc<BrainState>) -> Router {
         .route("/api/keepouts/clear", post(api_clear_keepouts))
         .route("/api/flashlight", post(api_flashlight))
         .route("/api/quiet", post(api_quiet))
+        .route("/api/schedule", get(api_get_schedule).post(api_set_schedule))
         .route("/api/apriltags.html", get(api_apriltags_html))
         .route("/mcp", post(api_mcp))
         .with_state(state)
@@ -76,6 +77,8 @@ async fn api_status(State(state): State<Arc<BrainState>>) -> Json<Value> {
     let cfg = state.cfg.read().await.clone();
     let fl_policy = *state.flashlight_policy.read().await;
     let map_revision = state.current_map_revision();
+    let schedule = state.schedule.read().await.clone();
+    let dock_stats = state.dock_stats.read().await.clone();
     Json(json!({
         "robot": robot,
         "mode": mode,
@@ -86,6 +89,8 @@ async fn api_status(State(state): State<Arc<BrainState>>) -> Json<Value> {
         "quiet_enabled": cfg.quiet_enabled,
         "quiet_now": cfg.is_quiet_hours_now(),
         "map_revision": map_revision,
+        "schedule": schedule,
+        "dock_stats": dock_stats,
         "logs": logs
     }))
 }
@@ -122,6 +127,8 @@ pub fn capabilities_payload() -> Value {
             "keepout_lines": true,
             "clear_hazards": true,
             "quiet_hours": true,
+            "scheduled_mapping": true,
+            "dock_stats": true,
             "ask": true,
             "say": true
         }
@@ -405,6 +412,65 @@ async fn api_quiet(
     Json(json!({ "ok": true, "quiet_enabled": enabled, "quiet_now": now }))
 }
 
+async fn api_get_schedule(State(state): State<Arc<BrainState>>) -> Json<Value> {
+    let schedule = state.schedule.read().await.clone();
+    let dock_stats = state.dock_stats.read().await.clone();
+    Json(json!({ "schedule": schedule, "dock_stats": dock_stats }))
+}
+
+async fn api_set_schedule(
+    State(state): State<Arc<BrainState>>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    {
+        let mut s = state.schedule.write().await;
+        if let Some(en) = body["enabled"].as_bool() {
+            s.enabled = en;
+        }
+        if let Some(sh) = body["start_hour"].as_u64() {
+            s.start_hour = sh as u8;
+        }
+        if let Some(eh) = body["end_hour"].as_u64() {
+            s.end_hour = eh as u8;
+        }
+        if let Some(iv) = body["interval_mins"].as_u64() {
+            s.interval_mins = iv as u32;
+        }
+        if let Some(mr) = body["max_run_mins"].as_u64() {
+            s.max_run_mins = mr as u32;
+        }
+        if let Some(mv) = body["min_launch_volts"].as_f64() {
+            s.min_launch_volts = mv as f32;
+        }
+        if let Some(sn) = body["silent_night_mode"].as_bool() {
+            s.silent_night_mode = sn;
+        }
+        if body["reset_failures"].as_bool().unwrap_or(false) {
+            s.consecutive_dock_failures = 0;
+        }
+        s.sanitize();
+    }
+    state.save_schedule().await;
+    state.broadcast_schedule().await;
+    let schedule = state.schedule.read().await.clone();
+    let dock_stats = state.dock_stats.read().await.clone();
+    state
+        .log(
+            "schedule",
+            format!(
+                "Updated mapping schedule: enabled={} window={:02}:00-{:02}:00 every {}m (max {}m, silent={})",
+                schedule.enabled,
+                schedule.start_hour,
+                schedule.end_hour,
+                schedule.interval_mins,
+                schedule.max_run_mins,
+                schedule.silent_night_mode
+            ),
+        )
+        .await;
+    Json(json!({ "ok": true, "schedule": schedule, "dock_stats": dock_stats }))
+}
+
 async fn api_mcp(State(state): State<Arc<BrainState>>, body: axum::body::Bytes) -> Response {
     // Parsed by hand (no `Json` extractor) so malformed input gets a JSON-RPC -32700 error
     match mcp::handle_jsonrpc_bytes(state, &body).await {
@@ -657,6 +723,8 @@ mod tests {
         assert!(caps["flashlight_policies"].as_array().unwrap().len() == 4);
         assert_eq!(caps["features"]["keepout_lines"], true);
         assert_eq!(caps["features"]["two_point_cliff_calib"], true);
+        assert_eq!(caps["features"]["scheduled_mapping"], true);
+        assert_eq!(caps["features"]["dock_stats"], true);
     }
 
     #[tokio::test]
@@ -683,5 +751,11 @@ mod tests {
         let msg3: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
         assert_eq!(msg3["type"], "map_updated");
         assert_eq!(msg3["revision"], rev);
+
+        state.broadcast_schedule().await;
+        let msg4: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+        assert_eq!(msg4["type"], "schedule");
+        assert!(msg4["schedule"]["interval_mins"].as_u64().unwrap() >= 20);
+        assert!(msg4["dock_stats"]["attempts"].is_u64());
     }
 }

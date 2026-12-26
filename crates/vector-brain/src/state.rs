@@ -1,4 +1,4 @@
-use crate::config::BrainConfig;
+use crate::config::{BrainConfig, DockStats, MappingSchedule};
 use crate::familiar::AiBridge;
 use crate::map::SpatialMap;
 use serde::{Deserialize, Serialize};
@@ -50,6 +50,8 @@ pub struct VisionOverlay {
     pub charger_detected: bool,
     pub charger_cx_norm: f32,
     pub charger_size_norm: f32,
+    #[serde(default)]
+    pub charger_dist_mm: f32,
     pub charger_source: String,
     pub detected_tags: Vec<DetectedTagUi>,
     pub visual_reloc_kf: Option<u32>,
@@ -182,6 +184,8 @@ pub struct BrainState {
     pub latest_jpeg: RwLock<(u64, Vec<u8>)>,
     pub mode: RwLock<AutonomyMode>,
     pub flashlight_policy: RwLock<FlashlightPolicy>,
+    pub schedule: RwLock<MappingSchedule>,
+    pub dock_stats: RwLock<DockStats>,
     pub nav_waypoints: RwLock<VecDeque<(f32, f32)>>,
     pub map: RwLock<SpatialMap>,
     pub map_revision: AtomicU64,
@@ -215,6 +219,8 @@ impl BrainState {
     ) -> Arc<Self> {
         let map_path = cfg.data_dir.join("spatial_map.json");
         let map = SpatialMap::load(&map_path);
+        let sched_path = cfg.data_dir.join("schedule.json");
+        let schedule = MappingSchedule::load(&sched_path);
         let (cockpit_tx, _) = broadcast::channel(64);
         Arc::new(Self {
             cfg: RwLock::new(cfg),
@@ -224,6 +230,8 @@ impl BrainState {
             latest_jpeg: RwLock::new((0, Vec::new())),
             mode: RwLock::new(AutonomyMode::Idle),
             flashlight_policy: RwLock::new(FlashlightPolicy::Auto),
+            schedule: RwLock::new(schedule),
+            dock_stats: RwLock::new(DockStats::default()),
             nav_waypoints: RwLock::new(VecDeque::new()),
             map: RwLock::new(map),
             map_revision: AtomicU64::new(1),
@@ -402,6 +410,28 @@ impl BrainState {
             .cockpit_tx
             .send(serde_json::json!({"type": "map_updated", "revision": rev}).to_string());
         rev
+    }
+
+    pub async fn save_schedule(&self) {
+        let path = self.cfg.read().await.data_dir.join("schedule.json");
+        let sched = self.schedule.read().await.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            sched.save_atomic(&path);
+        })
+        .await;
+    }
+
+    pub async fn broadcast_schedule(&self) {
+        let schedule = self.schedule.read().await.clone();
+        let dock_stats = self.dock_stats.read().await.clone();
+        let _ = self.cockpit_tx.send(
+            serde_json::json!({
+                "type": "schedule",
+                "schedule": schedule,
+                "dock_stats": dock_stats
+            })
+            .to_string(),
+        );
     }
 
     /// Enter a conversational mode (Listening/Thinking), remembering the autonomy mode it

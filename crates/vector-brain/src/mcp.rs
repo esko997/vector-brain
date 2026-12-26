@@ -133,6 +133,25 @@ pub fn tools_list() -> Value {
                     },
                     "required": ["action"]
                 }
+            },
+            {
+                "name": "vector_schedule",
+                "description": "Inspect or configure Vector's periodic autonomous mapping schedule and docking reliability stats (action: get, set).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "action": { "type": "string", "enum": ["get", "set"] },
+                        "enabled": { "type": "boolean" },
+                        "start_hour": { "type": "integer", "description": "Local 24h window start hour (0..23)" },
+                        "end_hour": { "type": "integer", "description": "Local 24h window end hour (0..23)" },
+                        "interval_mins": { "type": "integer", "description": "Minutes between patrols (20..720)" },
+                        "max_run_mins": { "type": "integer", "description": "Max patrol duration before docking (2..25)" },
+                        "min_launch_volts": { "type": "number" },
+                        "silent_night_mode": { "type": "boolean" },
+                        "reset_failures": { "type": "boolean" }
+                    },
+                    "required": ["action"]
+                }
             }
         ]
     })
@@ -492,6 +511,46 @@ async fn call_tool(state: Arc<BrainState>, name: &str, args: Value) -> Value {
                     json!({ "content": [{ "type": "text", "text": serde_json::to_string_pretty(&lines).unwrap_or_default() }] })
                 }
             }
+        }
+        "vector_schedule" => {
+            let action = args["action"].as_str().unwrap_or("get");
+            if action == "set" {
+                {
+                    let mut s = state.schedule.write().await;
+                    if let Some(en) = args["enabled"].as_bool() {
+                        s.enabled = en;
+                    }
+                    if let Some(sh) = args["start_hour"].as_u64() {
+                        s.start_hour = sh as u8;
+                    }
+                    if let Some(eh) = args["end_hour"].as_u64() {
+                        s.end_hour = eh as u8;
+                    }
+                    if let Some(iv) = args["interval_mins"].as_u64() {
+                        s.interval_mins = iv as u32;
+                    }
+                    if let Some(mr) = args["max_run_mins"].as_u64() {
+                        s.max_run_mins = mr as u32;
+                    }
+                    if let Some(mv) = args["min_launch_volts"].as_f64() {
+                        s.min_launch_volts = mv as f32;
+                    }
+                    if let Some(sn) = args["silent_night_mode"].as_bool() {
+                        s.silent_night_mode = sn;
+                    }
+                    if args["reset_failures"].as_bool().unwrap_or(false) {
+                        s.consecutive_dock_failures = 0;
+                    }
+                    s.sanitize();
+                }
+                state.save_schedule().await;
+                state.broadcast_schedule().await;
+            }
+            let payload = json!({
+                "schedule": state.schedule.read().await.clone(),
+                "dock_stats": state.dock_stats.read().await.clone()
+            });
+            json!({ "content": [{ "type": "text", "text": serde_json::to_string_pretty(&payload).unwrap_or_default() }] })
         }
         _ => json!({ "isError": true, "content": [{ "type": "text", "text": format!("Unknown tool: {}", name) }] }),
     }

@@ -1,5 +1,127 @@
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+/// Persistent autonomous mapping schedule (e.g., periodic quiet overnight mapping patrols).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MappingSchedule {
+    /// Enable scheduled periodic mapping patrols
+    pub enabled: bool,
+    /// Local 24h window start hour (0..=23, default 23 = 11 PM)
+    pub start_hour: u8,
+    /// Local 24h window end hour (0..=23, default 6 = 6 AM; start == end means all day)
+    pub end_hour: u8,
+    /// Minutes between scheduled mapping launches (clamped 20..=720, default 90)
+    pub interval_mins: u32,
+    /// Max minutes per patrol before returning to dock (clamped 2..=25, default 8)
+    pub max_run_mins: u32,
+    /// Minimum battery voltage while on charger to launch (default 4.00 V)
+    pub min_launch_volts: f32,
+    /// Keep chirps/speech silent & cruise headlight off during scheduled runs (docking light still activates)
+    pub silent_night_mode: bool,
+    /// Epoch ms when the last scheduled run launched
+    #[serde(default)]
+    pub last_run_ms: u64,
+    /// Consecutive failed returns to dock; >= 2 auto-pauses schedule until robot docks again
+    #[serde(default)]
+    pub consecutive_dock_failures: u8,
+    /// Lifetime completed scheduled mapping runs (ended back on charger)
+    #[serde(default)]
+    pub completed_runs: u32,
+}
+
+impl Default for MappingSchedule {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            start_hour: 23,
+            end_hour: 6,
+            interval_mins: 90,
+            max_run_mins: 8,
+            min_launch_volts: 4.00,
+            silent_night_mode: true,
+            last_run_ms: 0,
+            consecutive_dock_failures: 0,
+            completed_runs: 0,
+        }
+    }
+}
+
+impl MappingSchedule {
+    pub fn sanitize(&mut self) {
+        self.start_hour = self.start_hour.min(23);
+        self.end_hour = self.end_hour.min(23);
+        self.interval_mins = self.interval_mins.clamp(20, 720);
+        self.max_run_mins = self.max_run_mins.clamp(2, 25);
+        self.min_launch_volts = if self.min_launch_volts.is_finite() {
+            self.min_launch_volts.clamp(3.85, 4.20)
+        } else {
+            4.00
+        };
+    }
+
+    pub fn load(path: &Path) -> Self {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            if let Ok(mut s) = serde_json::from_str::<Self>(&text) {
+                s.sanitize();
+                return s;
+            }
+        }
+        Self::default()
+    }
+
+    pub fn save_atomic(&self, path: &Path) {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let tmp = path.with_extension("json.tmp");
+        if let Ok(json) = serde_json::to_string_pretty(self) {
+            if std::fs::write(&tmp, json).is_ok() {
+                let _ = std::fs::rename(&tmp, path);
+            }
+        }
+    }
+
+    pub fn is_in_window_hour(&self, hour: u8) -> bool {
+        if self.start_hour == self.end_hour {
+            return true;
+        }
+        if self.start_hour < self.end_hour {
+            hour >= self.start_hour && hour < self.end_hour
+        } else {
+            hour >= self.start_hour || hour < self.end_hour
+        }
+    }
+
+    pub fn due_to_launch(
+        &self,
+        now_ms: u64,
+        local_hour: u8,
+        on_charger: bool,
+        battery_volts: f32,
+    ) -> bool {
+        if !self.enabled || self.consecutive_dock_failures >= 2 {
+            return false;
+        }
+        if !on_charger || battery_volts < self.min_launch_volts {
+            return false;
+        }
+        if !self.is_in_window_hour(local_hour) {
+            return false;
+        }
+        let interval_ms = (self.interval_mins as u64) * 60_000;
+        self.last_run_ms == 0 || now_ms.saturating_sub(self.last_run_ms) >= interval_ms
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct DockStats {
+    pub attempts: u32,
+    pub successes: u32,
+    pub last_stage: String,
+    pub last_result: String,
+    pub last_duration_ms: u64,
+    pub active_run_scheduled: bool,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BrainConfig {
@@ -238,5 +360,38 @@ impl BrainConfig {
         } else {
             hour >= self.quiet_start_hour || hour < self.quiet_end_hour
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mapping_schedule_window_interval_and_circuit_breaker() {
+        let mut s = MappingSchedule::default();
+        s.enabled = true;
+        s.start_hour = 23;
+        s.end_hour = 6;
+        s.interval_mins = 90;
+        s.min_launch_volts = 4.00;
+
+        // Inside overnight window, on charger, full battery -> launches
+        assert!(s.due_to_launch(10_000_000, 23, true, 4.10));
+        assert!(s.due_to_launch(10_000_000, 2, true, 4.05));
+        // Outside window (noon) -> blocked
+        assert!(!s.due_to_launch(10_000_000, 12, true, 4.15));
+        // Not charged enough or off charger -> blocked
+        assert!(!s.due_to_launch(10_000_000, 1, true, 3.85));
+        assert!(!s.due_to_launch(10_000_000, 1, false, 4.15));
+
+        // Respects interval after last run
+        s.last_run_ms = 10_000_000;
+        assert!(!s.due_to_launch(10_000_000 + 45 * 60_000, 1, true, 4.12));
+        assert!(s.due_to_launch(10_000_000 + 91 * 60_000, 1, true, 4.12));
+
+        // Consecutive dock failures >= 2 trips circuit breaker
+        s.consecutive_dock_failures = 2;
+        assert!(!s.due_to_launch(10_000_000 + 180 * 60_000, 1, true, 4.15));
     }
 }

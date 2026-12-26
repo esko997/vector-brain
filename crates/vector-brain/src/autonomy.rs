@@ -7,10 +7,31 @@ use vector_proto::{BodyCommand, ChirpPreset, Emotion, FlashlightMode, SafetyTrip
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DockStage {
+    /// Lower lift & level head pitch so the camera has an unobstructed straight view of the charger icon
+    PrePosture,
+    /// Turn toward expected charger pose, then scan slowly 360° with docking light if dim
     Searching,
+    /// Proportional visual alignment + tapered approach to ideal pre-spin standoff
     Approaching,
+    /// Tight yaw-controlled 180° spin facing outward from the charger
     Spinning180,
+    /// Yaw-locked straight reverse onto contacts with partial-contact wiggle & fast rail-snag detection
     BackingOntoDock,
+    /// Non-blocking forward pullout with slight lateral shift before retrying
+    RetryPullout,
+}
+
+impl DockStage {
+    fn as_str(self) -> &'static str {
+        match self {
+            DockStage::PrePosture => "pre_posture",
+            DockStage::Searching => "searching",
+            DockStage::Approaching => "approaching",
+            DockStage::Spinning180 => "spinning_180",
+            DockStage::BackingOntoDock => "backing_in",
+            DockStage::RetryPullout => "retry_pullout",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,11 +166,17 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
     let mut scan360_last_yaw: Option<f32> = None;
     let mut scan360_started_at = Instant::now();
 
-    // Visual docking state
-    let mut dock_stage = DockStage::Searching;
+    // Visual docking & scheduled patrol state
+    let mut dock_stage = DockStage::PrePosture;
     let mut dock_spin_target_yaw = 0.0f32;
     let mut dock_stage_since = Instant::now();
+    let mut dock_started_at = Instant::now();
     let mut dock_retries = 0u8;
+    let mut dock_rev_anchor_enc: Option<[i32; 2]> = None;
+    let mut dock_rev_progress_at = Instant::now();
+    let mut dock_active_attempt = false;
+    let mut scheduled_run_deadline: Option<Instant> = None;
+    let mut scheduled_silent = false;
 
     let mut tick = tokio::time::interval(Duration::from_millis(100));
 
@@ -242,6 +269,7 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                     vis.charger_detected = vres.charger_detected;
                     vis.charger_cx_norm = vres.charger_cx_norm;
                     vis.charger_size_norm = vres.charger_size_norm;
+                    vis.charger_dist_mm = vres.charger_dist_mm;
                     vis.charger_source = vres.charger_source.to_string();
                     vis.detected_tags = vres.tags.iter().map(|t| t.to_ui()).collect();
                     if reloc_kf.is_some() {
@@ -328,30 +356,41 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
         let quiet = cfg.is_quiet_hours_now();
         let fl_policy = *state.flashlight_policy.read().await;
 
-        // Auto / Manual Flashlight Mode controller (hysteresis: on < 26 luma, off > 46 luma)
+        // Auto / Manual Flashlight Mode controller:
+        // - VisualDocking ALWAYS gets FullWhite in dim light (< 38 luma), even during quiet hours /
+        //   scheduled silent night patrols, so the charger backplate icon is crisp in pitch dark!
+        // - Silent night mapping keeps cruise headlight Off (trusts active IR ToF + IMU + cliffs).
+        let is_scheduled_active = scheduled_run_deadline.is_some();
         let desired_fl = match fl_policy {
             FlashlightPolicy::Off => FlashlightMode::Off,
             FlashlightPolicy::Visor => FlashlightMode::Visor,
             FlashlightPolicy::FullWhite => FlashlightMode::FullWhite,
             FlashlightPolicy::Auto => {
-                let active_nav = matches!(
-                    mode,
-                    AutonomyMode::CuriousRoam
-                        | AutonomyMode::Scan360
-                        | AutonomyMode::ReturningHome
-                        | AutonomyMode::VisualDocking
-                        | AutonomyMode::Navigating
-                );
-                if quiet || !active_nav {
-                    FlashlightMode::Off
-                } else if mode == AutonomyMode::VisualDocking && telem.cam_luma < 35.0 {
-                    FlashlightMode::FullWhite
-                } else if telem.cam_luma < 26.0 {
-                    FlashlightMode::Visor
-                } else if telem.cam_luma > 46.0 {
-                    FlashlightMode::Off
+                if mode == AutonomyMode::VisualDocking {
+                    if telem.cam_luma < 38.0 {
+                        FlashlightMode::FullWhite
+                    } else if telem.cam_luma > 58.0 {
+                        FlashlightMode::Off
+                    } else {
+                        active_flashlight
+                    }
                 } else {
-                    active_flashlight
+                    let active_nav = matches!(
+                        mode,
+                        AutonomyMode::CuriousRoam
+                            | AutonomyMode::Scan360
+                            | AutonomyMode::ReturningHome
+                            | AutonomyMode::Navigating
+                    );
+                    if quiet || !active_nav || (is_scheduled_active && scheduled_silent) {
+                        FlashlightMode::Off
+                    } else if telem.cam_luma < 26.0 {
+                        FlashlightMode::Visor
+                    } else if telem.cam_luma > 46.0 {
+                        FlashlightMode::Off
+                    } else {
+                        active_flashlight
+                    }
                 }
             }
         };
@@ -412,15 +451,26 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
             }));
         }
 
-        // Automatic return-home bookkeeping
+        // Automatic return-home & distance-aware battery bookkeeping
         let picked_up = telem.safety_trip == SafetyTrip::PickedUp;
+        let dist_home_m = state.map.read().await.distance_to_charger_mm() / 1000.0;
+        let effective_low_batt_v =
+            (cfg.low_battery_volts + (dist_home_m * 0.04).min(0.14)).clamp(3.65, 3.82);
         let low_batt = !telem.on_charger
             && telem.battery_volts > 2.5
-            && telem.battery_volts <= cfg.low_battery_volts;
+            && telem.battery_volts <= effective_low_batt_v;
         if telem.on_charger {
             home_fail_count = 0;
             quiet_return_pending = false;
             home_ok_since = None;
+            // Being docked resets any scheduled-dock failure circuit breaker
+            let mut sched = state.schedule.write().await;
+            if sched.consecutive_dock_failures > 0 {
+                sched.consecutive_dock_failures = 0;
+                drop(sched);
+                state.save_schedule().await;
+                state.broadcast_schedule().await;
+            }
         } else if !low_batt && !quiet {
             quiet_return_pending = false;
             let since = *home_ok_since.get_or_insert_with(Instant::now);
@@ -433,9 +483,77 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
         let home_attempt_allowed =
             !picked_up && home_fail_count < MAX_HOME_ATTEMPTS && Instant::now() >= home_backoff_until;
 
-        // 5. Quiet hours guard: a roaming robot first goes home to the charger (bounded attempts),
-        //    and only sleeps where it stands if it was idle or could not get there
+        // 4b. Scheduled autonomous mapping patrol launcher & run-time cap
+        if matches!(
+            mode,
+            AutonomyMode::Charging | AutonomyMode::Idle | AutonomyMode::QuietSleep
+        ) && !picked_up
+            && scheduled_run_deadline.is_none()
+        {
+            let local_hour = chrono::Local::now()
+                .format("%H")
+                .to_string()
+                .parse::<u8>()
+                .unwrap_or(12);
+            let now_epoch = now_ms();
+            let launch = {
+                let mut sched = state.schedule.write().await;
+                if sched.due_to_launch(now_epoch, local_hour, telem.on_charger, telem.battery_volts) {
+                    sched.last_run_ms = now_epoch;
+                    Some((sched.max_run_mins, sched.silent_night_mode))
+                } else {
+                    None
+                }
+            };
+            if let Some((max_mins, silent)) = launch {
+                scheduled_run_deadline = Some(Instant::now() + Duration::from_secs(max_mins as u64 * 60));
+                scheduled_silent = silent;
+                {
+                    let mut ds = state.dock_stats.write().await;
+                    ds.active_run_scheduled = true;
+                }
+                state.save_schedule().await;
+                state.broadcast_schedule().await;
+                state
+                    .log(
+                        "schedule",
+                        format!(
+                            "Launching scheduled mapping patrol (max {}m, silent={})",
+                            max_mins, silent
+                        ),
+                    )
+                    .await;
+                state
+                    .set_face(Emotion::Curious, Some("NIGHT MAP".to_string()), (0.0, 0.0))
+                    .await;
+                state.set_mode(AutonomyMode::CuriousRoam).await;
+                continue;
+            }
+        }
+        if let Some(deadline) = scheduled_run_deadline {
+            if mode == AutonomyMode::CuriousRoam && Instant::now() >= deadline {
+                state
+                    .log(
+                        "schedule",
+                        "Scheduled mapping patrol time reached -> returning to charger",
+                    )
+                    .await;
+                state
+                    .set_face(Emotion::Docking, Some("MAP -> DOCK".to_string()), (0.0, 0.0))
+                    .await;
+                state.nav_waypoints.write().await.clear();
+                state.set_mode(AutonomyMode::ReturningHome).await;
+                dock_stage = DockStage::PrePosture;
+                dock_retries = 0;
+                continue;
+            }
+        }
+
+        // 5. Quiet hours guard: a roaming robot (unless on an active scheduled night patrol!)
+        //    first goes home to the charger (bounded attempts), and only sleeps where it stands if
+        //    it was idle or could not get there
         if quiet
+            && scheduled_run_deadline.is_none()
             && matches!(
                 mode,
                 AutonomyMode::CuriousRoam | AutonomyMode::Scan360 | AutonomyMode::Idle | AutonomyMode::QuietSleep
@@ -449,7 +567,7 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                 state.set_face(Emotion::Docking, Some("QUIET -> DOCK".to_string()), (0.0, 0.0)).await;
                 state.nav_waypoints.write().await.clear();
                 state.set_mode(AutonomyMode::ReturningHome).await;
-                dock_stage = DockStage::Searching;
+                dock_stage = DockStage::PrePosture;
                 dock_retries = 0;
                 continue;
             }
@@ -467,9 +585,7 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
             state.set_face(Emotion::Happy, None, (0.0, 0.0)).await;
         }
 
-        // 6. Low battery guard -> head home to dock, with a cooldown between attempts and a hard
-        //    attempt limit (after which the robot stays put and asks for help). Also covers a
-        //    robot sleeping off the charger during quiet hours.
+        // 6. Low battery guard -> head home to dock (distance-aware voltage threshold!)
         if low_batt
             && matches!(
                 mode,
@@ -486,15 +602,16 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
             );
             if home_attempt_allowed {
                 state.log("battery", format!(
-                    "Low battery ({:.2}V) — returning to charger (attempt {}/{})",
-                    telem.battery_volts, home_fail_count + 1, MAX_HOME_ATTEMPTS
+                    "Low battery ({:.2}V <= {:.2}V @ {:.1}m home) — returning to charger (attempt {}/{})",
+                    telem.battery_volts, effective_low_batt_v, dist_home_m, home_fail_count + 1, MAX_HOME_ATTEMPTS
                 )).await;
-                state.play_chirp(ChirpPreset::Dock).await;
+                if !(scheduled_run_deadline.is_some() && scheduled_silent) {
+                    state.play_chirp(ChirpPreset::Dock).await;
+                }
                 state.set_face(Emotion::Docking, Some("LOW BATT -> DOCK".to_string()), (0.0, 0.0)).await;
-                // The ReturningHome state plans the route itself (and handles "no route")
                 state.nav_waypoints.write().await.clear();
                 state.set_mode(AutonomyMode::ReturningHome).await;
-                dock_stage = DockStage::Searching;
+                dock_stage = DockStage::PrePosture;
                 dock_retries = 0;
                 continue;
             }
@@ -576,7 +693,7 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                 if scan360_accum_rad >= std::f32::consts::TAU - 0.15
                     || scan360_started_at.elapsed() > Duration::from_secs(12)
                 {
-                    state.send_body_cmd(BodyCommand::EmergencyStop).await;
+                    stop_motors(&state).await;
                     scan360_last_yaw = None;
                     state.save_map().await;
                     state.log("map", "Completed 360° ToF + vision sweep scan").await;
@@ -688,7 +805,7 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                         if err.abs() < 0.18 || now >= roam_state_until {
                             roam_sub = RoamSubState::CaptureChargerSnap;
                             roam_state_until = now + Duration::from_millis(550);
-                            state.send_body_cmd(BodyCommand::EmergencyStop).await;
+                            stop_motors(&state).await;
                         } else {
                             let s = err.signum();
                             state.send_body_cmd(BodyCommand::SetMotors {
@@ -970,18 +1087,46 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
             AutonomyMode::Navigating | AutonomyMode::ReturningHome => {
                 let returning = mode == AutonomyMode::ReturningHome;
                 if returning && telem.on_charger {
+                    stop_motors(&state).await;
                     state.set_mode(AutonomyMode::Charging).await;
-                    state.play_chirp(ChirpPreset::Happy).await;
+                    let silent = scheduled_run_deadline.is_some() && scheduled_silent;
+                    if !silent {
+                        state.play_chirp(ChirpPreset::Happy).await;
+                    }
                     state.set_face(Emotion::Charging, Some("DOCKED!".to_string()), (0.0, 0.0)).await;
+                    if scheduled_run_deadline.take().is_some() {
+                        let mut sched = state.schedule.write().await;
+                        sched.completed_runs += 1;
+                        sched.consecutive_dock_failures = 0;
+                        drop(sched);
+                        state.save_schedule().await;
+                    }
+                    {
+                        let mut ds = state.dock_stats.write().await;
+                        ds.successes += 1;
+                        ds.last_stage = "docked".to_string();
+                        ds.last_result = "docked".to_string();
+                        ds.active_run_scheduled = false;
+                    }
+                    state.broadcast_schedule().await;
+                    state.save_map().await;
+                    dock_active_attempt = false;
                     continue;
                 }
 
+                // If close to home and charger is visually locked, transition straight into precision VisualDocking!
                 if returning && vision_fresh && state.vision.read().await.charger_detected {
-                    state.log("dock", "Charger locked visually! Entering visual docking").await;
-                    state.set_mode(AutonomyMode::VisualDocking).await;
-                    dock_stage = DockStage::Approaching;
-                    dock_stage_since = Instant::now();
-                    continue;
+                    let close_enough_to_dock = state.map.read().await.distance_to_charger_mm() < 950.0;
+                    if close_enough_to_dock {
+                        state.log("dock", "Charger locked visually -> entering precision visual docking").await;
+                        state.set_mode(AutonomyMode::VisualDocking).await;
+                        dock_stage = DockStage::PrePosture;
+                        dock_stage_since = Instant::now();
+                        dock_started_at = Instant::now();
+                        dock_retries = 0;
+                        dock_active_attempt = false;
+                        continue;
+                    }
                 }
 
                 let now = Instant::now();
@@ -1002,13 +1147,15 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                     nav_replans = 0;
                     if cur_goal.is_none() {
                         if returning {
-                            // No route supplied (or the caller's plan failed): plan it here
+                            // Plan to on-axis Pre-Dock Staging Point (260mm directly in front of dock)
+                            // so Vector arrives straight on-axis instead of diagonally! Fallback to charger_pose.
                             let (plan, home) = {
                                 let map = state.map.read().await;
-                                (
-                                    map.try_plan_path_mm(map.charger_pose.x_mm, map.charger_pose.y_mm),
-                                    map.charger_pose,
-                                )
+                                let staging = map.pre_dock_staging_mm(260.0);
+                                let p = map
+                                    .try_plan_path_mm(staging.0, staging.1)
+                                    .or_else(|| map.try_plan_path_mm(map.charger_pose.x_mm, map.charger_pose.y_mm));
+                                (p, map.charger_pose)
                             };
                             match plan {
                                 Some(path) => {
@@ -1016,14 +1163,29 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                                     *state.nav_waypoints.write().await = path.into();
                                 }
                                 None => {
-                                    if (pose.x_mm - home.x_mm).hypot(pose.y_mm - home.y_mm) < 600.0 {
-                                        state.log("dock", "No planned route home, but the dock should be close — searching visually").await;
+                                    if (pose.x_mm - home.x_mm).hypot(pose.y_mm - home.y_mm) < 750.0 {
+                                        state.log("dock", "Near dock staging zone -> entering visual docking").await;
                                         state.set_mode(AutonomyMode::VisualDocking).await;
-                                        dock_stage = DockStage::Searching;
+                                        dock_stage = DockStage::PrePosture;
                                         dock_stage_since = now;
+                                        dock_started_at = now;
+                                        dock_retries = 0;
+                                        dock_active_attempt = false;
                                     } else {
                                         home_fail_count = home_fail_count.saturating_add(1);
                                         home_backoff_until = now + home_backoff(home_fail_count);
+                                        if scheduled_run_deadline.take().is_some() {
+                                            let mut sched = state.schedule.write().await;
+                                            sched.consecutive_dock_failures = sched.consecutive_dock_failures.saturating_add(1);
+                                            drop(sched);
+                                            state.save_schedule().await;
+                                        }
+                                        {
+                                            let mut ds = state.dock_stats.write().await;
+                                            ds.last_result = "no_route_home".to_string();
+                                            ds.active_run_scheduled = false;
+                                        }
+                                        state.broadcast_schedule().await;
                                         stop_with_report(
                                             &state,
                                             "nav",
@@ -1035,7 +1197,6 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                                 }
                             }
                         } else {
-                            // `plan_path_mm` returns an empty path when the goal is unreachable
                             stop_with_report(
                                 &state,
                                 "nav",
@@ -1157,8 +1318,11 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                     None => {
                         if returning {
                             state.set_mode(AutonomyMode::VisualDocking).await;
-                            dock_stage = DockStage::Searching;
+                            dock_stage = DockStage::PrePosture;
                             dock_stage_since = Instant::now();
+                            dock_started_at = Instant::now();
+                            dock_retries = 0;
+                            dock_active_attempt = false;
                         } else {
                             state.log("nav", "Arrived at destination").await;
                             state.play_chirp(ChirpPreset::Happy).await;
@@ -1170,46 +1334,145 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
             }
 
             AutonomyMode::VisualDocking => {
+                if !dock_active_attempt {
+                    dock_active_attempt = true;
+                    dock_started_at = Instant::now();
+                    dock_stage = DockStage::PrePosture;
+                    dock_stage_since = Instant::now();
+                    dock_rev_anchor_enc = None;
+                    {
+                        let mut ds = state.dock_stats.write().await;
+                        ds.attempts += 1;
+                        ds.last_stage = dock_stage.as_str().to_string();
+                        ds.last_result = "in_progress".to_string();
+                    }
+                    state.broadcast_schedule().await;
+                }
+
                 if telem.on_charger {
-                    state.send_body_cmd(BodyCommand::EmergencyStop).await;
+                    stop_motors(&state).await;
                     state.set_mode(AutonomyMode::Charging).await;
-                    state.play_chirp(ChirpPreset::Happy).await;
+                    let silent = scheduled_run_deadline.is_some() && scheduled_silent;
+                    if !silent {
+                        state.play_chirp(ChirpPreset::Happy).await;
+                    }
                     state.set_face(Emotion::Charging, Some("DOCKED!".to_string()), (0.0, 0.0)).await;
                     state.send_body_cmd(BodyCommand::SetLeds {
                         front: [0, 220, 80],
                         middle: [0, 140, 50],
                         back: [0, 60, 20],
                     }).await;
-                    state.log("dock", "Successfully docked on charger!").await;
+                    let dur_ms = dock_started_at.elapsed().as_millis() as u64;
+                    if scheduled_run_deadline.take().is_some() {
+                        let mut sched = state.schedule.write().await;
+                        sched.completed_runs += 1;
+                        sched.consecutive_dock_failures = 0;
+                        drop(sched);
+                        state.save_schedule().await;
+                    }
+                    {
+                        let mut ds = state.dock_stats.write().await;
+                        ds.successes += 1;
+                        ds.last_stage = "docked".to_string();
+                        ds.last_result = "docked".to_string();
+                        ds.last_duration_ms = dur_ms;
+                        ds.active_run_scheduled = false;
+                    }
+                    state.broadcast_schedule().await;
+                    state.save_map().await;
+                    state
+                        .log(
+                            "dock",
+                            format!("Successfully docked on charger in {:.1}s!", dur_ms as f32 / 1000.0),
+                        )
+                        .await;
                     dock_retries = 0;
+                    dock_active_attempt = false;
                     continue;
                 }
 
                 let vis = state.vision.read().await.clone();
-                let pose = state.map.read().await.pose;
+                let (pose, charger_pose) = {
+                    let m = state.map.read().await;
+                    (m.pose, m.charger_pose)
+                };
                 // A detection older than ~1 s (no new decoded frame) counts as "not detected"
                 let charger_seen = vis.charger_detected && vision_fresh;
+                // Gentle closed-loop head pitch controller targeting level (+0.04 rad) so camera sees charger icon!
+                let head_err = 0.04 - head_pitch_rad;
+                let head_level_cmd = if head_err.abs() > 0.08 {
+                    (head_err * 1.4).clamp(-0.35, 0.35)
+                } else {
+                    0.0
+                };
 
                 match dock_stage {
+                    DockStage::PrePosture => {
+                        state.set_face(Emotion::Docking, Some("LEVELING".to_string()), (0.0, 0.0)).await;
+                        state.send_body_cmd(BodyCommand::SetMotors {
+                            left: 0.0,
+                            right: 0.0,
+                            lift: -0.55,
+                            head: head_level_cmd,
+                            ttl_ms: 250,
+                        }).await;
+                        if dock_stage_since.elapsed() >= Duration::from_millis(550) {
+                            dock_stage = DockStage::Searching;
+                            dock_stage_since = Instant::now();
+                            state.dock_stats.write().await.last_stage = dock_stage.as_str().to_string();
+                        }
+                    }
                     DockStage::Searching => {
                         state.set_face(Emotion::Docking, Some("FINDING DOCK".to_string()), (0.0, 0.0)).await;
                         if charger_seen {
                             dock_stage = DockStage::Approaching;
                             dock_stage_since = Instant::now();
-                            state.log("dock", format!("Charger locked via {} -> approaching", vis.charger_source)).await;
-                        } else if dock_stage_since.elapsed() > Duration::from_secs(18) {
+                            state.dock_stats.write().await.last_stage = dock_stage.as_str().to_string();
+                            state
+                                .log(
+                                    "dock",
+                                    format!(
+                                        "Charger locked via {} (cx={:.2}, dist={:.0}mm) -> approaching",
+                                        vis.charger_source, vis.charger_cx_norm, vis.charger_dist_mm
+                                    ),
+                                )
+                                .await;
+                        } else if dock_stage_since.elapsed() > Duration::from_secs(20) {
                             state.log("dock", "Dock not found in 360 scan; pausing").await;
                             home_fail_count = home_fail_count.saturating_add(1);
                             home_backoff_until = Instant::now() + home_backoff(home_fail_count);
+                            if scheduled_run_deadline.take().is_some() {
+                                let mut sched = state.schedule.write().await;
+                                sched.consecutive_dock_failures = sched.consecutive_dock_failures.saturating_add(1);
+                                drop(sched);
+                                state.save_schedule().await;
+                            }
+                            {
+                                let mut ds = state.dock_stats.write().await;
+                                ds.last_stage = "search_timeout".to_string();
+                                ds.last_result = "not_found".to_string();
+                                ds.active_run_scheduled = false;
+                            }
+                            state.broadcast_schedule().await;
+                            dock_active_attempt = false;
                             stop_motors(&state).await;
                             state.set_mode(AutonomyMode::Idle).await;
                             state.set_face(Emotion::Curious, Some("NO DOCK SEEN".to_string()), (0.0, 0.0)).await;
                         } else {
+                            // First ~2.5s turn toward expected charger bearing from odometry, then steady 360° scan
+                            let turn_sign = if dock_stage_since.elapsed() < Duration::from_millis(2500) {
+                                let bear = (charger_pose.y_mm - pose.y_mm)
+                                    .atan2(charger_pose.x_mm - pose.x_mm);
+                                let err = normalize_angle(bear - pose.yaw_rad);
+                                if err.abs() > 0.25 { err.signum() } else { 1.0 }
+                            } else {
+                                1.0
+                            };
                             state.send_body_cmd(BodyCommand::SetMotors {
-                                left: -0.34,
-                                right: 0.34,
+                                left: -0.30 * turn_sign,
+                                right: 0.30 * turn_sign,
                                 lift: 0.0,
-                                head: 0.0,
+                                head: head_level_cmd,
                                 ttl_ms: 250,
                             }).await;
                         }
@@ -1219,43 +1482,62 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                             if dock_stage_since.elapsed() > Duration::from_secs(3) {
                                 dock_stage = DockStage::Searching;
                                 dock_stage_since = Instant::now();
+                                state.dock_stats.write().await.last_stage = dock_stage.as_str().to_string();
                             }
                             continue;
                         }
                         dock_stage_since = Instant::now();
                         let cx = vis.charger_cx_norm;
-                        let close_enough = vis.charger_size_norm >= 0.24
-                            || (telem.prox.signal_rate_mcps > 2000 && telem.prox.raw_range_mm < 155);
+                        let prox_close = telem.prox.signal_rate_mcps > 1800 && telem.prox.raw_range_mm < 175;
+                        let vision_close = vis.charger_size_norm >= 0.22
+                            || (vis.charger_dist_mm > 20.0 && vis.charger_dist_mm < 195.0);
+                        let close_enough = vision_close || prox_close;
 
-                        if close_enough && cx.abs() < 0.18 {
+                        if close_enough && cx.abs() < 0.14 {
+                            // Opportunistically learn current lighting view (day or flashlight night!) as charger template
+                            if let Some(ref fp) = latest_fp {
+                                state.map.write().await.save_charger_template(fp.clone());
+                            }
                             dock_spin_target_yaw = normalize_angle(pose.yaw_rad + std::f32::consts::PI);
                             dock_stage = DockStage::Spinning180;
                             dock_stage_since = Instant::now();
-                            state.log("dock", "Aligned with charger -> turning 180° to reverse in").await;
+                            state.dock_stats.write().await.last_stage = dock_stage.as_str().to_string();
+                            state.log("dock", "Centered at dock standoff -> turning 180° to reverse in").await;
                             state.set_face(Emotion::Docking, Some("ALIGNING 180".to_string()), (0.0, 0.0)).await;
                         } else {
-                            let steer = (cx * 0.45).clamp(-0.30, 0.30);
-                            let fwd = if cx.abs() > 0.30 { 0.10 } else { 0.38 };
+                            let steer = (cx * 0.42).clamp(-0.28, 0.28);
+                            // Taper forward speed as we close in so Vector centers smoothly without overshooting
+                            let base_fwd = if cx.abs() > 0.28 {
+                                0.08
+                            } else if vis.charger_size_norm > 0.15 {
+                                0.24
+                            } else {
+                                0.36
+                            };
                             state.send_body_cmd(BodyCommand::SetMotors {
-                                left: (fwd + steer).clamp(-0.55, 0.55),
-                                right: (fwd - steer).clamp(-0.55, 0.55),
+                                left: (base_fwd + steer).clamp(-0.52, 0.52),
+                                right: (base_fwd - steer).clamp(-0.52, 0.52),
                                 lift: 0.0,
-                                head: 0.0,
+                                head: head_level_cmd,
                                 ttl_ms: 250,
                             }).await;
                         }
                     }
                     DockStage::Spinning180 => {
                         let err = normalize_angle(dock_spin_target_yaw - pose.yaw_rad);
-                        if err.abs() < 0.16 || dock_stage_since.elapsed() > Duration::from_millis(2400) {
+                        if err.abs() < 0.10 || dock_stage_since.elapsed() > Duration::from_millis(2800) {
                             dock_stage = DockStage::BackingOntoDock;
                             dock_stage_since = Instant::now();
+                            dock_rev_anchor_enc = Some([telem.encoders[0].pos, telem.encoders[1].pos]);
+                            dock_rev_progress_at = Instant::now();
+                            state.dock_stats.write().await.last_stage = dock_stage.as_str().to_string();
                             state.set_face(Emotion::Docking, Some("REVERSING IN".to_string()), (0.0, 0.0)).await;
                         } else {
                             let s = err.signum();
+                            let spd = (0.24 + err.abs() * 0.18).clamp(0.24, 0.38);
                             state.send_body_cmd(BodyCommand::SetMotors {
-                                left: -0.40 * s,
-                                right: 0.40 * s,
+                                left: -spd * s,
+                                right: spd * s,
                                 lift: 0.0,
                                 head: 0.0,
                                 ttl_ms: 220,
@@ -1263,36 +1545,101 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                         }
                     }
                     DockStage::BackingOntoDock => {
-                        if dock_stage_since.elapsed() > Duration::from_secs(4) {
+                        // Track wheel encoder progress to detect side-rail snags immediately (don't grind 4s!)
+                        let cur_enc = [telem.encoders[0].pos, telem.encoders[1].pos];
+                        if let Some(anchor) = dock_rev_anchor_enc {
+                            if (cur_enc[0] - anchor[0]).abs() >= 6 || (cur_enc[1] - anchor[1]).abs() >= 6 {
+                                dock_rev_anchor_enc = Some(cur_enc);
+                                dock_rev_progress_at = Instant::now();
+                            }
+                        } else {
+                            dock_rev_anchor_enc = Some(cur_enc);
+                            dock_rev_progress_at = Instant::now();
+                        }
+
+                        // Partial contact (charger_volts > 0.8V): gentle micro-wiggle to seat gold pins!
+                        let partial_contact = telem.charger_volts > 0.8 && !telem.on_charger;
+                        let rail_snag = !partial_contact
+                            && dock_stage_since.elapsed() > Duration::from_millis(650)
+                            && (dock_rev_progress_at.elapsed() > Duration::from_millis(900)
+                                || telem.safety_trip == SafetyTrip::Stall);
+                        let timed_out = dock_stage_since.elapsed() > Duration::from_millis(3800);
+
+                        if rail_snag || timed_out {
                             dock_retries += 1;
-                            if dock_retries >= 3 {
-                                state.log("dock", "Docking retry limit reached; stopping safely").await;
+                            if dock_retries >= 4 {
+                                state.log("dock", "Docking retry limit (4) reached; stopping safely").await;
                                 home_fail_count = home_fail_count.saturating_add(1);
                                 home_backoff_until = Instant::now() + home_backoff(home_fail_count);
+                                if scheduled_run_deadline.take().is_some() {
+                                    let mut sched = state.schedule.write().await;
+                                    sched.consecutive_dock_failures = sched.consecutive_dock_failures.saturating_add(1);
+                                    drop(sched);
+                                    state.save_schedule().await;
+                                }
+                                {
+                                    let mut ds = state.dock_stats.write().await;
+                                    ds.last_stage = "retry_exhausted".to_string();
+                                    ds.last_result = "failed".to_string();
+                                    ds.active_run_scheduled = false;
+                                }
+                                state.broadcast_schedule().await;
+                                dock_active_attempt = false;
                                 stop_motors(&state).await;
                                 state.set_mode(AutonomyMode::Idle).await;
                                 state.set_face(Emotion::Alert, Some("DOCK RETRY".to_string()), (0.0, 0.0)).await;
                             } else {
-                                state.log("dock", format!("Docking attempt {} missed contacts; pulling forward to retry", dock_retries)).await;
-                                state.send_body_cmd(BodyCommand::SetMotors {
-                                    left: 0.46,
-                                    right: 0.46,
-                                    lift: 0.0,
-                                    head: 0.0,
-                                    ttl_ms: 700,
-                                }).await;
-                                tokio::time::sleep(Duration::from_millis(750)).await;
-                                dock_stage = DockStage::Searching;
+                                state
+                                    .log(
+                                        "dock",
+                                        format!(
+                                            "Dock attempt {}/4 {} -> pulling forward to re-align",
+                                            dock_retries,
+                                            if rail_snag { "snagged rail" } else { "missed contacts" }
+                                        ),
+                                    )
+                                    .await;
+                                dock_stage = DockStage::RetryPullout;
                                 dock_stage_since = Instant::now();
+                                state.dock_stats.write().await.last_stage = dock_stage.as_str().to_string();
                             }
-                        } else {
+                        } else if partial_contact {
+                            // Micro-wiggle alternating treads to seat squarely on the charging contacts
+                            let wig = if (now_ms() / 160) % 2 == 0 { 1.0 } else { -1.0 };
                             state.send_body_cmd(BodyCommand::SetMotors {
-                                left: -0.42,
-                                right: -0.42,
+                                left: -0.22 + 0.12 * wig,
+                                right: -0.22 - 0.12 * wig,
                                 lift: 0.0,
                                 head: 0.0,
-                                ttl_ms: 250,
+                                ttl_ms: 200,
                             }).await;
+                        } else {
+                            // Closed-loop yaw-locked straight reverse (resists floor grain / carpet pull!)
+                            let yaw_err = normalize_angle(dock_spin_target_yaw - pose.yaw_rad);
+                            let yaw_corr = (yaw_err * 0.55).clamp(-0.14, 0.14);
+                            state.send_body_cmd(BodyCommand::SetMotors {
+                                left: (-0.38 - yaw_corr).clamp(-0.50, -0.20),
+                                right: (-0.38 + yaw_corr).clamp(-0.50, -0.20),
+                                lift: 0.0,
+                                head: 0.0,
+                                ttl_ms: 240,
+                            }).await;
+                        }
+                    }
+                    DockStage::RetryPullout => {
+                        // Non-blocking forward pullout with slight alternating bias to clear side rails
+                        let bias = if dock_retries % 2 == 1 { 0.08 } else { -0.08 };
+                        state.send_body_cmd(BodyCommand::SetMotors {
+                            left: 0.42 + bias,
+                            right: 0.42 - bias,
+                            lift: 0.0,
+                            head: head_level_cmd,
+                            ttl_ms: 250,
+                        }).await;
+                        if dock_stage_since.elapsed() >= Duration::from_millis(850) {
+                            dock_stage = DockStage::Searching;
+                            dock_stage_since = Instant::now();
+                            state.dock_stats.write().await.last_stage = dock_stage.as_str().to_string();
                         }
                     }
                 }
