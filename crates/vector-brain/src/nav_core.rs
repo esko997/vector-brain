@@ -423,7 +423,7 @@ impl DockingController {
         // and the head motor has ~0.45 PWM stiction. Use a wide ±10° deadband with a slow
         // 100ms ON / 500ms OFF ±0.50 nudge so the head settles cleanly and stays rock-steady
         // without bang-bang bobbing during Searching/Approaching!
-        let head_err = 0.28 - head_pitch_rad;
+        let head_err = 0.20 - head_pitch_rad;
         let head_period = if self.stage == DockStage::PrePosture { 240 } else { 600 };
         let head_level_cmd = if head_err.abs() > 0.16 {
             if (now_ms % head_period) < 100 {

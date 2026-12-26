@@ -91,6 +91,9 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
     let mut vision_task: Option<(tokio::task::JoinHandle<Option<vision::VisionResult>>, Instant)> = None;
     let mut vision_frame_at = Instant::now() - Duration::from_secs(60);
     let mut vision_stale_marked = true;
+    // Stationary multi-frame burst stacker ("Night Sight") for dark-room SNR boost
+    let frame_stacker = Arc::new(std::sync::Mutex::new(vision::FrameStacker::default()));
+    let mut last_stack_enc: Option<[i32; 4]> = None;
     // 2-frame temporal confirmation for native_chevron to kill 1-frame flicker false positives
     let mut charger_confirm: Option<(f32, u8)> = None;
 
@@ -277,9 +280,32 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
             };
             if jpg_seq > last_jpeg_seq && !jpg_bytes.is_empty() {
                 last_jpeg_seq = jpg_seq;
+                let cur_enc = [
+                    telem.encoders[0].pos,
+                    telem.encoders[1].pos,
+                    telem.encoders[2].pos,
+                    telem.encoders[3].pos,
+                ];
+                let enc_still = last_stack_enc.map_or(false, |prev| {
+                    (0..4).all(|i| (cur_enc[i] - prev[i]).abs() <= 2)
+                });
+                last_stack_enc = Some(cur_enc);
+                let gyro_mag = (telem.imu.gyro_dps[0].powi(2)
+                    + telem.imu.gyro_dps[1].powi(2)
+                    + telem.imu.gyro_dps[2].powi(2))
+                .sqrt();
+                let stationary = enc_still && gyro_mag < 4.5;
                 let charger_tpls = state.map.read().await.charger_keyframes.clone();
+                let stacker = Arc::clone(&frame_stacker);
                 let handle = tokio::task::spawn_blocking(move || {
-                    vision::analyze_jpeg(&jpg_bytes, head_pitch_rad, &charger_tpls)
+                    let mut guard = stacker.lock().unwrap_or_else(|e| e.into_inner());
+                    vision::analyze_jpeg_stacked(
+                        &jpg_bytes,
+                        head_pitch_rad,
+                        &charger_tpls,
+                        Some(&mut *guard),
+                        stationary,
+                    )
                 });
                 vision_task = Some((handle, Instant::now()));
             }

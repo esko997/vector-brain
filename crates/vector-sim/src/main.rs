@@ -247,6 +247,22 @@ fn write_svg_report(path: &str, world: &World, results: &[TrialResult]) {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--check-jpeg") {
+        for p in args.iter().skip(1).filter(|a| *a != "--check-jpeg") {
+            let bytes = std::fs::read(p).expect("read jpeg");
+            let res = vector_brain::vision::analyze_jpeg(&bytes, 0.0, &[]).expect("decode jpeg");
+            println!(
+                "{}: det={} src={} cx={:+.3} sz={:.3} dist={:.0}mm",
+                p,
+                res.charger_detected,
+                res.charger_source,
+                res.charger_cx_norm,
+                res.charger_size_norm,
+                res.charger_dist_mm
+            );
+        }
+        return;
+    }
     let svg_path = args
         .windows(2)
         .find(|w| w[0] == "--svg")
