@@ -431,8 +431,8 @@ mod tests {
     #[test]
     fn parses_ws_endpoints() {
         assert_eq!(
-            parse_ws_endpoint("ws://192.168.1.2:8765/ws/body"),
-            Ok(("192.168.1.2".to_string(), 8765))
+            parse_ws_endpoint("ws://192.0.2.10:8765/ws/body"),
+            Ok(("192.0.2.10".to_string(), 8765))
         );
         assert_eq!(
             parse_ws_endpoint("ws://brain.local/ws/body"),
