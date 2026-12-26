@@ -1662,14 +1662,15 @@ impl SpatialMap {
     }
 
     /// 4-tier rock-solid Return-Home planner:
-    /// 1. Clean inflated A* to on-axis Pre-Dock Staging Point (260mm in front of dock) when the
-    ///    corridor is already mapped free; otherwise prefer Vector's proven driven `breadcrumbs`
-    ///    so he retraces doorways instead of cutting through unmapped dividing walls!
+    /// 1. Clean inflated A* to on-axis Pre-Dock Staging Point (460mm in front of dock — clear of
+    ///    narrow furniture/wicker alcoves!) when the corridor is already mapped free; otherwise
+    ///    prefer Vector's proven driven `breadcrumbs` so he retraces doorways instead of cutting
+    ///    through unmapped dividing walls!
     /// 2. Inflated A* across partially-unknown space (staging or dock)
     /// 3. Relaxed soft-cost A* (handles noisy floor speckles while respecting user No-Go walls)
     /// 4. Topological breadcrumb backtrack, or direct bearing homing with live ToF detours
     pub fn plan_home_path_mm(&self) -> (Vec<(f32, f32)>, &'static str) {
-        let staging = self.pre_dock_staging_mm(260.0);
+        let staging = self.pre_dock_staging_mm(460.0);
         let astar = self.try_plan_path_mm(staging.0, staging.1);
         if let Some(ref p) = astar {
             if self.path_mostly_known_free(p) {
@@ -2270,11 +2271,11 @@ mod tests {
             "monocular vision must never create hard walls > OCC_THRESH"
         );
 
-        // Enclose charger + staging with soft speckles (40) and no breadcrumbs -> relaxed A* kicks in!
+        // Enclose charger + 460mm staging point with soft speckles (40) and no breadcrumbs -> relaxed A* kicks in!
         map.pose = Pose2D { x_mm: -600.0, y_mm: -600.0, yaw_rad: 0.5 };
         map.breadcrumbs.clear();
         for cy in 94..=108 {
-            for cx in 94..=110 {
+            for cx in 94..=114 {
                 map.grid[cy * GRID_W + cx] = 40;
             }
         }
@@ -2285,7 +2286,7 @@ mod tests {
         // Enclose with hard walls (90) and supply driven breadcrumbs -> topological breadcrumbs kick in!
         map.breadcrumbs = vec![(0.0, 0.0), (-200.0, -200.0), (-400.0, -400.0), (-600.0, -600.0)];
         for cy in 94..=108 {
-            for cx in 94..=110 {
+            for cx in 94..=114 {
                 map.grid[cy * GRID_W + cx] = 90;
             }
         }

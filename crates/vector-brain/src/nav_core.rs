@@ -418,7 +418,37 @@ impl DockingController {
 
         let pose = map.pose;
         let charger_pose = map.charger_pose;
-        let charger_seen = vis.charger_detected && vision_fresh;
+        // ToF + Odometry-Bearing Consistency Gate:
+        // Reject sunlit living-room / furniture false locks that wildly contradict active ToF or
+        // the known dock direction right after ReturningHome arrives at the alcove mouth!
+        // (AprilTag ID 0 always bypasses; bearing gate automatically relaxes after 5.5s or on
+        // vantage relocate so kidnapped/carried robots still recover across 360°!)
+        let charger_seen = if vis.charger_detected && vision_fresh {
+            if vis.charger_source == "apriltag" {
+                true
+            } else {
+                let tof_contradicts = telem.prox.signal_rate_mcps > 1500
+                    && telem.prox.raw_range_mm > 380
+                    && vis.charger_dist_mm > 20.0
+                    && vis.charger_dist_mm < 175.0;
+                let dist_to_dock = (pose.x_mm - charger_pose.x_mm).hypot(pose.y_mm - charger_pose.y_mm);
+                let bearing_gate_active = self.stage == DockStage::Searching
+                    && self.search_relocates == 0
+                    && dist_to_dock < 900.0
+                    && now_ms.saturating_sub(self.stage_since_ms) < 5500;
+                let bearing_contradicts = if bearing_gate_active {
+                    let expected_yaw = (charger_pose.y_mm - pose.y_mm)
+                        .atan2(charger_pose.x_mm - pose.x_mm);
+                    let seen_yaw = normalize_angle(pose.yaw_rad - vis.charger_cx_norm * 0.90);
+                    normalize_angle(seen_yaw - expected_yaw).abs() > 1.15
+                } else {
+                    false
+                };
+                !tof_contradicts && !bearing_contradicts
+            }
+        } else {
+            false
+        };
         // Real Vector 2.0 BMI160 is tilted ~+17° (+0.30 rad) relative to the camera horizon,
         // and the head motor has ~0.45 PWM stiction. Use a wide ±10° deadband with a slow
         // 100ms ON / 500ms OFF ±0.50 nudge so the head settles cleanly and stays rock-steady
@@ -536,9 +566,9 @@ impl DockingController {
                 self.last_seen_cx = cx;
                 self.last_seen_dist = est_dist;
                 let prox_close =
-                    telem.prox.signal_rate_mcps > 1800 && telem.prox.raw_range_mm < 190;
-                let vision_close = vis.charger_size_norm >= 0.22
-                    || (vis.charger_dist_mm > 20.0 && vis.charger_dist_mm < 210.0);
+                    telem.prox.signal_rate_mcps > 1800 && telem.prox.raw_range_mm < 195;
+                let vision_close = vis.charger_size_norm >= 0.21
+                    || (vis.charger_dist_mm > 20.0 && vis.charger_dist_mm < 215.0);
                 let close_enough = vision_close || prox_close;
 
                 // Angular offset from the charger's straight-in centerline (charger_yaw + PI):
@@ -715,12 +745,14 @@ impl DockingController {
                         ));
                         return act;
                     }
-                    // Systematic 4-point sweep across the front of the charger (handles up to 60cm drift!)
+                    // Alcove-aware 4-point vantage sweep: stays centered in narrow dock corridors
+                    // first (460mm mouth, then 340mm deeper inside, then mild ±170mm lateral offsets
+                    // outside the alcove mouth so Vector never slams into flanking furniture!).
                     let target = match self.search_relocates {
-                        1 => (charger_pose.x_mm + 380.0, charger_pose.y_mm),
-                        2 => (charger_pose.x_mm + 420.0, charger_pose.y_mm - 300.0),
-                        3 => (charger_pose.x_mm + 420.0, charger_pose.y_mm + 300.0),
-                        _ => (charger_pose.x_mm + 560.0, charger_pose.y_mm),
+                        1 => (charger_pose.x_mm + 460.0, charger_pose.y_mm),
+                        2 => (charger_pose.x_mm + 340.0, charger_pose.y_mm),
+                        3 => (charger_pose.x_mm + 560.0, charger_pose.y_mm - 170.0),
+                        _ => (charger_pose.x_mm + 560.0, charger_pose.y_mm + 170.0),
                     };
                     let dist = (target.0 - pose.x_mm).hypot(target.1 - pose.y_mm);
                     let blocked = telem.prox.signal_rate_mcps > 1200 && telem.prox.raw_range_mm < 115;
@@ -750,22 +782,30 @@ impl DockingController {
                     }
                 } else {
                     // Drift-immune relative lane-change pullout anchored to `retry_anchor_yaw`!
-                    // Phase 1 (0..320ms): clear dock rails straight forward (~55mm).
-                    // Phase 2 (320..1400ms): carve decisively across the centerline at ±45°..±58°
-                    //   relative to the snag heading (~95-130mm true lateral shift even with ±20° gyro drift!).
-                    // Phase 3 (1400..1750ms): straighten slightly inward at ~320mm standoff.
-                    let shift_angle = match self.retries {
-                        1 => 0.78f32,
-                        2 => 0.85,
-                        3 => 0.98,
-                        _ => 1.05,
+                    // Pulls straight out slightly longer first (0..480ms) so inside narrow ~35cm
+                    // alcoves Vector clears the dock rails cleanly before carving laterally!
+                    let in_alcove = (pose.x_mm - charger_pose.x_mm) < 280.0
+                        && (pose.y_mm - charger_pose.y_mm).abs() < 160.0;
+                    let shift_angle = if in_alcove {
+                        match self.retries {
+                            1 => 0.48f32,
+                            2 => 0.56,
+                            _ => 0.64,
+                        }
+                    } else {
+                        match self.retries {
+                            1 => 0.78f32,
+                            2 => 0.85,
+                            3 => 0.98,
+                            _ => 1.05,
+                        }
                     };
-                    let target_yaw = if elapsed < 320 {
+                    let target_yaw = if elapsed < 440 {
                         self.retry_anchor_yaw
-                    } else if elapsed < 1400 {
+                    } else if elapsed < 1450 {
                         normalize_angle(self.retry_anchor_yaw - self.retry_shift_dir * shift_angle)
                     } else {
-                        normalize_angle(self.retry_anchor_yaw - self.retry_shift_dir * 0.25)
+                        normalize_angle(self.retry_anchor_yaw - self.retry_shift_dir * 0.20)
                     };
                     let yaw_err = normalize_angle(target_yaw - pose.yaw_rad);
                     let turn = (yaw_err * 0.48).clamp(-0.20, 0.20);

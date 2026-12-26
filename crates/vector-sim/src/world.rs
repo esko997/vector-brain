@@ -195,6 +195,18 @@ impl World {
         w
     }
 
+    /// Narrow ~34 cm furniture alcove ("garage tunnel") flanking the charger dock on both sides
+    /// (modeled after a real living-room dock tucked between a basket on +Y and a table on -Y,
+    /// opening out into a larger sunlit room).
+    pub fn narrow_alcove_dock(ambient_luma: f32) -> Self {
+        let mut w = Self::living_room(ambient_luma);
+        w.name = "narrow_alcove_dock";
+        // Flanking left (+Y) basket & right (-Y) table legs creating a 340mm wide, 430mm deep tunnel
+        w.obstacles.push(RectObstacle::new(-72.0, 170.0, 420.0, 760.0, [165, 148, 118], "alcove_left_basket"));
+        w.obstacles.push(RectObstacle::new(-72.0, -640.0, 420.0, -170.0, [34, 32, 36], "alcove_right_table"));
+        w
+    }
+
     /// Check collision of a circular robot chassis (radius `r_mm`) against all solid obstacles.
     /// Inside the charger slot (aligned with `|y| <= 24`, facing outward), uses slightly tighter
     /// lateral clearance to model Vector's 56mm body sliding cleanly between the 76mm dock rails.

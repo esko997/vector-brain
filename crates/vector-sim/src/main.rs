@@ -200,6 +200,41 @@ fn build_benchmark_suite() -> Vec<(World, SimConfig)> {
         ));
     }
 
+    // Suite 6: Narrow 34cm furniture alcove ("garage tunnel") opening into sunlit living room!
+    let w6 = World::narrow_alcove_dock(35.0);
+    for (i, &(x, y, yaw)) in [
+        (720.0, 260.0, 2.3f32),
+        (780.0, -340.0, -2.1),
+        (950.0, 480.0, 1.5),
+        (880.0, -520.0, -1.4),
+        (600.0, 50.0, 0.2),
+        (1150.0, -180.0, 3.0),
+    ]
+    .iter()
+    .enumerate()
+    {
+        cases.push((
+            w6.clone(),
+            SimConfig {
+                scenario: "narrow_alcove_dock".to_string(),
+                seed: 600 + i as u64,
+                start_x_mm: x,
+                start_y_mm: y,
+                start_yaw_rad: yaw,
+                odom_err_x_mm: if i % 2 == 0 { 45.0 } else { -45.0 },
+                odom_err_y_mm: if i % 3 == 0 { -40.0 } else { 40.0 },
+                odom_err_yaw_rad: if i % 2 == 0 { 0.08 } else { -0.08 },
+                left_wheel_scale: 0.97 + (i as f32) * 0.008,
+                right_wheel_scale: 1.02 - (i as f32) * 0.006,
+                gyro_bias_dps: if i % 2 == 0 { 0.35 } else { -0.35 },
+                start_head_pitch_rad: -0.25,
+                start_lift: 0.15,
+                breadcrumbs: vec![(0.0, 0.0), (460.0, 0.0), (x, y)],
+                max_sim_secs: 80.0,
+            },
+        ));
+    }
+
     cases
 }
 
@@ -303,6 +338,7 @@ fn main() {
         "pitch_dark_night",
         "two_room_doorway",
         "carried_no_crumbs",
+        "narrow_alcove_dock",
     ] {
         let sub: Vec<&TrialResult> = results.iter().filter(|r| r.scenario == name).collect();
         let ok = sub.iter().filter(|r| r.docked).count();

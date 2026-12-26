@@ -114,6 +114,111 @@ impl MappingSchedule {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct HomeRoomProfile {
+    pub name: String,
+    #[serde(default)]
+    pub hints: Option<String>,
+    #[serde(default)]
+    pub neighbors: Vec<String>,
+}
+
+/// Optional private household floorplan & semantic grounding loaded from
+/// `<VECTOR_DATA_DIR>/home_profile.json` at runtime (never committed to public git).
+/// Gives Vector's VLM curiosity loop and Familiar chat exact room names, hazards, and household context.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct HomeProfile {
+    #[serde(default)]
+    pub rooms: Vec<HomeRoomProfile>,
+    #[serde(default)]
+    pub hazards: Vec<String>,
+    #[serde(default)]
+    pub household_notes: Vec<String>,
+    #[serde(default)]
+    pub dock_description: Option<String>,
+}
+
+impl HomeProfile {
+    pub fn load(path: &Path) -> Self {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            if let Ok(p) = serde_json::from_str::<Self>(&text) {
+                return p;
+            }
+        }
+        Self::default()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rooms.is_empty()
+            && self.hazards.is_empty()
+            && self.household_notes.is_empty()
+            && self.dock_description.is_none()
+    }
+
+    /// Compact room-vocabulary & landmark hint appended to the VLM curiosity system prompt.
+    pub fn vlm_prompt_hint(&self) -> String {
+        if self.is_empty() {
+            return String::new();
+        }
+        let mut parts = Vec::new();
+        if !self.rooms.is_empty() {
+            let names: Vec<String> = self
+                .rooms
+                .iter()
+                .map(|r| match &r.hints {
+                    Some(h) if !h.trim().is_empty() => format!("{} ({})", r.name, h.trim()),
+                    _ => r.name.clone(),
+                })
+                .collect();
+            parts.push(format!(
+                "Known rooms in this home (prefer these exact room names when recognizable): {}.",
+                names.join("; ")
+            ));
+        }
+        if let Some(ref dock) = self.dock_description {
+            if !dock.trim().is_empty() {
+                parts.push(format!("Charger location: {}.", dock.trim()));
+            }
+        }
+        if !self.household_notes.is_empty() {
+            parts.push(format!(
+                "Household notes: {}.",
+                self.household_notes.join("; ")
+            ));
+        }
+        parts.join(" ")
+    }
+
+    /// Compact floor topology & household context for Familiar / LLM prompts.
+    pub fn familiar_context(&self) -> String {
+        if self.is_empty() {
+            return String::new();
+        }
+        let mut parts = Vec::new();
+        if !self.rooms.is_empty() {
+            let topo: Vec<String> = self
+                .rooms
+                .iter()
+                .map(|r| {
+                    if r.neighbors.is_empty() {
+                        r.name.clone()
+                    } else {
+                        format!("{} (connects to {})", r.name, r.neighbors.join(", "))
+                    }
+                })
+                .collect();
+            parts.push(format!("Home floorplan: {}.", topo.join("; ")));
+        }
+        if !self.hazards.is_empty() {
+            parts.push(format!("Known hazards: {}.", self.hazards.join("; ")));
+        }
+        if !self.household_notes.is_empty() {
+            parts.push(format!("Household: {}.", self.household_notes.join("; ")));
+        }
+        parts.join(" ")
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct DockStats {
     pub attempts: u32,
     pub successes: u32,
@@ -393,5 +498,33 @@ mod tests {
         // Consecutive dock failures >= 2 trips circuit breaker
         s.consecutive_dock_failures = 2;
         assert!(!s.due_to_launch(10_000_000 + 180 * 60_000, 1, true, 4.15));
+    }
+
+    #[test]
+    fn home_profile_loads_and_builds_prompt_hints() {
+        let missing = HomeProfile::load(Path::new("/nonexistent/home_profile.json"));
+        assert!(missing.is_empty());
+        assert!(missing.vlm_prompt_hint().is_empty());
+        assert!(missing.familiar_context().is_empty());
+
+        let profile: HomeProfile = serde_json::from_str(
+            r#"{
+                "rooms": [
+                    {"name": "Studio", "hints": "desk and window", "neighbors": ["Hallway"]},
+                    {"name": "Hallway", "neighbors": ["Studio"]}
+                ],
+                "hazards": ["Stairs at end of Hallway"],
+                "household_notes": ["Milo is the family cat"],
+                "dock_description": "Narrow alcove by the bookshelf"
+            }"#,
+        )
+        .unwrap();
+        assert!(!profile.is_empty());
+        let vlm = profile.vlm_prompt_hint();
+        assert!(vlm.contains("Studio (desk and window)"));
+        assert!(vlm.contains("Milo is the family cat"));
+        let fam = profile.familiar_context();
+        assert!(fam.contains("Studio (connects to Hallway)"));
+        assert!(fam.contains("Stairs at end of Hallway"));
     }
 }

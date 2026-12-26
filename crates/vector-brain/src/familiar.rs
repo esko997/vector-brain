@@ -1,5 +1,5 @@
 use crate::audio_util::{decode_wav_to_32k_mono, encode_wav_16k_mono};
-use crate::config::BrainConfig;
+use crate::config::{BrainConfig, HomeProfile};
 use anyhow::{bail, Context, Result};
 use base64::Engine;
 use reqwest::multipart;
@@ -34,6 +34,7 @@ pub struct SceneObservation {
 #[derive(Clone)]
 pub struct AiBridge {
     cfg: BrainConfig,
+    home_profile: HomeProfile,
     familiar_http: Option<reqwest::Client>,
     plain_http: reqwest::Client,
     conversation_id: Arc<Mutex<Option<String>>>,
@@ -41,6 +42,16 @@ pub struct AiBridge {
 
 impl AiBridge {
     pub fn new(cfg: BrainConfig) -> Result<Self> {
+        let profile_path = cfg.data_dir.join("home_profile.json");
+        let home_profile = HomeProfile::load(&profile_path);
+        if !home_profile.is_empty() {
+            eprintln!(
+                "[home] Loaded home_profile.json ({} rooms, {} hazards, {} notes)",
+                home_profile.rooms.len(),
+                home_profile.hazards.len(),
+                home_profile.household_notes.len()
+            );
+        }
         let plain_http = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(60))
             .build()?;
@@ -70,10 +81,15 @@ impl AiBridge {
 
         Ok(Self {
             cfg,
+            home_profile,
             familiar_http,
             plain_http,
             conversation_id: Arc::new(Mutex::new(None)),
         })
+    }
+
+    pub fn home_profile(&self) -> &HomeProfile {
+        &self.home_profile
     }
 
     pub fn is_stt_configured(&self) -> bool {
@@ -302,15 +318,29 @@ impl AiBridge {
         let b64 = base64::engine::general_purpose::STANDARD.encode(jpeg);
         let data_uri = format!("data:image/jpeg;base64,{}", b64);
 
+        let vlm_hint = self.home_profile.vlm_prompt_hint();
+        let sys_prompt = if vlm_hint.is_empty() {
+            "You are a tiny floor robot looking through your low-angle camera. \
+Return ONLY compact JSON: {\"room\": \"kitchen|dining|living|office|hallway|bedroom or null\", \
+\"objects\": [\"1 to 3 concrete visible objects like dining chair, table, rug, shoes, plushie\"], \
+\"caption\": \"short 5-10 word observation\", \"emotion\": \"curious|happy|neutral|startled\"}"
+                .to_string()
+        } else {
+            format!(
+                "You are a tiny floor robot looking through your low-angle camera. {} \
+Return ONLY compact JSON: {{\"room\": \"exact matching known room name or null\", \
+\"objects\": [\"1 to 3 concrete visible objects or pets\"], \
+\"caption\": \"short 5-10 word observation\", \"emotion\": \"curious|happy|neutral|startled\"}}",
+                vlm_hint
+            )
+        };
+
         let mut req = self.plain_http.post(&endpoint).json(&json!({
             "model": self.cfg.vlm_model,
             "messages": [
                 {
                     "role": "system",
-                    "content": "You are a tiny floor robot looking through your low-angle camera. \
-Return ONLY compact JSON: {\"room\": \"kitchen|dining|living|office|hallway|bedroom or null\", \
-\"objects\": [\"1 to 3 concrete visible objects like dining chair, table, rug, shoes, plushie\"], \
-\"caption\": \"short 5-10 word observation\", \"emotion\": \"curious|happy|neutral|startled\"}"
+                    "content": sys_prompt
                 },
                 {
                     "role": "user",

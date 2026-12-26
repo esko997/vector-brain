@@ -382,7 +382,12 @@ async fn run_prompt_turn(
     .iter()
     .any(|kw| lower.contains(kw));
     let full_prompt = if is_spatial_q {
-        let ctx = state.map.read().await.world_context_prompt();
+        let mut ctx = state.map.read().await.world_context_prompt();
+        let home_ctx = state.ai.home_profile().familiar_context();
+        if !home_ctx.is_empty() {
+            ctx.push(' ');
+            ctx.push_str(&home_ctx);
+        }
         format!("[{}] User asks: {}", ctx, prompt)
     } else {
         prompt.to_string()
