@@ -23,7 +23,7 @@ impl RollBrake {
         }
     }
 
-    /// None keeps the brake applied. A positive decision on the ramp
+    /// None keeps the brake applied. A positive decision on either surface
     /// needs two level samples with stationary wheels. A fresh reading
     /// that still shows a tilt is sufficient to reject the reverse.
     pub fn level(&mut self, now_ms: u64, t: &TelemetryFrame) -> Option<bool> {
@@ -35,8 +35,8 @@ impl RollBrake {
             return None;
         }
         let [x, y, z] = t.imu.accel_g;
-        if !self.ramp || y.abs() >= 0.12 {
-            return Some(y.abs() < 0.12);
+        if y.abs() >= 0.12 {
+            return Some(false);
         }
         let stable = (-1.12..=-0.84).contains(&x)
             && y.abs() < 0.08

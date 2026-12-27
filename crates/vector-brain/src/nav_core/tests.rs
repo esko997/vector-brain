@@ -322,7 +322,7 @@ fn reverse_brakes_on_impact_and_resumes_only_after_fresh_level_samples() {
             ..Default::default()
         };
         let v = VisionOverlay::default();
-        t.imu.accel_g[1] = -0.24;
+        t.imu.accel_g = [-0.99, -0.24, 0.01];
         let a = step(&mut c, 100, &t, &v);
         assert!(a.stop_motors && a.motors.is_none());
         if rear > 300 {
@@ -334,6 +334,10 @@ fn reverse_brakes_on_impact_and_resumes_only_after_fresh_level_samples() {
             t.timestamp_ms = if seq == 1 { 100 } else { 300 };
             let b = step(&mut c, if seq == 1 { 560 } else { 300 }, &t, &v);
             if expected == DockStage::BackingOntoDock {
+                assert!(b.stop_motors && b.motors.is_none());
+                t.seq += 1;
+                t.timestamp_ms += 100;
+                let b = step(&mut c, 400, &t, &v);
                 assert!(b.motors.is_some_and(|(l, r, ..)| l < 0. && r < 0.));
             } else {
                 assert!(b.stop_motors && b.motors.is_none());
@@ -1539,4 +1543,45 @@ fn a_fitted_tag_locks_the_attempt_and_requires_two_matching_tag_frames() {
     }
     c.reset();
     assert!(!c.requires_tag());
+}
+
+#[test]
+fn hard_floor_shock_needs_clear_ir_and_two_independent_stationary_packets() {
+    for case in 0..8 {
+        let (mut c, mut t) = known_ramp(220., 17., [643, 706]);
+        t.cliffs = [672, 806, 643, 706];
+        t.imu.accel_g[1] = -0.43;
+        match case {
+            1 => t.cliffs[0] = 170,
+            2 => t.cliffs[3] = 129,
+            3 => c.spin_target_yaw = 0.10,
+            4 => t.imu.accel_g[1] = 0.55,
+            _ => {}
+        }
+        for ms in [800, 900, 1000, 1100, 1200, 1300] {
+            if ms == 900 {
+                t.imu.accel_g[1] = 0.46;
+            } else if ms >= 1000 {
+                t.imu.accel_g[1] = if case == 5 { 0.18 } else { 0.02 };
+            }
+            if case == 6 {
+                t.encoders[1].pos += 4;
+            }
+            if case != 7 || ms <= 1000 {
+                t.timestamp_ms = ms;
+                t.seq += 1;
+            }
+            let a = step(&mut c, ms, &t, &VisionOverlay::default());
+            if case == 0 && ms == 1100 {
+                assert!(a.motors.is_some_and(|(l, r, ..)| l < 0. && r < 0.));
+                break;
+            }
+            assert!(a.stop_motors && a.motors.is_none(), "case {case} at {ms}");
+            if c.stage != DockStage::BackingOntoDock {
+                assert_ne!(case, 0);
+                break;
+            }
+        }
+        assert_eq!(c.stage == DockStage::BackingOntoDock, case == 0);
+    }
 }

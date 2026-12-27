@@ -1399,7 +1399,7 @@ impl DockingController {
                 }
                 let left_stalled = now_ms.saturating_sub(self.rev_l_progress_ms) >= 650;
                 let right_stalled = now_ms.saturating_sub(self.rev_r_progress_ms) >= 650;
-                // Rail deflection: yaw twisted > 15 deg from spin_target_yaw OR chassis rolled > 0.20g up a rail!
+                // A moving lateral acceleration can be a brief impact. Brake even on wood.
                 let rev_yaw_deflect = self.reverse_heading_error(pose.yaw_rad);
                 let roll = telem.imu.accel_g[1].abs();
                 let rail_climb_roll = roll > 0.20;
@@ -1485,9 +1485,17 @@ impl DockingController {
                     return act;
                 }
                 let rocking = ramp && self.roll_brake.is_some_and(|b| now_ms.saturating_sub(b.start_ms) < 200);
+                // At i01/i02 the head IMU briefly reached 0.43–0.46 g while
+                // both treads were still on bright floor. Require all four
+                // reflectance channels and a straight heading for this case.
+                let wood_impact = clear_floor && !continuing_ramp
+                    && telem.cliffs[..2].iter().all(|&r| r > 300)
+                    && rev_yaw_deflect.abs() < 0.08 && roll < 0.50
+                    && !telem.button_pressed && telem.battery_flags & 0x8078 == 0;
+
                 let can_settle = !timed_out && self.partial_since.is_none()
                     && (ramp || (clear_floor && !continuing_ramp))
-                    && (roll < 0.32 || (rocking && roll < 0.55)) && rev_yaw_deflect.abs() < 0.14
+                    && (roll < 0.32 || wood_impact || (rocking && roll < 0.55)) && rev_yaw_deflect.abs() < 0.14
                     && !left_stalled && !right_stalled && !vis.visual_slip
                     && telem.safety_trip == SafetyTrip::None;
                 let mut unresolved_roll = false;
@@ -1533,8 +1541,10 @@ impl DockingController {
                         "snagged left rail (shift right)"
                     } else if ramp_twist {
                         "twisted on ramp"
-                    } else if rail_climb_roll || rev_yaw_deflect.abs() > 0.26 {
-                        "climbed side rail"
+                    } else if rev_yaw_deflect.abs() > 0.26 {
+                        "lost reverse heading"
+                    } else if rail_climb_roll {
+                        "lateral impact or tilt"
                     } else if unresolved_roll {
                         "could not confirm level chassis"
                     } else if rail_snag {
