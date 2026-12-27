@@ -493,7 +493,13 @@ async function test() {
       return;
     }
     if(hideTag) {
-      if(mode==='visual_docking') {
+      // The controller publishes a terminal stage, saves the result and
+      // then leaves visual_docking. Status can land between those writes.
+      if(stage==='dock_tag_not_found') {
+        assert.ok(sawScan && policyChanged);
+        cancelled=true;
+      } else if(mode==='visual_docking') {
+        assert.ok(!cancelled,'Search resumed after a terminal stage');
         assert.ok(['','pre_posture','searching'].includes(stage),'Unexpected stage '+stage);
         if(stage==='searching')sawScan=true;
         if(sawScan && !policyChanged) {
@@ -508,11 +514,13 @@ async function test() {
         assert.equal(d.successes,0);
         assert.equal(d.attempts,1);
         assert.equal(schedule.consecutive_dock_failures,1);
+        assert.equal(stage,'dock_tag_not_found');
+        assert.equal(d.last_result,'dock_tag_not_found');
         if(!rejectedAt) {
-          assert.ok(status.logs.some(l=>l.message.includes('dock_tag_not_found')));
           rejectedAt=Date.now();
           cancelled=true;
         } else if(Date.now()-rejectedAt>4000) {
+          assert.ok(status.logs.some(l=>l.message.includes('dock_tag_not_found')));
           assert.equal(mode,'idle');
           assert.equal(d.active_run_scheduled,false);
           if(weakIr) {
