@@ -37,6 +37,8 @@ if(sensors.length>1)throw Error('Only one --sensor per run');
 const sensor=sensors[0]?.slice('--sensor='.length);
 const stopExit = options.includes('--stop-on-exit');
 const marked = options.includes('--require-tag');
+const brightStart = options.includes('--bright-start');
+if(brightStart && !marked)throw Error('--bright-start needs --require-tag');
 const hideTag = options.includes('--hide-tag');
 const weakIr = options.includes('--weak-ir');
 if(weakIr && !hideTag)throw Error('--weak-ir needs --hide-tag');
@@ -58,8 +60,8 @@ if (!simPath || typeof WebSocket === 'undefined' ||
     options.some(o => !/^--sensor=(full|half|third|quarter)$/.test(o)
       && !o.startsWith('--trace-file=')
       && !/^--block-save=(schedule|map|journal)$/.test(o)
-      && !['--check-trace', '--body-rate', '--two-cycles', '--trace', '--no-stripe', '--power-check', '--short-survey', '--cutoff', '--cancel-recharge', '--interrupt-recharge', '--contact-flicker', '--stop-on-exit', '--field-tray', '--require-tag', '--hide-tag', '--weak-ir'].includes(o))) {
-  throw Error('node scripts/test-dock-cycles.mjs BRAIN SIM [--check-trace [--trace-file=PATH]] [--body-rate] [--two-cycles] [--no-stripe] [--power-check] [--short-survey] [--cutoff [--cancel-recharge|--interrupt-recharge]] [--contact-flicker] [--block-save=schedule|map|journal] [--stop-on-exit] [--field-tray] [--require-tag [--hide-tag [--weak-ir]]] [--sensor=full|half|third|quarter] [--trace]');
+      && !['--bright-start', '--check-trace', '--body-rate', '--two-cycles', '--trace', '--no-stripe', '--power-check', '--short-survey', '--cutoff', '--cancel-recharge', '--interrupt-recharge', '--contact-flicker', '--stop-on-exit', '--field-tray', '--require-tag', '--hide-tag', '--weak-ir'].includes(o))) {
+  throw Error('node scripts/test-dock-cycles.mjs BRAIN SIM [--check-trace [--trace-file=PATH]] [--body-rate] [--two-cycles] [--no-stripe] [--power-check] [--short-survey] [--cutoff [--cancel-recharge|--interrupt-recharge]] [--contact-flicker] [--block-save=schedule|map|journal] [--stop-on-exit] [--field-tray] [--require-tag [--bright-start] [--hide-tag [--weak-ir]]] [--sensor=full|half|third|quarter] [--trace]');
 }
 
 for (const path of [brainPath, simPath]) accessSync(resolve(path), constants.X_OK);
@@ -129,7 +131,7 @@ const t = {
   body_temp_c:33, touch_raw:0, touched:false, button_pressed:false,
   prox:{ambient:40,raw_range_mm:0,sigma_mm:0,signal_rate_mcps:0,spad_count:182},
   imu:{accel_g:[-1,0,0],gyro_dps:[0,0,0]},safety_trip:'none',emotion:'happy',
-  cam_luma:7,flashlight:'off',cliff_gray_mask:0,cliff_mask:0
+  cam_luma:brightStart?21:7,flashlight:'off',cliff_gray_mask:0,cliff_mask:0
 };
 const drives=[];
 let droppedSeq;
@@ -403,6 +405,7 @@ async function test() {
   }
   const shortReturns = new Set();
   let sawScan=false, rejectedAt=0, policyChanged=false;
+  let lastScan=0;
   let fromCutoff=false;
   let stage='',lastState='',lastLog=0;
   for(;;){
@@ -520,6 +523,12 @@ async function test() {
       log('Passed canceled recharge beyond the next launch time');
       return;
     }
+    if(marked && departures>lastScan && mode==='visual_docking'){
+      const target=brightStart?440:300;
+      assert.ok(Math.abs(x-target)<40,'Wrong distance at marker search '+pos());
+      log('Began marked scan near',target,'mm at',pos());
+      lastScan=departures;
+    }
     if(hideTag) {
       // The controller publishes a terminal stage, saves the result and
       // then leaves visual_docking. Status can land between those writes.
@@ -575,6 +584,7 @@ async function test() {
     if(schedule.completed_runs>completed){
       completed=schedule.completed_runs;
       assert.equal(completed,departures);
+      if(marked)assert.equal(lastScan,completed,'Missing initial marked scan');
       if(short)assert.equal(shortReturns.size,completed, 'Each launch should clear the ramp and request home immediately');
       assert.equal(d.successes,completed);assert.equal(d.attempts,completed);
       assert.equal(d.last_result,'docked');assert.equal(d.active_run_scheduled,false);
