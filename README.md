@@ -127,7 +127,7 @@ Served directly over Streamable HTTP at `POST /mcp`, or via stdio proxy with `ve
 | `vector_world` | Natural-language spatial world model summary (pose, rooms, objects, hazards, keyframes) |
 | `vector_flashlight` | Set low-light LCD/LED flashlight policy (`auto`, `visor`, `full_white`, `off`) |
 | `vector_keepout` | List, add, or clear permanent virtual cliff/stair no-go barrier lines |
-| `vector_schedule` | Inspect or configure periodic autonomous mapping patrols and docking stats |
+| `vector_schedule` | Configure mapping patrols, [short surveys and docking tests](docs/short-survey.md) |
 
 ## On-Robot Diagnostic Modes
 

@@ -1,0 +1,29 @@
+# Short surveys and return testing
+
+Start with the schedule disabled. Saving **Short survey** in the cockpit selects the behavior for future scheduled departures. The JSON field is `short_survey` on `/api/schedule` and `vector_schedule`. It defaults to false for an existing schedule. Omitted fields retain their previous value. Enabling a schedule is a separate action and can start motion as soon as the launch conditions are met.
+
+In a short survey the robot records the outbound leg as usual. Once both treads leave the base and the controller verifies clear floor at the end of the guarded rollout, the robot brakes and requests a return. The target is about 440 mm of forward travel. The rollout also has a 5.2 s time limit and can finish earlier at a shorter distance. A blocked departure stops the run. A short survey skips free exploration. **It does not fence in the return path.** Leave space for staging, turning, backing up and a possible retry. Keep the schedule disabled in any unqualified physical environment.
+
+The charger supplies an origin for the map. Both the body and host clocks must advance on fresh powered samples for five seconds before the controller credits a return. The independent test below requires 30 seconds of uninterrupted contact. A successful schedule counter alone does not qualify a field trial.
+
+## Isolated loopback test
+
+Build both release binaries and run the test with Node.js 22 or newer. The test creates a temporary private map and uses only loopback sockets. It launches its own brain process with an isolated configuration. It cannot attach to an existing robot. The two-cycle option takes a little over 20 real minutes, including the production interval between launches.
+
+```sh
+cargo build --release --locked -p vector-brain -p vector-sim
+node scripts/test-dock-cycles.mjs target/release/vector-brain target/release/vector-sim --short-survey --two-cycles --trace
+node scripts/test-dock-cycles.mjs target/release/vector-brain target/release/vector-sim --power-check --trace
+target/release/vector-sim --survey-approach --report /tmp/vector-survey.json
+```
+
+- With `--short-survey` the pack remains above the low threshold throughout the outbound leg. The script requires a distinct short-survey return for each launch.
+- Without that option a synthetic low reading initiates homing. Use `--power-check` to start with a simulated floating supply, a high reading while disconnected, then a below-threshold charging reading. Only a measured adequate charging sample may start the first run. The subsequent drive presents a held high battery voltage together with the low-power flag.
+- `--no-stripe` weakens the visible tray stripe from the beginning. The second leg of `--two-cycles` always has a weak stripe. The house and tag remain available. `--trace` prints state changes and motor requests.
+- The simulator encodes a stamped JPEG for each requested frame. The fixture estimates camera position from the axle, delivers frames late and simulates tread imbalance, range, IMU, reflectance and contact. Timing varies with scheduling and camera delivery. The simulated contact footprint is provisional. The fixture makes no claim about the real battery, motor response, floor or charge rate.
+
+## Stress the approach separately
+
+`--survey-approach` starts off the charger and exercises the navigation controller in the simulator. It does not exercise the schedule. Compare seeds 1700–1719, which have a long reflective stripe, with 1800–1819, which use the same starting poses, a recessed contact bay, reduced traction and a different noise seed. Each set includes ten positions facing away after a rollout and ten closer off-center poses. Both directions of tread imbalance are present.
+
+Record dock counts and terminal reasons for each model separately. Several cases brake as the front sensors reach the lip while one rear sensor still reads a bright stripe. Preserve these cases even when the other tray model performs well. The [paired suite](paired-alcove.md) includes explicit cases for misplaced paper, lost traction, partial voltage and tilt.
