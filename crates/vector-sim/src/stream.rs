@@ -14,10 +14,19 @@ pub struct Camera {
     pub drop_rad: f32,
 }
 
-pub fn encode(rgb: &[u8]) -> Vec<u8> {
+pub fn encode(rgb: &[u8], frame: u32, ms: u64) -> Vec<u8> {
     assert_eq!(rgb.len(), WIDTH * HEIGHT * 3);
     let mut jpeg = Vec::new();
-    Encoder::new(&mut jpeg, 62)
+    let stamp = vector_proto::camera_stamp::CameraStamp {
+        frame_id: frame,
+        sensor_timestamp: ms,
+        acquired_ms: ms,
+    };
+    let mut encoder = Encoder::new(&mut jpeg, 62);
+    encoder
+        .add_app_segment(15, &stamp.encode())
+        .expect("valid frame stamp");
+    encoder
         .encode(rgb, WIDTH as u16, HEIGHT as u16, ColorType::Rgb)
         .expect("valid synthetic sensor frame");
     jpeg
@@ -118,7 +127,7 @@ mod tests {
 
     #[test]
     fn stream_round_trip_and_legacy_isolation() {
-        let image = encode(&vec![7; WIDTH * HEIGHT * 3]);
+        let image = encode(&vec![7; WIDTH * HEIGHT * 3], 1, 100);
         let result = vector_brain::vision::analyze_jpeg(&image, 0.17, &[]).unwrap();
         assert!(result.tags.is_empty() && !result.charger_detected);
         let s = suite();

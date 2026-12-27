@@ -1293,6 +1293,7 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
     let mut approach_losses = 0;
     let mut had_lock = false;
     let mut vis = VisionOverlay::default();
+    let mut camera_history = vision::FrameStacker::default();
     let mut flashlight = FlashlightMode::Off;
     let mut charger_confirm: Option<(f32, u8)> = None;
     let mut slip_detector = vision::VisualSlipDetector::default();
@@ -1794,14 +1795,16 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
             }
             cam_luma = luma;
             let vres = if stream.is_some() {
-                let jpeg = crate::stream::encode(&rgb);
+                let jpeg = crate::stream::encode(&rgb, vis.frame_seq as u32, vis.frame_ms);
                 if let Some(path) = hw.and_then(|h| h.image_dir.as_ref()) {
                     let name = format!("{:06}-{:09}.jpg", vis.frame_seq, vis.frame_ms);
                     std::fs::write(path.join(&name), &jpeg).expect("write synthetic JPEG");
                     println!("JPEG {name} pitch={frame_pitch} delivered={now_ms} luma={luma:.2}");
                 }
-                vision::analyze_jpeg(&jpeg, frame_pitch, &map.charger_keyframes)
-                    .expect("synthetic JPEG should decode")
+                // A stamped sequence, still using one exposure per decision.
+                vision::analyze_jpeg_stacked(
+                    &jpeg, frame_pitch, &map.charger_keyframes, Some(&mut camera_history), false,
+                ).expect("synthetic JPEG should decode")
             } else {
                 vision::analyze_rgb_gray(
                     &rgb, &gray, SIM_W, SIM_H, frame_pitch, &map.charger_keyframes,

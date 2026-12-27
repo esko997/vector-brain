@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 mod contrast;
 mod resample;
 mod tag;
+mod tracking;
 
 /// Row-major white cells, top left first, from the published 10×10
 /// tag36h11 images with both borders removed (IDs 0..=15).
@@ -429,6 +430,7 @@ impl DetectedTag {
 pub struct FrameStacker {
     buf: VecDeque<(Vec<u8>, Vec<u8>)>,
     last_stamp: Option<vector_proto::camera_stamp::CameraStamp>,
+    last_pair: Option<tracking::Corners>,
     depth: usize,
     w: usize,
     h: usize,
@@ -484,6 +486,7 @@ impl FrameStacker {
     pub fn clear(&mut self) {
         self.buf.clear();
         self.last_stamp = None;
+        self.last_pair = None;
         self.depth = 0;
     }
 
@@ -593,6 +596,7 @@ pub fn analyze_jpeg_stacked(
         retry_house(&mut view, &img, &gray, head_pitch_rad);
         return Some(view);
     };
+    let old_stamp = st.last_stamp;
     if !st.begin_exposure(vector_proto::camera_stamp::CameraStamp::from_jpeg(jpeg)) {
         return None;
     }
@@ -601,7 +605,11 @@ pub fn analyze_jpeg_stacked(
     let mut view = analyze_rgb_gray(&rgb, &gray, 320, 240, head_pitch_rad, charger_templates);
     if n == 1 {
         retry_house(&mut view, &img, &gray, head_pitch_rad);
+        if let Some(prior) = st.last_pair.filter(|_| tracking::follows(old_stamp,st.last_stamp)) {
+            tracking::recover(&mut view, &img, &gray, head_pitch_rad, prior);
+        }
     }
+    st.last_pair = tracking::hint(&view);
     for tag in &mut view.tags {
         tag.exposures = n as u8;
     }
