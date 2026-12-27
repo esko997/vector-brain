@@ -13,3 +13,5 @@ Clients can check the battery_reading capability. The /api/status battery object
 | unknown | No usable voltage or robot link. Suppress estimates. |
 
 A non-null warning takes precedence over a numeric estimate. Values in priority order are short, shutdown, overheat, charger_overheat and low. The legacy state can be unknown when present charge is uncertain. Clients talking to an older server should also treat off-dock voltage as a held sample. Neither the percent nor the est_runtime_mins field provides a reliable travel budget.
+
+A full-float indication is an inference for display. It cannot establish pack voltage under motor load. Scheduled departures require a real charging reading and confirmed external power. Disconnected, ambiguous and warning states are ineligible. This leaves manual control and the configured schedule unchanged.

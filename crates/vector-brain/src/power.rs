@@ -60,21 +60,13 @@ pub(crate) fn reading(
     (reading, warning)
 }
 
-/// A weak battery undergoing charge can overlap the voltage range of the
-/// floating rail. Only a positive disconnect indication supports full charge.
+/// A disconnected pack can look full on the dock while offering no
+/// measurement of the power available for a departure under motor load.
+/// Never substitute an assumed full-pack voltage to start unattended motion.
 pub(crate) fn schedule_voltage(t: &TelemetryFrame) -> Option<f32> {
-    if !t.on_charger
-        || !t.battery_volts.is_finite()
-        || motion_inhibited(t)
-        || low_warning(t)
-        || t.battery_flags & CHARGER_OVERHEAT != 0
-    {
-        return None;
-    }
-    if t.battery_flags & DISCONNECTED != 0 {
-        full_float(t).then_some(4.18)
-    } else {
-        Some(t.battery_volts)
+    match reading(t, true) {
+        (BatteryReading::Charging, None) if t.charger_volts > 4.0 => Some(t.battery_volts),
+        _ => None,
     }
 }
 
@@ -101,16 +93,23 @@ mod tests {
     }
 
     #[test]
-    fn only_recognized_full_float_can_raise_the_launch_estimate() {
+    fn only_measured_active_charge_qualifies_for_a_scheduled_launch() {
         let mut t = TelemetryFrame {
             on_charger: true,
             battery_volts: 3.565,
+            charger_volts: 5.0,
             battery_flags: ON_CHARGER | DISCONNECTED,
             ..Default::default()
         };
-        assert_eq!(schedule_voltage(&t), Some(4.18));
+        assert_eq!(reading(&t, true).0, BatteryReading::FullFloat);
+        assert_eq!(schedule_voltage(&t), None);
         t.battery_flags = ON_CHARGER | CHARGING;
         assert_eq!(schedule_voltage(&t), Some(3.565));
+        t.battery_volts = 4.09;
+        assert_eq!(schedule_voltage(&t), Some(4.09));
+        t.charger_volts = 1.6;
+        assert_eq!(schedule_voltage(&t), None);
+        t.charger_volts = 5.0;
         t.battery_flags |= CHARGER_OVERHEAT;
         assert_eq!(schedule_voltage(&t), None);
         t.battery_flags = ON_CHARGER;
