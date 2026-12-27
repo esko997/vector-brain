@@ -385,6 +385,7 @@ pub struct DockingController {
     clearance_count: u8,
     pullout_wait_ms: Option<u64>,
     next_head_ms: u64,
+    last_head_pitch: Option<f32>,
     rev_start_enc: Option<[i32; 2]>,
     roll_brake: Option<(u64, u32, u64)>,
     rev_max_mm: f32,
@@ -434,6 +435,7 @@ impl Default for DockingController {
             clearance_count: 0,
             pullout_wait_ms: None,
             next_head_ms: 0,
+            last_head_pitch: None,
             rev_start_enc: None,
             roll_brake: None,
             rev_max_mm: 270.0,
@@ -586,20 +588,31 @@ impl DockingController {
         match self.stage {
             DockStage::PrePosture => {
                 let head_err = 0.20 - head_pitch_rad;
-                let adjust = head_err.abs() > 0.15 && now_ms >= self.next_head_ms
-                    && now_ms.saturating_sub(self.stage_since_ms) < 1600;
+                let age = now_ms.saturating_sub(self.stage_since_ms);
+                let at_target = head_err.abs() <= 0.12;
+                let settled = now_ms >= self.next_head_ms;
                 act.face = Some((Emotion::Docking, Some("LEVELING".to_string()), (0.0, 0.0)));
-                if adjust {
-                    let ttl = if head_err.abs() > 0.21 { 65 } else { 50 };
-                    self.next_head_ms = now_ms + 620;
-                    act.motors = Some((0.,0.,-0.70,0.48*head_err.signum(),ttl));
+                if !at_target && settled && age < 4600 && head_err.is_finite() {
+                    // A second short observation distinguishes slow heads from
+                    // fast ones. Never increase the pulse against a stuck head.
+                    let slow = self.last_head_pitch.is_some_and(|prev| {
+                        let delta = (head_pitch_rad - prev) * head_err.signum();
+                        (0.015..0.095).contains(&delta)
+                    });
+                    let (ttl, wait) = if slow && head_err.abs() > 0.17 {
+                        (90, 400)
+                    } else if head_err.abs() > 0.21 {
+                        (65, 650)
+                    } else {
+                        (50, 650)
+                    };
+                    self.last_head_pitch = Some(head_pitch_rad);
+                    self.next_head_ms = now_ms + wait;
+                    act.motors = Some((0.0, 0.0, -0.70, 0.48 * head_err.signum(), ttl));
                 } else {
-                    act.motors = Some((0.,0.,-0.70,0.,220));
+                    act.motors = Some((0.0, 0.0, -0.70, 0.0, 220));
                 }
-                if now_ms >= self.next_head_ms && ((head_err.abs() <= 0.15
-                    && now_ms.saturating_sub(self.stage_since_ms) >= 450)
-                    || now_ms.saturating_sub(self.stage_since_ms) >= 1700)
-                {
+                if settled && ((at_target && age >= 450) || age >= 4600) {
                     let bear = (charger_pose.y_mm - pose.y_mm).atan2(charger_pose.x_mm - pose.x_mm);
                     let err = normalize_angle(bear - pose.yaw_rad);
                     self.search_dir = if err.abs() > 0.12 { err.signum() } else { 1.0 };

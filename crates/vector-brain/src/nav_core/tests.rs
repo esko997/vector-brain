@@ -716,3 +716,41 @@ fn independent_stripe_corrects_subpixel_pose_only_for_matching_geometry() {
     v.tray.as_mut().unwrap().normal_yaw_rad = 0.21;
     assert!(tray_pose(&v).is_none());
 }
+
+#[test]
+fn stationary_head_leveling_adapts_before_search_with_no_pulses_while_driving() {
+    for speed in [1.4_f32, 8.2, 0.0] {
+        let mut controller = DockingController::default();
+        let mut map = SpatialMap::default();
+        let mut pitch = -0.35;
+        let mut filtered = pitch;
+        let mut found_at = None;
+        let mut pulses = 0;
+        for ms in (0..=6000).step_by(100) {
+            filtered = 0.8 * filtered + 0.2 * pitch;
+            let act = controller.step(
+                ms, &TelemetryFrame::default(), &VisionOverlay::default(),
+                true, filtered, None, &mut map,
+            );
+            if controller.stage == DockStage::Searching {
+                found_at.get_or_insert(ms);
+            }
+            if let Some((l, r, _, h, ttl)) = act.motors {
+                if h != 0.0 {
+                    assert_eq!((l, r), (0.0, 0.0));
+                    assert!(found_at.is_none());
+                    assert!(ttl <= if speed == 1.4 { 90 } else { 65 });
+                    pulses += 1;
+                    pitch += h * speed * ttl as f32 / 1000.0;
+                }
+            }
+        }
+        assert!(found_at.is_some_and(|ms| ms <= 5300));
+        if speed != 0.0 {
+            assert!((pitch - 0.2).abs() < 0.15, "speed {speed}, pitch {pitch}");
+        }
+        if speed == 8.2 {
+            assert_eq!(pulses, 2);
+        }
+    }
+}
