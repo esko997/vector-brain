@@ -100,6 +100,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn varied_grid_breaks_bias_correlation() {
+        let all = varied();
+        assert_eq!(all.len(), 72);
+        for chunk in all.chunks(24) {
+            let mut directions = [false; 4];
+            for (_, c) in chunk {
+                let side = usize::from(c.left_wheel_scale > c.right_wheel_scale);
+                let bias = usize::from(c.gyro_bias_dps > 0.);
+                directions[side + 2 * bias] = true;
+                assert!((280.0..=462.).contains(&c.start_x_mm));
+                assert!(c.start_y_mm.abs() <= 32.);
+            }
+            assert!(directions.iter().all(|v| *v));
+        }
+    }
+
+    #[test]
     fn stream_round_trip_and_legacy_isolation() {
         let image = encode(&vec![7; WIDTH * HEIGHT * 3]);
         let result = vector_brain::vision::analyze_jpeg(&image, 0.17, &[]).unwrap();

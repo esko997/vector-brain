@@ -125,9 +125,15 @@ mod tests {
     // Project exact parallel edges. The upper square is both recessed
     // and shifted sideways. Its absolute centre must not steer the turn.
     fn view(phi: f32, pitch: f32) -> (VisionOverlay, ChargerPose3D) {
+        rotated(phi, pitch, 0.)
+    }
+
+    fn rotated(phi: f32, pitch: f32, tilt: f32) -> (VisionOverlay, ChargerPose3D) {
         let (s, c) = pitch.sin_cos();
-        let square = |x0: f32, y0: f32, z0: f32, half: f32| {
+        let square = |x0: f32, y0: f32, z0: f32, half: f32, rotation: f32| {
             [(-half, -half), (half, -half), (half, half), (-half, half)].map(|(u, v)| {
+                let (sr, cr) = rotation.sin_cos();
+                let (u, v) = (cr * u - sr * v, sr * u + cr * v);
                 let x = x0 + u * phi.cos();
                 let z = z0 + u * phi.sin();
                 let y = y0 + v;
@@ -142,7 +148,7 @@ mod tests {
             forward_mm: 210.,
             tz_mm: 210.,
             dist_mm: 210.,
-            corners_px: square(0., -15., 210., 26.).map(|(u, v)| (320. * u, 240. * v)),
+            corners_px: square(0., -15., 210., 26., 0.).map(|(u, v)| (320. * u, 240. * v)),
             ..Default::default()
         };
         let tag = DetectedTagUi {
@@ -151,7 +157,7 @@ mod tests {
             contrast_recovered: false,
             exposures: 1,
             paired: true,
-            quad: Some(square(7., -78., 225., 24.)),
+            quad: Some(square(7., -78., 225., 24., tilt)),
             cx_norm: 0.,
             cy_norm: 0.,
             dist_mm: 225.,
@@ -178,6 +184,31 @@ mod tests {
                 assert!((estimate(&v, p, pitch).unwrap() - phi).abs() < 1e-5);
             }
         }
+    }
+
+    #[test]
+    fn small_sheet_roll_keeps_the_yaw_sign_and_large_roll_disables_refinement() {
+        for phi in [-0.08, 0.08] {
+            for rotation in [-0.025, 0.025] {
+                let (v, p) = rotated(phi, 0.09, rotation);
+                let measured = estimate(&v, p, 0.09).unwrap();
+                assert!((measured - phi).abs() < 0.025);
+            }
+            let (v, p) = rotated(phi, 0.09, 0.09);
+            assert_eq!(estimate(&v, p, 0.09), None);
+        }
+    }
+
+    #[test]
+    fn absent_frame_pitch_preserves_the_original_direction() {
+        let (mut v, p) = view(0.05, 0.1);
+        let mut history = StandoffViews::default();
+        assert!(history.accept(&v, p, Maneuver::PairedTurn).is_none());
+        v.frame_seq += 1;
+        v.frame_ms += 200;
+        v.frame_pitch_rad = None;
+        let fixed = history.accept(&v, p, Maneuver::PairedTurn).unwrap();
+        assert_eq!(fixed.normal_yaw_rad, p.normal_yaw_rad);
     }
 
     #[test]
