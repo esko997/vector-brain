@@ -130,7 +130,8 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
     let mut sweep_anchor_yaw = 0.0f32;
     let mut corridor_yaw: Option<f32> = None;
     let mut next_sweep_at = Instant::now() + Duration::from_secs(14);
-    let mut last_hazard_trip_at = Instant::now() - Duration::from_secs(10);
+    let trip_clock = Instant::now();
+    let mut trips = crate::map::TripRecorder::default();
     let mut departure: Option<(Instant, departure::Departure)> = None;
     let mut exploring = false;
     let mut active_flashlight = FlashlightMode::Off;
@@ -389,45 +390,14 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
             vis.charger_source = "none".to_string();
         }
 
-        // 2. Automatically stamp permanent Hazard Keep-Out Zones (and virtual cliff barriers on confirmed 2-sensor edges!)
-        if matches!(telem.safety_trip, SafetyTrip::Cliff | SafetyTrip::Stall)
-            && !telem.on_charger
-            && last_hazard_trip_at.elapsed() >= Duration::from_secs(2)
-        {
-            last_hazard_trip_at = Instant::now();
-            if telem.safety_trip == SafetyTrip::Cliff {
-                let both_front = (telem.cliff_mask & 0b0011) == 0b0011;
+        // 2. Learn contact hazards before computing the next route.
+        if matches!(telem.safety_trip, SafetyTrip::Cliff | SafetyTrip::Stall) && !telem.on_charger {
+            let message = {
                 let mut map = state.map.write().await;
-                map.record_hazard("cliff", 65.0, 145.0, now_ms());
-                if both_front {
-                    if let Some(line) = map.stamp_cliff_barrier_ahead(70.0, 130.0) {
-                        drop(map);
-                        state
-                            .log(
-                                "map",
-                                format!(
-                                    "Confirmed multi-sensor cliff edge -> stamped virtual barrier #{}",
-                                    line.id
-                                ),
-                            )
-                            .await;
-                    } else {
-                        drop(map);
-                    }
-                } else {
-                    drop(map);
-                    state.log("map", "Learned cliff hazard keep-out zone on map").await;
-                }
-            } else {
-                let stamped = {
-                    let mut map = state.map.write().await;
-                    // Stamp on the side of travel (reversing in BackAway / BackingOntoDock)
-                    let side = map.travel_sign();
-                    map.record_hazard("stall", 55.0 * side, 130.0, now_ms())
-                };
-                if stamped {
-                    state.log("map", "Learned stall hazard keep-out zone on map").await;
-                }
+                trips.observe(&mut map, &telem, trip_clock.elapsed().as_millis() as u64, now_ms())
+            };
+            if let Some(line) = message {
+                state.log("map", line).await;
             }
         }
 

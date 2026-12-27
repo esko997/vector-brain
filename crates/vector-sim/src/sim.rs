@@ -1273,6 +1273,7 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
 
     let mut waypoints: VecDeque<(f32, f32)> = VecDeque::new();
     let mut homing = HomingController::default();
+    let mut trips = vector_brain::map::TripRecorder::default();
     let mut docking = DockingController::default();
     let mut mode = if cfg.direct_dock { AutonomyMode::VisualDocking } else { AutonomyMode::ReturningHome };
     let mut initial_search_ms = 0;
@@ -2383,6 +2384,7 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
 
         // 3. Feed telemetry into the REAL `SpatialMap` + `HomingController` / `DockingController`!
         map.update_from_telemetry(&telem);
+        trips.observe(&mut map, &telem, now_ms, now_ms);
 
         let ctrl_head_pitch = if hw.is_some_and(|h| h.imu_follows_head_pitch) {
             // Mirror `autonomy.rs` low-passed BMI160 gravity pitch estimate.

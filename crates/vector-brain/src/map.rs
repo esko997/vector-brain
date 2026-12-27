@@ -264,6 +264,43 @@ impl Default for SpatialMap {
     }
 }
 
+/// Shared by the live loop and the simulator. Use a monotonic clock
+/// for repeat suppression and the map's own clock for expiration.
+#[derive(Default)]
+pub struct TripRecorder {
+    last: Option<u64>,
+}
+
+impl TripRecorder {
+    pub fn observe(
+        &mut self,
+        map: &mut SpatialMap,
+        t: &TelemetryFrame,
+        elapsed_ms: u64,
+        map_ms: u64,
+    ) -> Option<String> {
+        if t.on_charger
+            || !matches!(t.safety_trip, SafetyTrip::Cliff | SafetyTrip::Stall)
+            || self.last.is_some_and(|at| elapsed_ms.saturating_sub(at) < 2000)
+        {
+            return None;
+        }
+        self.last = Some(elapsed_ms);
+        if t.safety_trip == SafetyTrip::Cliff {
+            let stamped = map.record_hazard("cliff", 65., 145., map_ms);
+            if t.cliff_mask & 0b0011 == 0b0011 {
+                return map.stamp_cliff_barrier_ahead(70., 130.).map(|line| {
+                    format!("Confirmed multi-sensor cliff edge -> stamped virtual barrier #{}", line.id)
+                });
+            }
+            return stamped.then(|| "Learned cliff hazard keep-out zone on map".into());
+        }
+        // Stamp behind a reversing robot, in front of a moving one.
+        map.record_hazard("stall", 55. * map.travel_sign(), 130., map_ms)
+            .then(|| "Learned stall hazard keep-out zone on map".into())
+    }
+}
+
 /// Exploration policy phase automatically chosen by the frontier planner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExplorePhase {
@@ -2186,6 +2223,32 @@ mod tests {
         if let Some((nx, ny)) = next {
             assert!(((nx - fx).powi(2) + (ny - fy).powi(2)).sqrt() >= FRONTIER_BLACKLIST_RADIUS_MM);
         }
+    }
+
+    #[test]
+    fn safety_trips_use_the_same_clocks_and_direction_in_simulation_and_on_the_body() {
+        let mut map = SpatialMap::default();
+        let mut trips = TripRecorder::default();
+        let mut t = TelemetryFrame {
+            on_charger: true, safety_trip: SafetyTrip::Stall, ..Default::default()
+        };
+        map.pose.x_mm = 1500.;
+        map.last_motion_sign = -1.;
+        let clock = 1_000_000;
+        assert!(trips.observe(&mut map, &t, 0, clock).is_none());
+        t.on_charger = false;
+        assert!(trips.observe(&mut map, &t, 0, clock).is_some());
+        assert!(trips.observe(&mut map, &t, 1999, clock + 3500).is_none());
+        assert_eq!(map.hazards.len(), 1);
+        assert_eq!(map.hazards[0].x_mm, 1445.);
+        assert_eq!(map.hazards[0].hits, 1);
+        assert_eq!(map.hazards[0].last_seen_ms, clock);
+        t.safety_trip = SafetyTrip::Cliff;
+        t.cliff_mask = 0b11;
+        assert!(trips.observe(&mut map, &t, 2000, clock + 4000).is_some());
+        assert_eq!(map.hazards.len(), 2);
+        assert_eq!(map.hazards[1].x_mm, 1565.);
+        assert_eq!(map.keepout_lines.len(), 1);
     }
 
     #[test]
