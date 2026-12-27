@@ -318,3 +318,28 @@ async fn rail_contact_invalidates_position_and_only_the_immediate_pullout_shares
     assert!(!l.data.history.events[2].located);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[tokio::test]
+async fn grid_and_replay_share_the_anchor_and_the_first_packet_after_a_gap_is_excluded() {
+    let dir = scratch();
+    let j = Journal::open(&dir, 7);
+    let p = Pose2D::default();
+    let mut t = reading(100, 0);
+    assert_eq!(j.survey_epoch(&t).await, None);
+    t.on_charger = true;
+    t.charger_volts = 5.;
+    j.observe(7, p, &t).await;
+    j.live.write().await.tracking.powered_since = Some(Instant::now() - Duration::from_secs(3));
+    t.seq += 1;
+    t.timestamp_ms += 100;
+    j.observe(7, p, &t).await;
+    let mut fresh = reading(300, 10);
+    assert_eq!(j.survey_epoch(&fresh).await, Some(7));
+    assert_eq!(j.survey_epoch(&reading(1000, 10)).await, None);
+    fresh.cliff_gray_mask = 1;
+    assert_eq!(j.survey_epoch(&fresh).await, None);
+    fresh.cliff_gray_mask = 0;
+    j.event("rail_contact", "rail").await;
+    assert_eq!(j.survey_epoch(&fresh).await, None);
+    std::fs::remove_dir_all(dir).unwrap();
+}

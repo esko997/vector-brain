@@ -198,9 +198,11 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                     let mut reloc_kf = None;
                     let mut reloc_score = 0.0f32;
                     let picked_up = telem.safety_trip == SafetyTrip::PickedUp;
+                    let trusted = state.journal.survey_epoch(&telem).await;
 
                     {
                         let mut map = state.map.write().await;
+                        let survey = trusted == Some(map.epoch) && !map.on_dock_slope(&telem);
                         // Optional AprilTag relocalization if any tags happen to be visible
                         if !picked_up {
                             for t in &vres.tags {
@@ -210,7 +212,7 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                         // Dark-room vision guard: below cam_luma < 14 (pitch dark without flashlight),
                         // skip noisy monocular floor projection & visual keyframes and trust active IR ToF + IMU!
                         let vision_usable = telem.cam_luma >= 14.0 || telem.flashlight != FlashlightMode::Off;
-                        if vision_usable && !telem.on_charger && !picked_up {
+                        if survey && vision_usable && !telem.on_charger && !picked_up {
                             map.project_vision_obstacles(&vres.obstacle_rays_mm);
                         }
                         // Tag-free visual keyframe place recognition & memory recording.
@@ -219,11 +221,11 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                         // or mid-reverse! During docking, pure BMI160 gyro + 3D charger PnP wins.
                         let in_visual_docking = matches!(*state.mode.read().await,
                             AutonomyMode::VisualDocking | AutonomyMode::FollowingRoute);
-                        let allow_record = vision_usable
+                        let allow_record = survey && vision_usable
                             && !in_visual_docking
                             && !telem.on_charger
                             && telem.safety_trip == SafetyTrip::None;
-                        if vision_usable && !picked_up && !in_visual_docking {
+                        if survey && vision_usable && !picked_up && !in_visual_docking {
                             if let Some((kf_id, score)) = map.process_visual_keyframe(
                                 &vres.fingerprint,
                                 telem.prox.filtered_range_mm().unwrap_or(0),

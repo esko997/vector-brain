@@ -416,8 +416,29 @@ impl SpatialMap {
     }
 
     pub fn update_from_telemetry(&mut self, t: &TelemetryFrame) {
+        self.integrate_telemetry(t, true);
+    }
+
+    /// Both range and camera can look down at the floor while the front
+    /// treads cross the ramp. Do not project hits OR free rays from here.
+    /// Motor safety still sees every unmodified proximity sample.
+    pub(crate) fn on_dock_slope(&self, t: &TelemetryFrame) -> bool {
+        if t.on_charger {
+            return true;
+        }
+        let dock = self.charger_pose;
+        let dx = self.pose.x_mm - dock.x_mm;
+        let dy = self.pose.y_mm - dock.y_mm;
+        let (s, c) = dock.yaw_rad.sin_cos();
+        (-110.0..=150.0).contains(&(dx * c + dy * s))
+            && (dy * c - dx * s).abs() < 100.
+            && normalize_angle(self.pose.yaw_rad - dock.yaw_rad).abs() < 0.50
+            && t.cliffs[2..].iter().any(|&v| (1..=300).contains(&v))
+    }
+
+    pub(crate) fn integrate_telemetry(&mut self, t: &TelemetryFrame, anchored: bool) {
         let l_enc = t.encoders[0].pos;
-        let r_enc = -t.encoders[1].pos; // MOTOR_RIGHT is inverted in Anki HAL
+        let r_enc = t.encoders[1].pos.wrapping_neg(); // MOTOR_RIGHT is inverted in Anki HAL
 
         // Held in the air: wheels spin free and the ToF sees the room from an arbitrary pose.
         let picked_up = t.safety_trip == SafetyTrip::PickedUp;
@@ -434,8 +455,8 @@ impl SpatialMap {
 
         if let (Some(prev_enc), Some(prev_ts)) = (self.last_enc, self.last_ts_ms) {
             let dt = ((t.timestamp_ms.saturating_sub(prev_ts)) as f32 / 1000.0).clamp(0.0, 0.25);
-            let dl = (l_enc - prev_enc[0]) as f32 * WHEEL_MM_PER_TICK;
-            let dr = (r_enc - prev_enc[1]) as f32 * WHEEL_MM_PER_TICK;
+            let dl = l_enc.wrapping_sub(prev_enc[0]) as f32 * WHEEL_MM_PER_TICK;
+            let dr = r_enc.wrapping_sub(prev_enc[1]) as f32 * WHEEL_MM_PER_TICK;
 
             if dr.abs() < 120.0 && dl.abs() < 120.0 {
                 // While picked up ignore the encoders entirely (gyro heading only).
@@ -483,12 +504,13 @@ impl SpatialMap {
         self.last_enc = Some([l_enc, r_enc]);
         self.last_ts_ms = Some(t.timestamp_ms);
 
-        // Do not carve the map from mid-air.
-        if picked_up {
+        // Preserve relative odometry for docking without writing a trail,
+        // clearing walls or creating obstacles from unlocated motion.
+        if picked_up || !anchored {
             return;
         }
 
-        // Mark Vector's physical footprint (3x3 cells = 120x120mm) as proven free floor!
+        // Update the existing 3x3 footprint only for located motion.
         if let Some((rx, ry)) = Self::world_to_cell(self.pose.x_mm, self.pose.y_mm) {
             self.adjust_cell(rx, ry, -10);
             for dy in -1isize..=1 {
@@ -523,7 +545,10 @@ impl SpatialMap {
             }
         }
 
-        // Raycast metric ToF laser sensor (high weight: laser ground truth).
+        if self.on_dock_slope(t) {
+            return;
+        }
+        // Raycast the metric ToF sensor away from the ramp.
         // Use filtered_range_mm() so lowered lift-bar crosstalk (~36mm @ 1.6 MCPS in open space)
         // never paints phantom walls in front of Vector's nose!
         if let Some(r_mm) = t.prox.filtered_range_mm() {
@@ -2201,6 +2226,57 @@ mod tests {
         assert_eq!(map.hazards[0].kind, "cliff");
         assert_eq!(map.prune_expired_hazards(now + CLIFF_HAZARD_TTL_MS + 1), 1);
         assert!(map.hazards.is_empty());
+    }
+
+    #[test]
+    fn ramp_sightline_is_neither_a_wall_nor_a_free_corridor() {
+        let mut m = SpatialMap::default();
+        let mut t = TelemetryFrame { cliffs: [644, 801, 233, 92], ..Default::default() };
+        t.prox.raw_range_mm = 97;
+        t.prox.signal_rate_mcps = 5700;
+        let cell = |x| {
+            let (col, row) = SpatialMap::world_to_cell(x, 0.).unwrap();
+            row * GRID_W + col
+        };
+        let index = cell(110.);
+        m.grid[index] = 12;
+        for i in 1..=10 {
+            t.timestamp_ms = i * 50;
+            m.integrate_telemetry(&t, true);
+        }
+        assert_eq!(m.grid[index], 12);
+        assert_eq!(t.prox.filtered_range_mm(), Some(97));
+        t.prox.signal_rate_mcps = 1300;
+        m.integrate_telemetry(&t, true);
+        assert_eq!(m.grid[index], 12);
+        assert_eq!(m.grid[cell(220.)], 0);
+
+        // The same measurement away from the ramp still marks a hit.
+        m.pose.x_mm = 330.;
+        t.prox.signal_rate_mcps = 5700;
+        m.integrate_telemetry(&t, true);
+        assert!(m.grid[cell(440.)] > 0);
+        // An actual crossing updates footprint evidence normally.
+        m.pose.x_mm = 110.;
+        m.integrate_telemetry(&t, true);
+        assert!(m.grid[index] < 12);
+    }
+
+    #[test]
+    fn after_a_snag_track_motion_without_writing_the_floor_or_breadcrumbs() {
+        let mut m = SpatialMap::default();
+        let mut t = TelemetryFrame::default();
+        t.prox.raw_range_mm = 210;
+        t.prox.signal_rate_mcps = 5600;
+        for i in 1..=20 {
+            t.timestamp_ms = i * 100;
+            t.encoders[0].pos += 90;
+            t.encoders[1].pos -= 90;
+            m.integrate_telemetry(&t, false);
+        }
+        assert!(m.pose.x_mm > 200.);
+        assert!(m.breadcrumbs.is_empty());
+        assert!(m.grid.iter().all(|v| *v == 0));
     }
 
     #[test]

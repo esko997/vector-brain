@@ -709,9 +709,11 @@ async fn handle_body_event(state: &Arc<BrainState>, ev: BodyEvent) {
             if t.button_pressed {
                 state.route_button(false).await;
             }
+            let trusted = state.journal.survey_epoch(&t).await;
             let (epoch, pose) = {
                 let mut map = state.map.write().await;
-                map.update_from_telemetry(&t);
+                let anchored = Some(map.epoch) == trusted;
+                map.integrate_telemetry(&t, anchored);
                 (map.epoch, map.pose)
             };
             state.journal.observe(epoch, pose, &t).await;

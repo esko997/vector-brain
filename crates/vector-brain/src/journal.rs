@@ -297,6 +297,21 @@ impl Journal {
         Ok(out)
     }
 
+    // Gate occupancy and visual projection with the same position confidence
+    // as the trail. A new time gap must be caught before the first bad ray.
+    pub(crate) async fn survey_epoch(&self, t: &TelemetryFrame) -> Option<u32> {
+        let live = self.live.read().await;
+        let tr = &live.tracking;
+        let (at, _, prev) = tr.last?;
+        (tr.anchored
+            && at.elapsed() <= Duration::from_millis(750)
+            && t.timestamp_ms.checked_sub(prev)? <= 750
+            && t.safety_trip == SafetyTrip::None
+            && t.cliff_mask == 0
+            && t.cliff_gray_mask == 0)
+            .then_some(live.data.epoch)
+    }
+
     pub(crate) async fn observe(&self, epoch: u32, pose: Pose2D, t: &TelemetryFrame) {
         let mut live = self.live.write().await;
         if live.data.epoch != epoch {
@@ -313,7 +328,10 @@ impl Journal {
             if time == t.timestamp_ms && seq == t.seq {
                 return;
             }
-            if time > t.timestamp_ms || rec.elapsed() > Duration::from_millis(750) {
+            if time > t.timestamp_ms
+                || t.timestamp_ms - time > 750
+                || rec.elapsed() > Duration::from_millis(750)
+            {
                 *tracking = Tracking::default()
             }
         }
