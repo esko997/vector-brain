@@ -79,6 +79,7 @@ async fn stop_with_report(state: &Arc<BrainState>, kind: &str, msg: String, capt
 /// and SIDE2 attention loop @ 10 Hz.
 pub async fn run_autonomy_loop(state: Arc<BrainState>) {
     let mut stable_power = crate::dock_evidence::ContactDwell::default();
+    let mut last_dock_fix: Option<Instant> = None;
     let mut last_jpeg_seq = 0u64;
     let mut last_vlm = Instant::now() - Duration::from_secs(60);
     let mut last_attention_poll = Instant::now();
@@ -154,6 +155,7 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
 
         let connected = state.robot.read().await.connected;
         if !connected {
+            last_dock_fix = None;
             last_stack_enc = None;
             last_telem_at = Instant::now();
             continue;
@@ -172,6 +174,7 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
             }
         }
         if last_telem_at.elapsed() > TELEMETRY_STALE {
+            last_dock_fix = None;
             last_stack_enc = None;
             state.stop_active_route("Stale telemetry").await;
             if !telem_stale {
@@ -204,10 +207,18 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                     let mut reloc_score = 0.0f32;
                     let picked_up = telem.safety_trip == SafetyTrip::PickedUp;
                     let trusted = state.journal.survey_epoch(&telem).await;
-
+                    let points_away;
                     {
                         let mut map = state.map.write().await;
                         let survey = trusted == Some(map.epoch) && !map.on_dock_slope(&telem);
+                        // Only veto a gross direction contradiction just after
+                        // verified departure. Never authorize a turn from odometry.
+                        points_away = survey && vres.charger_detected
+                            && vres.charger_source != "apriltag"
+                            && last_dock_fix.is_some_and(|t| t.elapsed() <= Duration::from_secs(30))
+                            && crate::dock_evidence::faces_away(
+                                map.pose, map.charger_pose, vres.charger_cx_norm,
+                            );
                         // Optional AprilTag relocalization if any tags happen to be visible
                         if !picked_up {
                             for t in &vres.tags {
@@ -265,7 +276,7 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                         telem.cam_luma < 8.0
                             && !(telem.flashlight == FlashlightMode::FullWhite && telem.cam_luma >= 1.5)
                     };
-                    let eligible = vres.charger_detected && !dark_noisy
+                    let eligible = vres.charger_detected && !dark_noisy && !points_away
                         && (!docking.requires_tag() || vres.charger_source == "apriltag");
                     let confirmed_charger = if !eligible {
                         charger_confirm = None;
@@ -599,6 +610,7 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
             || (telem.battery_volts > 2.5 && telem.battery_volts <= effective_low_batt_v));
         let power_verified = stable_power.update(now_ms(), &telem);
         if power_verified {
+            last_dock_fix = Some(Instant::now());
             home_fail_count = 0;
             quiet_return_pending = false;
             home_ok_since = None;

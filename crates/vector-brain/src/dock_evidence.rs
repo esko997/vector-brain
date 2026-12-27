@@ -257,3 +257,42 @@ pub fn tray_pose(v: &VisionOverlay) -> Option<ChargerPose3D> {
         ..p
     })
 }
+
+/// A crop can look like the dock when the whole camera is pointing into
+/// the room. Allow up to 120 degrees of combined yaw drift, lateral error
+/// and motion during frame delivery. Outside a short departure, the caller
+/// leaves visual search independent of the map.
+pub(crate) fn faces_away(robot: crate::map::Pose2D, base: crate::map::Pose2D, cx: f32) -> bool {
+    let (s, c) = robot.yaw_rad.sin_cos();
+    let (bs, bc) = base.yaw_rad.sin_cos();
+    let dx = base.x_mm - 48. * bc - robot.x_mm - LENS_AHEAD_MM * c;
+    let dy = base.y_mm - 48. * bs - robot.y_mm - LENS_AHEAD_MM * s;
+    let d = dx.hypot(dy);
+    let offset = (cx * (crate::charger_pose::POSE_HFOV_RAD * 0.5).tan()).atan();
+    let (rs, rc) = (robot.yaw_rad - offset).sin_cos();
+    (175.0..=720.0).contains(&d) && dx * rc + dy * rs < -0.5 * d
+}
+
+#[cfg(test)]
+#[test]
+fn reject_room_side_crop_only_within_the_short_approach_distance() {
+    use crate::map::Pose2D;
+    use std::f32::consts::PI;
+    for h in [0., 1.23, -2.9] {
+        let base = Pose2D {
+            x_mm: 30.,
+            y_mm: 80.,
+            yaw_rad: h,
+        };
+        let stance = |d: f32, a: f32| Pose2D {
+            x_mm: base.x_mm + d * h.cos(),
+            y_mm: base.y_mm + d * h.sin(),
+            yaw_rad: h + a,
+        };
+        assert!(faces_away(stance(454., -0.47), base, -0.76));
+        assert!(!faces_away(stance(454., PI), base, -0.76));
+        assert!(!faces_away(stance(454., PI / 2.), base, 0.));
+        assert!(!faces_away(stance(1200., 0.), base, 0.));
+        assert!(!faces_away(stance(42., 0.), base, 0.));
+    }
+}
