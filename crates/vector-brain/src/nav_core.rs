@@ -632,7 +632,15 @@ impl DockingController {
 
     pub fn dim_retry(&self, now_ms: u64) -> crate::vision::DimRetry {
         use crate::vision::DimRetry;
-        if self.printed_id_required && self.stage == DockStage::Searching {
+        // A faint print can disappear as soon as a sweep finishes.
+        // Permit the same read after braking at long range. Keep it out
+        // of every close-range, clearance and recovery decision.
+        let far = self.stage == DockStage::Approaching
+            && self.tagged && self.last_seen_dist >= 290.
+            && self.waiting_for_plate.is_none() && self.rejected_since.is_none()
+            && self.clearance_start.is_none() && self.retries == 0
+            && now_ms >= self.observe_after_ms;
+        if self.printed_id_required && (self.stage == DockStage::Searching || far) {
             DimRetry::FindPrint
         } else if self.check_dim_plate(now_ms) {
             DimRetry::CheckPlate

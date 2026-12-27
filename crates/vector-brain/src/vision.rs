@@ -421,14 +421,13 @@ impl DetectedTag {
     }
 }
 
-/// Stationary Multi-Frame Burst Stacker ("Night Sight"):
-/// Averages up to 4 consecutive 320x240 frames while Vector is stationary (wheels stopped,
-/// gyro quiet, head still) to cut random dark-room CMOS ISO read noise by up to 2x with zero
-/// motion ghosting. Clears immediately whenever Vector moves.
+/// Up to four stationary, downsampled views. A marked search can
+/// additionally keep one undecoded native image for a second look.
 #[derive(Debug, Default)]
 pub struct FrameStacker {
     buf: VecDeque<(Vec<u8>, Vec<u8>)>,
     last_stamp: Option<vector_proto::camera_stamp::CameraStamp>,
+    print_frame: Option<resample::PrintFrame>,
     depth: usize,
     w: usize,
     h: usize,
@@ -484,6 +483,7 @@ impl FrameStacker {
     pub fn clear(&mut self) {
         self.buf.clear();
         self.last_stamp = None;
+        self.print_frame = None;
         self.depth = 0;
     }
 
@@ -614,7 +614,7 @@ pub fn analyze_docking_jpeg(
     let Some(st) = stacker else {
         let mut view = analyze_rgb_gray(&rgb, &gray, 320, 240, head_pitch_rad, charger_templates);
         retry_house(&mut view, &img, &gray, head_pitch_rad, retry == DimRetry::CheckPlate);
-        retry_print(&mut view, &img, head_pitch_rad, retry);
+        retry_print(&mut view, &img, head_pitch_rad, retry, None);
         return Some(view);
     };
     if !st.begin_exposure(vector_proto::camera_stamp::CameraStamp::from_jpeg(jpeg)) {
@@ -631,7 +631,7 @@ pub fn analyze_docking_jpeg(
     }
     // A stack may have been too blurry. Read the latest exposure alone
     // for a search cue. No pose or tray pixels from a different view.
-    retry_print(&mut view, &img, head_pitch_rad, retry);
+    retry_print(&mut view, &img, head_pitch_rad, retry, Some(st));
     // A rolling average may not present the same cells or the
     // same backplate as evidence for two independent observations.
     if view.charger_detected {
@@ -640,11 +640,32 @@ pub fn analyze_docking_jpeg(
     Some(view)
 }
 
-fn retry_print(view: &mut VisionResult, img: &DynamicImage, pitch: f32, retry: DimRetry) {
-    if retry != DimRetry::FindPrint || !view.tags.is_empty() {
+fn retry_print(
+    view: &mut VisionResult,
+    img: &DynamicImage,
+    pitch: f32,
+    retry: DimRetry,
+    mut stack: Option<&mut FrameStacker>,
+) {
+    // Even a skipped check breaks the pair. Never reuse the inputs of
+    // a successful read as evidence for the next observation.
+    let previous = stack.as_mut().and_then(|s| s.print_frame.take());
+    if retry != DimRetry::FindPrint || !view.tags.is_empty() || (img.width(), img.height()) != (400, 300) {
         return;
     }
-    let Some(t) = resample::small_print(img, pitch) else { return; };
+    let raw = img.to_luma8();
+    let t = if let Some(t) = resample::small_print(&raw, pitch, false) {
+        t
+    } else {
+        let Some(st) = stack else { return; };
+        let Some(stamp) = st.last_stamp else { return; };
+        let current = resample::PrintFrame::new(raw, pitch, stamp);
+        let Some(t) = previous.and_then(|prev| current.combine(prev)) else {
+            st.print_frame = Some(current);
+            return;
+        };
+        t
+    };
     view.charger_detected = true;
     view.charger_source = "apriltag";
     view.charger_size_norm = t.width_norm;
@@ -1133,6 +1154,10 @@ pub fn scan_floor_obstacles_rgb(
 
 /// Integral-image adaptive thresholding + connected dark-square candidate finder + 8x8 `tag36h11` decoder.
 fn detect_apriltags(gray: &[u8], w: usize, h: usize) -> Vec<DetectedTag> {
+    detect_with_radius(gray, w, h, 9)
+}
+
+fn detect_with_radius(gray: &[u8], w: usize, h: usize, box_r: usize) -> Vec<DetectedTag> {
     if w < 20 || h < 20 || w.checked_mul(h) != Some(gray.len()) { return Vec::new(); }
     let mut integ = vec![0u32; (w + 1) * (h + 1)];
     for y in 0..h {
@@ -1143,7 +1168,6 @@ fn detect_apriltags(gray: &[u8], w: usize, h: usize) -> Vec<DetectedTag> {
         }
     }
 
-    let box_r = 9usize;
     let mut dark = vec![false; w * h];
     for y in 0..h {
         let y0 = y.saturating_sub(box_r);
@@ -1970,21 +1994,94 @@ mod tests {
         };
         let code = TAG36H11_CODES[0];
         let img = image(code, 3, 9);
-        let t = resample::small_print(&img, 0.).expect("small print");
+        let t = resample::small_print(&img.to_luma8(), 0., false).expect("small print");
         assert_eq!((t.id, t.paired, t.exposures), (0, false, 1));
         assert!(t.contrast_recovered && t.cx_norm.abs() < 0.02);
-        assert!(resample::small_print(&image(code, 6, 9), 0.).is_none());
-        assert!(resample::small_print(&image(code, 3, 1), 0.).is_none());
-        assert!(resample::small_print(&image(TAG36H11_CODES[1], 3, 9), 0.).is_none());
-        assert!(resample::small_print(&image(code ^ 3, 3, 9), 0.).is_none());
+        assert!(resample::small_print(&image(code, 6, 9).to_luma8(), 0., false).is_none());
+        assert!(resample::small_print(&image(code, 3, 1).to_luma8(), 0., false).is_none());
+        assert!(resample::small_print(&image(TAG36H11_CODES[1], 3, 9).to_luma8(), 0., false).is_none());
+        assert!(resample::small_print(&image(code ^ 3, 3, 9).to_luma8(), 0., false).is_none());
         let gray = vec![0; 320*240];
         let mut view = analyze_rgb_gray(&vec![0; 3*320*240], &gray, 320, 240, 0., &[]);
-        retry_print(&mut view, &img, 0., DimRetry::None);
-        retry_print(&mut view, &img, 0., DimRetry::CheckPlate);
+        retry_print(&mut view, &img, 0., DimRetry::None, None);
+        retry_print(&mut view, &img, 0., DimRetry::CheckPlate, None);
         assert!(!view.charger_detected);
-        retry_print(&mut view, &img, 0., DimRetry::FindPrint);
+        retry_print(&mut view, &img, 0., DimRetry::FindPrint, None);
         assert!(view.charger_detected && view.charger_source == "apriltag");
         assert!(view.charger_pose_3d.is_none() && view.tray.is_none());
+    }
+
+    #[test]
+    fn two_native_views_supply_at_most_one_unpaired_observation() {
+        use vector_proto::camera_stamp::CameraStamp;
+        let stamp = |i: u32| CameraStamp {
+            frame_id: i,
+            acquired_ms: i as u64 * 200,
+            sensor_timestamp: i as u64 * 100,
+        };
+        let frame = |code, shift: usize, pitch, stamp| {
+            let mut g = synthesize_tag_gray(400, 300, code, 188 + shift, 138, 3, 0);
+            for v in &mut g { *v /= 9; }
+            resample::PrintFrame::new(image::GrayImage::from_raw(400, 300, g).unwrap(), pitch, stamp)
+        };
+        let code = TAG36H11_CODES[0];
+        let previous = || frame(code, 0, 0., stamp(1));
+        let t = frame(code, 0, 0., stamp(2)).combine(previous()).expect("a pair");
+        assert_eq!((t.id, t.paired, t.exposures), (0, false, 2));
+        for bad in [
+            stamp(1), stamp(3),
+            CameraStamp { sensor_timestamp: 100, ..stamp(2) },
+            CameraStamp { frame_id: 1, ..stamp(2) },
+            CameraStamp { acquired_ms: 190, ..stamp(2) },
+        ] {
+            assert!(frame(code, 0, 0., bad).combine(previous()).is_none());
+        }
+        assert!(frame(code, 0, 0.025, stamp(2)).combine(previous()).is_none());
+        assert!(frame(code, 32, 0., stamp(2)).combine(previous()).is_none());
+        for wrong in [TAG36H11_CODES[1], code ^ 3] {
+            assert!(frame(wrong, 0, 0., stamp(2)).combine(frame(wrong, 0, 0., stamp(1))).is_none());
+        }
+    }
+
+    #[test]
+    fn a_native_burst_needs_two_unread_frames_in_the_same_search() {
+        use vector_proto::camera_stamp::CameraStamp;
+        let mut st = FrameStacker::default();
+        let mut read = |i: u32, retry: DimRetry, corrupt: &[usize]| {
+            let mut g = synthesize_tag_gray(400, 300, TAG36H11_CODES[0], 188, 138, 3, 0);
+            for v in &mut g { *v /= 9; }
+            // Make different cells cross the decision threshold on
+            // each exposure. Neither input can decode on its own.
+            for &bit in corrupt {
+                for dx in 0..3 {
+                    for dy in 0..3 {
+                        let x = 188 + (1 + bit % 6) * 3 + dx;
+                        let y = 138 + (1 + bit / 6) * 3 + dy;
+                        let v = &mut g[y * 400 + x];
+                        *v = if *v < 12 { 16 } else { 10 };
+                    }
+                }
+            }
+            let raw = image::GrayImage::from_raw(400, 300, g).unwrap();
+            assert!(resample::small_print(&raw, 0., false).is_none());
+            let gray = vec![0; 320 * 240];
+            let mut view = analyze_rgb_gray(&vec![0; 3*320*240], &gray, 320, 240, 0., &[]);
+            st.begin_exposure(Some(CameraStamp {
+                frame_id: i, acquired_ms: i as u64 * 160, sensor_timestamp: i as u64 * 220,
+            }));
+            retry_print(&mut view, &DynamicImage::ImageLuma8(raw), 0., retry, Some(&mut st));
+            assert!(view.charger_pose_3d.is_none() && view.tray.is_none());
+            view.tags.first().map(|t| (t.id, t.exposures))
+        };
+        let a = &[6, 8, 10];
+        let b = &[25, 27, 29];
+        assert_eq!(read(1, DimRetry::FindPrint, a), None);
+        assert_eq!(read(2, DimRetry::None, b), None);
+        assert_eq!(read(3, DimRetry::FindPrint, a), None);
+        assert_eq!(read(4, DimRetry::FindPrint, b), Some((0, 2)));
+        assert_eq!(read(5, DimRetry::FindPrint, a), None);
+        assert_eq!(read(6, DimRetry::CheckPlate, b), None);
+        assert_eq!(read(7, DimRetry::FindPrint, a), None);
     }
 
     #[test]

@@ -2015,3 +2015,28 @@ fn a_distant_dim_print_is_only_checked_during_a_marked_sweep() {
         assert_eq!(c.dim_retry(700), DimRetry::None);
     }
 }
+
+#[test]
+fn a_second_look_at_a_distant_print_is_excluded_from_close_maneuvers() {
+    use crate::vision::DimRetry;
+    let mut c = DockingController::default();
+    c.require_printed_id();
+    c.stage = DockStage::Approaching;
+    c.tagged = true;
+    c.last_seen_dist = 410.;
+    c.observe_after_ms = 1300;
+    assert_eq!(c.dim_retry(1200), DimRetry::None);
+    assert_eq!(c.dim_retry(1350), DimRetry::FindPrint);
+    c.last_seen_dist = 270.;
+    assert_eq!(c.dim_retry(1350), DimRetry::None);
+    c.last_seen_dist = 410.;
+    c.retries = 1;
+    assert_eq!(c.dim_retry(1350), DimRetry::None);
+    c.retries = 0;
+    c.rejected_since = Some(1300);
+    assert_eq!(c.dim_retry(1350), DimRetry::None);
+    c.rejected_since = None;
+    c.waiting_for_plate = Some(1300);
+    assert_eq!(c.dim_retry(1350), DimRetry::None);
+    assert_eq!(c.dim_retry(1650), DimRetry::CheckPlate);
+}

@@ -271,33 +271,35 @@ pub(super) fn shadow_pair(
 /// At long range a cell can cover barely two pixels in the body JPEG.
 /// Locate a candidate before shrinking. The proposal and the original
 /// pixels must both read ID 0, and at least one read must be exact.
-pub(super) fn small_print(img: &DynamicImage, pitch: f32) -> Option<DetectedTag> {
-    if (img.width(), img.height()) != (400, 300) {
+pub(super) fn small_print(raw: &image::GrayImage, pitch: f32, fused: bool) -> Option<DetectedTag> {
+    if raw.dimensions() != (400, 300) {
         return None;
     }
-    let raw = img.to_luma8();
     if raw.iter().step_by(17).filter(|&&v| v > 64).count() * 20 * 17 > raw.len() {
         return None;
     }
-    let mut soft = imageops::blur(&raw, 0.77);
+    let mut soft = imageops::blur(raw, 0.77);
     for v in soft.as_mut() {
         *v = v.saturating_mul(4);
     }
-    let mut t = detect_apriltags(&soft, 400, 300)
+    // A 15-pixel window limits bleed from the wall outside the margin
+    // on a 20-pixel distant print. Keep the single-view detector intact.
+    let mut t = super::detect_with_radius(&soft, 400, 300, if fused { 7 } else { 9 })
         .into_iter()
         .find(|t| t.id == 0 && t.bit_errors <= 1)?;
     if !(18.0..=34.0).contains(&(t.width_norm * 400.)) {
         return None;
     }
-    tag::paper_gain(&raw, 400, 300, t.corners_px)?;
-    let mut raised = raw;
+    tag::paper_gain(raw, 400, 300, t.corners_px)?;
+    let mut raised = raw.clone();
     for v in raised.as_mut() {
         *v = v.saturating_mul(4);
     }
     let (0, q, err) = tag::decode(&raised, 400, 300, t.corners_px)? else {
         return None;
     };
-    if err + t.bit_errors > 1
+    if (fused && err != 0)
+        || err + t.bit_errors > 1
         || t.corners_px
             .iter()
             .zip(q)
@@ -328,4 +330,52 @@ pub(super) fn small_print(img: &DynamicImage, pitch: f32) -> Option<DetectedTag>
     t.contrast_recovered = true;
     t.bit_errors = t.bit_errors.max(err);
     Some(t)
+}
+
+/// Native luma before the 320 x 240 resize. A pair supplies one
+/// unpaired search bearing. The plaque always needs a fresh image.
+#[derive(Debug)]
+pub(super) struct PrintFrame {
+    raw: image::GrayImage,
+    pitch: f32,
+    stamp: vector_proto::camera_stamp::CameraStamp,
+}
+
+impl PrintFrame {
+    pub(super) fn new(
+        raw: image::GrayImage,
+        pitch: f32,
+        stamp: vector_proto::camera_stamp::CameraStamp,
+    ) -> Self {
+        Self { raw, pitch, stamp }
+    }
+
+    pub(super) fn combine(&self, earlier: Self) -> Option<DetectedTag> {
+        let dt = self
+            .stamp
+            .acquired_ms
+            .checked_sub(earlier.stamp.acquired_ms)?;
+        let step = self.stamp.frame_id.wrapping_sub(earlier.stamp.frame_id);
+        if !(1..=350).contains(&dt)
+            || !(1..=i32::MAX as u32).contains(&step)
+            || self.stamp.sensor_timestamp <= earlier.stamp.sensor_timestamp
+            || !((self.pitch - earlier.pitch).abs() <= 0.015)
+            || self.raw.dimensions() != (400, 300)
+            || earlier.raw.dimensions() != (400, 300)
+        {
+            return None;
+        }
+        let mut pair = self.raw.clone();
+        for (a, &b) in pair.as_mut().iter_mut().zip(earlier.raw.as_raw()) {
+            *a = (*a as u16 + b as u16).div_ceil(2) as u8;
+        }
+        let mut t = small_print(&pair, self.pitch, true)?;
+        let q = t
+            .corners_px
+            .map(|(x, y)| ((x + 0.5) / 0.8 - 0.5, (y + 0.5) / 0.8 - 0.5));
+        tag::paper_gain(&self.raw, 400, 300, q)?;
+        tag::paper_gain(&earlier.raw, 400, 300, q)?;
+        t.exposures = 2;
+        Some(t)
+    }
 }

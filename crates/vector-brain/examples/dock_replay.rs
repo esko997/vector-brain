@@ -2,7 +2,7 @@
 //! Usage: dock_replay MODEL_OR_DASH [--stationary] [--dim-plate|--dim-search] [--pitch RADIANS] JPEG...
 //! Use --stationary only on one fixed, ordered burst. Restart after movement
 //! or a change of illumination. By default every image is decoded separately.
-//! --dim-search models a pause in a marked sweep.
+//! --dim-search models a marked sweep or a stopped check at long range.
 //! --dim-plate models a stopped check after a close unpaired ID.
 //! No saved templates, motion or confirmation filter is simulated.
 use anyhow::{ensure, Context, Result};
