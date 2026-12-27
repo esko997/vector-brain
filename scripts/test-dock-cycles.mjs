@@ -1,0 +1,237 @@
+// Run an actual vector-brain against a fake body on an ephemeral loopback socket.
+// There is no host, port or URL option. vector-sim only renders the camera.
+// A synthetic low reading at the end of the straight survey exercises automatic
+// return without a test-only command in the production controller.
+import assert from 'node:assert/strict';
+import {mkdtempSync, writeFileSync, rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join, resolve} from 'node:path';
+import {createServer} from 'node:net';
+import {spawn} from 'node:child_process';
+import {once} from 'node:events';
+import {setTimeout as pause} from 'node:timers/promises';
+
+const [brainPath, simPath, ...options] = process.argv.slice(2);
+const two = options.includes('--two-cycles');
+const trace = options.includes('--trace');
+const stripe = !options.includes('--no-stripe');
+if (!simPath || typeof WebSocket === 'undefined' ||
+    options.some(o => !['--two-cycles', '--trace', '--no-stripe'].includes(o))) {
+  throw Error('node scripts/test-dock-cycles.mjs BRAIN SIM [--two-cycles] [--no-stripe] [--trace]');
+}
+
+const listener = createServer().listen(0, '127.0.0.1');
+await once(listener, 'listening');
+const bind = '127.0.0.1:' + listener.address().port;
+await new Promise(done => listener.close(done));
+const root = mkdtempSync(join(tmpdir(), 'vector-dock-'));
+const env = {
+  HOME: root, VECTOR_BIND: bind, VECTOR_DATA_DIR: root, VECTOR_CONFIG: join(root, 'private'),
+  VECTOR_QUIET_START: '0', VECTOR_QUIET_END: '0', TOKIO_WORKER_THREADS: '2', RUST_LOG: 'warn'
+};
+const origin = {x_mm: 0, y_mm: 0, yaw_rad: 0};
+writeFileSync(join(root,'spatial_map.json'), JSON.stringify({
+  pose: origin, charger_pose: origin, epoch: 73, grid: Array(160000).fill(-100)
+}));
+const brain = spawn(resolve(brainPath), [], {env, cwd:root, stdio:['ignore','ignore','inherit']});
+const camera = spawn(resolve(simPath), ['--camera-stdio'], {env, cwd:root, stdio:['pipe','pipe','inherit']});
+let ws, tick, fault;
+const started = Date.now();
+const sec = () => ((Date.now()-started)/1000).toFixed(2);
+const log = (...args) => console.log(sec(), ...args);
+async function api(name, data) {
+  const response = await fetch('http://' + bind + '/api/' + name, {
+    redirect:'error', signal:AbortSignal.timeout(2000),
+    ...(data && {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)})
+  });
+  assert.ok(response.ok);
+  return response.json();
+}
+function send(packet) {
+  ws.send(Buffer.concat([Buffer.from([1]),Buffer.from(JSON.stringify(packet))]));
+}
+function check() {
+  if (fault) throw fault;
+  assert.equal(brain.exitCode, null);
+  assert.equal(camera.exitCode, null);
+}
+const t = {
+  type:'telemetry', seq:0, encoders:Array.from({length:4},()=>({pos:0,delta:0,timestamp:0})),
+  cliffs:[145,170,135,219], battery_volts:4.06, charger_volts:5.01, on_charger:true, battery_flags:3,
+  body_temp_c:33, touch_raw:0, touched:false, button_pressed:false,
+  prox:{ambient:40,raw_range_mm:0,sigma_mm:0,signal_rate_mcps:0,spad_count:182},
+  imu:{accel_g:[-1,0,0],gyro_dps:[0,0,0]},safety_trip:'none',emotion:'happy',
+  cam_luma:7,flashlight:'off',cliff_gray_mask:0,cliff_mask:0
+};
+let mode = 'idle', last, frame=0, now, cmd={}, until=0, nextFrame=0;
+let departures=0, onSince=started, launches=[], completed=0, chargeConfirmed=0;
+let x=0,y=0,yaw=0,pitch=-.082,omega=0, left=0,right=0, turnBack=false;
+const pos=()=>[x,y,yaw*180/Math.PI,pitch].map(a=>a.toFixed(2)).join(' ');
+const queued=[];
+let pending=Buffer.alloc(0);
+camera.stdout.on('data', chunk => {
+  pending=Buffer.concat([pending,chunk]);
+  while(pending.length>=4) {
+    const size=pending.readUInt32LE();
+    if(pending.length<size+4) break;
+    queued.push({due:Date.now()+125, bytes:Buffer.concat([Buffer.from([3]),pending.subarray(4,4+size)])});
+    pending=pending.subarray(4+size);
+  }
+});
+function command({data}) {
+  const b=Buffer.from(data);
+  if(b[0]!==16)return;
+  const c=JSON.parse(b.subarray(1));
+  if(c.type==='set_flashlight')t.flashlight=c.mode;
+  if(c.type==='emergency_stop' || c.type==='set_motors'){
+    cmd=c;
+    until=Date.now()+(c.ttl_ms||0);
+    if(c.left||c.right) {
+      if(t.on_charger && Date.now()-onSince < (departures ? 30000 : 5000)) {
+        fault=Error('Drive before verified launch');
+      }
+      if(trace)log('PWM',c.left.toFixed(2),c.right.toFixed(2),c.ttl_ms);
+    }
+  }
+}
+function sample() {
+  if(ws.readyState!==WebSocket.OPEN)return;
+  now=Date.now();
+  const dt=(now-last)/1000;
+  const active=Math.max(0,Math.min(until,now)-last)/1000;
+  last=now;
+  if(!dt)return;
+  // 84 mm effective wheelbase, a small right lead, stationary head stops.
+  const dl=(cmd.left||0)*185*.973*active;
+  const dr=(cmd.right||0)*185*1.027*active;
+  const dyaw=(dr-dl)/84;
+  const dist=(dr+dl)*.5;
+  x+=dist*Math.cos(yaw+dyaw*.5);
+  y+=dist*Math.sin(yaw+dyaw*.5);
+  yaw=Math.atan2(Math.sin(yaw+dyaw),Math.cos(yaw+dyaw));
+  omega=dyaw/dt;
+  const oldPitch=pitch;
+  pitch=Math.min(.68,Math.max(-.48,pitch+(cmd.head||0)*8.2*active));
+  left+=dl;
+  right+=dr;
+  const ax=-Math.cos(pitch),az=Math.sin(pitch);
+  t.imu.accel_g=[ax,-.024,az];
+  t.imu.gyro_dps=[omega*ax,(pitch-oldPitch)/dt,omega*az].map(a=>a*180/Math.PI);
+  for(const [i,p] of [left/.1269,-right/.1269,0,pitch/.00214].entries()) {
+    const e=t.encoders[i];
+    e.delta=Math.round(p)-e.pos;
+    e.pos+=e.delta;
+    e.timestamp=now>>>0;
+  }
+  if(x < -20 || x>610 || Math.abs(y)>105) fault=Error('Left the test corridor at '+pos());
+  const contact=x<=26 && Math.abs(y)<=10 && Math.abs(yaw)<.24;
+  if(contact!==t.on_charger) {
+    if(contact){
+      log('Contact',pos());
+      onSince=now; turnBack=false;
+    }else{
+      assert.ok(now-onSince>5000);
+      if (departures) assert.equal(chargeConfirmed, departures);
+      launches.push(now); departures++;
+      log('Departure',departures,pos());
+    }
+    t.on_charger=contact;
+  }
+  if(x>=442 && !turnBack){turnBack=true;log('Survey limit reached, simulate low reading',pos())}
+  t.charger_volts=contact?5.02:0;
+  t.battery_flags=contact?3:0;
+  t.battery_volts=contact?(departures&&now-onSince<30000?3.89:4.06):(turnBack?3.61:4.06);
+  const c=Math.cos(yaw),s=Math.sin(yaw);
+  t.cliffs=[28,28,-28,-28].map((d,i)=>{
+    const side=i%2?-22:22;
+    const a=x+d*c-side*s,b=y+d*s+side*c;
+    if(a>60||Math.abs(b)>38)return [690,822,648,698][i];
+    if(a>34)return 145;
+    if(a<=22 && i>=2)return i===2?135:225;
+    return Math.abs(b)<18?415:135;
+  });
+  const ray=(x+48)/(-c)-34;
+  const face=c<-.4 && Math.abs(y+(ray+34)*s)<55 && ray<650;
+  t.prox.raw_range_mm=face?Math.round(ray):65;
+  t.prox.signal_rate_mcps=face?5300:360;
+  t.timestamp_ms=now;
+  t.seq++;
+  send(t);
+  if(now>=nextFrame) {
+    nextFrame=now+(contact && now-onSince>10000 ? 1000:200);
+    camera.stdin.write(JSON.stringify({x,y,yaw,pitch,omega,light:t.flashlight,
+      stripe:stripe && departures<2,acquired_ms:now,frame:++frame})+'\n');
+  }
+  while(queued.length&&queued[0].due<=now)ws.send(queued.shift().bytes);
+}
+async function test() {
+  let ready=false;
+  for(let i=0;i<60&&!ready;i++) {
+    check();
+    ready=!!await api('status').catch(()=>null);
+    if(!ready)await pause(50);
+  }
+  assert.ok(ready);
+  ws=new WebSocket('ws://'+bind+'/ws/body');
+  ws.binaryType='arraybuffer';
+  ws.onmessage=command;
+  await once(ws,'open');
+  send({type:'hello',esn:'sim',hw_version:2,lcd_width:184,lcd_height:96,os_version:'fixture'});
+  last=Date.now();onSince=last;
+  tick=setInterval(()=>{try{sample()}catch(e){fault=e}},25);
+  const settings=await api('schedule',{enabled:true,start_hour:0,end_hour:0,interval_mins:20,
+    max_run_mins:2,min_launch_volts:4.0,silent_night_mode:true});
+  assert.equal(settings.schedule.enabled,true);
+  let stage='',lastState='',lastLog=0;
+  for(;;){
+    check();
+    const status=await api('status');
+    mode=status.mode;
+    stage=status.dock_stats.last_stage;
+    if(lastState!==mode+' '+stage){
+      lastState=mode+' '+stage;
+      log(lastState,pos(),status.dock_stats.last_result);
+    }
+    if(trace) for(const l of status.logs) {
+      if(l.ts_ms<=lastLog)continue;
+      lastLog=l.ts_ms;
+      if(['dock','nav','safety','battery','schedule'].includes(l.kind))log(l.message);
+    }
+    const {schedule,dock_stats:d}=status;
+    if(schedule.consecutive_dock_failures || (departures>completed && !d.active_run_scheduled && d.last_result!=='docked' && schedule.completed_runs===completed)) {
+      throw Error('Interrupted or failed: '+JSON.stringify([d,status.logs.slice(-4)]));
+    }
+    if(schedule.completed_runs>completed){
+      completed=schedule.completed_runs;
+      assert.equal(completed,departures);
+      assert.equal(d.successes,completed);assert.equal(d.attempts,completed);
+      assert.equal(d.last_result,'docked');assert.equal(d.active_run_scheduled,false);
+      assert.ok(t.on_charger && Date.now()-onSince>=4900);
+    }
+    if(t.on_charger && completed>chargeConfirmed && Date.now()-onSince>=30000){
+      chargeConfirmed=completed;
+      const j=await api('journal');
+      log('Verified 30 seconds, cumulative travel mm',Math.round(j.stats.travel_mm));
+      assert.ok(j.stats.travel_mm>500*completed);
+      if(completed===(two?2:1))break;
+    }
+    if(Date.now()-started>(two?1410000:165000))throw Error('Cycle timeout');
+    if(!departures && Date.now()-started>14000)throw Error('Did not launch: '+JSON.stringify(status.logs.slice(-4)));
+    await pause(mode==='charging' && now-onSince>40000?500:80);
+  }
+  if(two) assert.ok(launches[1]-launches[0]>=1199000);
+  log('Passed',completed,'simulated cycle(s) with verified power.');
+}
+try {
+  await test();
+} finally {
+  clearInterval(tick);ws?.close();camera.stdin.end();
+  for (const p of [camera,brain]) {
+    if(p.exitCode!==null)continue;
+    const done=once(p,'exit');
+    p.kill('SIGTERM');
+    const kill=setTimeout(()=>p.kill('SIGKILL'),2000);
+    await done;clearTimeout(kill);
+  }
+  rmSync(root,{recursive:true,force:true});
+}
