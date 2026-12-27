@@ -512,7 +512,8 @@ impl DockingController {
             && vis.frame_ms <= now_ms && now_ms - vis.frame_ms <= 700 {
             if vis.charger_source == "apriltag" {
                 true
-            } else if vis.charger_source == "charger_cnn" {
+            } else if vis.charger_source == "charger_cnn"
+                || (vis.charger_source == "native_chevron" && vis.charger_pose_3d.is_some()) {
                 // Nearby furniture can fill a classifier box for multiple
                 // exposures. Require a fitted plaque before a terminal maneuver.
                 // Far crops can guide the initial approach when the map agrees.

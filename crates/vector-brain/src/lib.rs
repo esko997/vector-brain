@@ -1,6 +1,7 @@
 pub mod audio_util;
 pub mod autonomy;
 pub mod charger_cnn;
+mod charger_outline;
 pub mod charger_pose;
 pub mod config;
 pub mod dock_evidence;

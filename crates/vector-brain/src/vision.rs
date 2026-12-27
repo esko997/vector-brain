@@ -615,6 +615,27 @@ pub fn analyze_rgb_gray(
     if let Some((cnn_hit, cnn_cx, cnn_sz, cnn_dist, bx0, by0, bs)) =
         crate::charger_cnn::detect_box_with_global_cnn(rgb, gray, &enhanced_gray, w, h)
     {
+        if !cnn_hit {
+            // A close crop can fill the classifier window. Accept the native
+            // house outline only with a matching four-corner pose.
+            if let Some(p) = crate::charger_outline::localize(gray, w, h, head_pitch_rad) {
+                let cx = p.corners_px.iter().map(|q| q.0).sum::<f32>() * 0.25;
+                let width = 0.5 * ((p.corners_px[1].0 - p.corners_px[0].0)
+                    + (p.corners_px[2].0 - p.corners_px[3].0));
+                return VisionResult {
+                    charger_detected: true,
+                    charger_cx_norm: 2.0 * cx / w as f32 - 1.0,
+                    charger_size_norm: width / w as f32,
+                    charger_dist_mm: p.dist_mm,
+                    charger_source: "native_chevron",
+                    charger_pose_3d: Some(p),
+                    tags,
+                    fingerprint,
+                    obstacle_rays_mm,
+                    flow_thumb,
+                };
+            }
+        }
         if cnn_hit {
             let pose_3d = crate::charger_pose::estimate_charger_pose_3d(
                 &enhanced_gray,
