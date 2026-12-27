@@ -978,3 +978,25 @@ fn ambiguous_ramp_impact_must_never_resume_reverse() {
         assert_ne!(c.stage, DockStage::BackingOntoDock);
     }
 }
+
+#[test]
+fn sustained_rail_tilt_requests_guarded_pullout_instead_of_waiting_for_level() {
+    for roll in [-0.26, 0.26] {
+        let (mut c, mut t) = known_ramp(220., 159., [145, 205]);
+        t.imu.accel_g[1] = roll;
+        let v = VisionOverlay::default();
+        for ms in [800, 900, 1000] {
+            t.timestamp_ms = ms;
+            t.seq += 1;
+            let a = step(&mut c, ms, &t, &v);
+            assert!(a.stop_motors && a.motors.is_none());
+            assert!(a.dock_failed_reason.is_none());
+        }
+        assert_eq!(c.stage, DockStage::RetryPullout);
+        assert_eq!(c.retries, 1);
+        t.prox.raw_range_mm = 98;
+        t.prox.signal_rate_mcps = 5406;
+        let a = step(&mut c, 1100, &t, &v);
+        assert!(a.stop_motors && a.motors.is_none());
+    }
+}

@@ -1369,8 +1369,8 @@ impl DockingController {
                     let brake = self.roll_brake.get_or_insert_with(|| RollBrake::new(now_ms, telem));
                     brake.ramp |= ramp;
                     let elapsed = now_ms.saturating_sub(brake.start_ms);
-                    let settled = can_settle && brake.settled(now_ms, telem);
-                    if can_settle && !settled && elapsed < 450 {
+                    let level = if can_settle { brake.level(now_ms, telem) } else { Some(false) };
+                    if level.is_none() && elapsed < 450 {
                         act.stop_motors = true;
                         act.dock_stage = Some("checking_roll");
                         if elapsed == 0 {
@@ -1380,12 +1380,12 @@ impl DockingController {
                         }
                         return act;
                     }
-                    if !settled && can_settle {
+                    if level.is_none() {
                         self.reset();
                         return failed_stop("roll_sample_timeout");
                     }
                     self.roll_brake = None;
-                    unresolved_roll = !settled || roll >= 0.12;
+                    unresolved_roll = level != Some(true);
                     if !unresolved_roll {
                         act.dock_stage = Some(self.stage.as_str());
                         if ramp {

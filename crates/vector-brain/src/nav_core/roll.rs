@@ -23,38 +23,39 @@ impl RollBrake {
         }
     }
 
-    /// Require a fresh packet after the brakes have had time to engage.
-    /// A ramp additionally needs two level samples with stationary wheels.
-    pub fn settled(&mut self, now_ms: u64, t: &TelemetryFrame) -> bool {
+    /// None keeps the brake applied. A positive decision on the ramp
+    /// needs two level samples with stationary wheels. A fresh reading
+    /// that still shows a tilt is sufficient to reject the reverse.
+    pub fn level(&mut self, now_ms: u64, t: &TelemetryFrame) -> Option<bool> {
         let elapsed = now_ms.saturating_sub(self.start_ms);
         if !(200..450).contains(&elapsed)
             || t.seq == self.seq
             || t.timestamp_ms.saturating_sub(self.body_ms) < 150
         {
-            return false;
-        }
-        if !self.ramp {
-            return true;
+            return None;
         }
         let [x, y, z] = t.imu.accel_g;
+        if !self.ramp || y.abs() >= 0.12 {
+            return Some(y.abs() < 0.12);
+        }
         let stable = (-1.12..=-0.84).contains(&x)
             && y.abs() < 0.08
             && z.abs() < 0.30
             && t.imu.gyro_dps.iter().all(|v| v.abs() < 6.0);
         if !stable {
             self.still = None;
-            return false;
+            return None;
         }
         let pos = [t.encoders[0].pos, t.encoders[1].pos];
         if let Some((seq, ts, prev)) = self.still {
             if t.seq == seq || t.timestamp_ms <= ts {
-                return false;
+                return None;
             }
             if prev[0].abs_diff(pos[0]) <= 2 && prev[1].abs_diff(pos[1]) <= 2 {
-                return t.timestamp_ms - ts >= 70;
+                return (t.timestamp_ms - ts >= 70).then_some(true);
             }
         }
         self.still = Some((t.seq, t.timestamp_ms, pos));
-        false
+        None
     }
 }
