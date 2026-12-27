@@ -147,7 +147,7 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
     // Scheduled patrol state
     let mut scheduled_run_deadline: Option<Instant> = None;
     let mut scheduled_silent = false;
-    let mut scheduled_short = false;
+    let mut short_revision = None;
     let mut recharge = None;
 
     let mut tick = tokio::time::interval(Duration::from_millis(100));
@@ -474,7 +474,7 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
         if scheduled_run_deadline.is_some() && !state.dock_stats.read().await.active_run_scheduled {
             scheduled_run_deadline = None;
             scheduled_silent = false;
-            scheduled_short = false;
+            short_revision = None;
         }
         let quiet = cfg.is_quiet_hours_now();
         let fl_policy = *state.flashlight_policy.read().await;
@@ -661,10 +661,9 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                 // A completed schedule write must never restart a canceled exit.
                 let guard = state.journal.mission.lock().await;
                 let mut sched = state.schedule.write().await;
-                if !sched.enabled || !sched.short_survey {
-                    recharge = None;
-                }
-                let measured = crate::power::recharge::Recharge::observe(&mut recharge, now_epoch, &telem);
+                let measured = crate::power::recharge::Recharge::measured(
+                    &mut recharge, &sched, mission_ticket, now_epoch, &telem,
+                );
                 let voltage = crate::power::schedule_voltage(&telem).or(measured);
                 if guard.is_none()
                     && *state.mode.read().await == mode
@@ -673,7 +672,8 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                         sched.due_to_launch(now_epoch, local_hour, power_verified, v)
                     }) {
                     sched.last_run_ms = now_epoch;
-                    let timing = (sched.max_run_mins, sched.silent_night_mode, sched.short_survey);
+                    let timing = (sched.max_run_mins, sched.silent_night_mode,
+                        sched.short_survey.then_some(sched.revision));
                     drop(sched);
                     state.journal.stop_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     state.dock_stats.write().await.active_run_scheduled = true;
@@ -683,7 +683,8 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                     None
                 }
             };
-            if let Some((max_mins, silent, short)) = launch {
+            if let Some((max_mins, silent, revision)) = launch {
+                let short = revision.is_some();
                 let recharged = crate::power::schedule_voltage(&telem).is_none();
                 recharge = None;
                 // Capture the starting packet here. A contact dropout between
@@ -691,7 +692,7 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                 exploring = true;
                 departure = Some((Instant::now(), departure::Departure::new(&telem)));
                 roam_sub = RoamSubState::DockRollout;
-                scheduled_short = short;
+                short_revision = revision;
                 scheduled_run_deadline = Some(Instant::now() + Duration::from_secs(max_mins as u64 * 60));
                 scheduled_silent = silent;
                 state.save_schedule().await;
@@ -950,7 +951,7 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                             departure = None;
                             action.stop_motors = true;
                             action.log = Some(("map", format!("Cleared charger after {dist:.0}mm")));
-                            if scheduled_short && scheduled_run_deadline.is_some() {
+                            if short_revision.is_some() && scheduled_run_deadline.is_some() {
                                 action.log = Some(("schedule", format!(
                                     "Short survey cleared the dock after {dist:.0}mm, returning home"
                                 )));
@@ -1420,8 +1421,8 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                     );
                     action
                 };
-                let short_return = act.docked_success_ms.is_some()
-                    && scheduled_run_deadline.is_some() && scheduled_short;
+                let short_return = short_revision.filter(|_| act.docked_success_ms.is_some()
+                    && scheduled_run_deadline.is_some());
                 apply_nav_action(
                     &state,
                     mode,
@@ -1432,8 +1433,14 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                     scheduled_silent,
                 )
                 .await;
-                if short_return && *state.mode.read().await == AutonomyMode::Charging {
-                    recharge = Some(crate::power::recharge::Recharge::default());
+                if let Some(revision) = short_return {
+                    if *state.mode.read().await == AutonomyMode::Charging {
+                        // The dock transition takes one ticket. Any extra mode
+                        // change, even a rapid stop and restore, voids the watch.
+                        recharge = Some(crate::power::recharge::Recharge::arm(
+                            revision, mission_ticket.wrapping_add(1),
+                        ));
+                    }
                 }
             }
         }

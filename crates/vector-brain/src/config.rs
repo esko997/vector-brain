@@ -31,6 +31,10 @@ pub struct MappingSchedule {
     /// Lifetime completed scheduled mapping runs (ended back on charger)
     #[serde(default)]
     pub completed_runs: u32,
+    /// Changes with every operator write, even disable + re-enable between ticks.
+    /// Never accept or restore runtime evidence from disk or the wire.
+    #[serde(skip)]
+    pub(crate) revision: u64,
 }
 
 impl Default for MappingSchedule {
@@ -47,11 +51,46 @@ impl Default for MappingSchedule {
             last_run_ms: 0,
             consecutive_dock_failures: 0,
             completed_runs: 0,
+            revision: 0,
         }
     }
 }
 
 impl MappingSchedule {
+    /// Both operator interfaces apply the same partial update. Counters and
+    /// last launch remain controller-owned. Clamp before narrowing integers.
+    pub(crate) fn update_settings(&mut self, values: &serde_json::Value) {
+        self.revision = self.revision.wrapping_add(1);
+        if let Some(enabled) = values["enabled"].as_bool() {
+            self.enabled = enabled;
+        }
+        if let Some(hour) = values["start_hour"].as_u64() {
+            self.start_hour = hour.min(23) as u8;
+        }
+        if let Some(hour) = values["end_hour"].as_u64() {
+            self.end_hour = hour.min(23) as u8;
+        }
+        if let Some(minutes) = values["interval_mins"].as_u64() {
+            self.interval_mins = minutes.min(u32::MAX as u64) as u32;
+        }
+        if let Some(minutes) = values["max_run_mins"].as_u64() {
+            self.max_run_mins = minutes.min(u32::MAX as u64) as u32;
+        }
+        if let Some(volts) = values["min_launch_volts"].as_f64() {
+            self.min_launch_volts = volts.clamp(3.85, 4.20) as f32;
+        }
+        if let Some(silent) = values["silent_night_mode"].as_bool() {
+            self.silent_night_mode = silent;
+        }
+        if let Some(short) = values["short_survey"].as_bool() {
+            self.short_survey = short;
+        }
+        if values["reset_failures"].as_bool() == Some(true) {
+            self.consecutive_dock_failures = 0;
+        }
+        self.sanitize();
+    }
+
     pub fn sanitize(&mut self) {
         self.start_hour = self.start_hour.min(23);
         self.end_hour = self.end_hour.min(23);
@@ -107,7 +146,7 @@ impl MappingSchedule {
         if !self.enabled || self.consecutive_dock_failures >= 2 {
             return false;
         }
-        if !on_charger || battery_volts < self.min_launch_volts {
+        if !on_charger || !battery_volts.is_finite() || battery_volts < self.min_launch_volts {
             return false;
         }
         if !self.is_in_window_hour(local_hour) {
@@ -476,6 +515,30 @@ impl BrainConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn operator_edits_invalidate_runtime_evidence_and_preserve_controller_fields() {
+        let mut s = MappingSchedule {
+            completed_runs: 3,
+            last_run_ms: 44,
+            ..Default::default()
+        };
+        s.update_settings(&serde_json::json!({
+            "short_survey":true,"start_hour":256,"interval_mins":4294967301u64,
+            "last_run_ms":0,"completed_runs":2000,"revision":10
+        }));
+        assert_eq!((s.start_hour, s.interval_mins, s.revision), (23, 720, 1));
+        assert_eq!((s.last_run_ms, s.completed_runs), (44, 3));
+        assert!(s.short_survey && !s.enabled);
+        s.update_settings(&serde_json::json!({"enabled":true}));
+        assert!(s.short_survey && s.enabled);
+        assert!(!s.due_to_launch(100_000_000, 0, true, f32::NAN));
+        assert_eq!(s.revision, 2);
+        let disk = serde_json::to_value(s).unwrap();
+        assert!(disk.get("revision").is_none());
+        let restored: MappingSchedule = serde_json::from_value(disk).unwrap();
+        assert_eq!(restored.revision, 0);
+    }
 
     #[test]
     fn old_schedules_load_without_short_surveys_and_new_ones_preserve_launch_limits() {

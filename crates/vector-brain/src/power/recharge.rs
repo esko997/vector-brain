@@ -5,7 +5,8 @@
 //! before cutoff, with an extra shortcut on arrival. A disabled charger or
 //! heat can also cause cutoff. Never use that shortcut as evidence here.
 use super::{full_float, CHARGING, DISCONNECTED, ON_CHARGER};
-use vector_proto::{SafetyTrip, TelemetryFrame};
+use crate::config::MappingSchedule;
+use vector_proto::TelemetryFrame;
 
 const HIGH_MS: u64 = 285_000;
 const SETTLE_MS: u64 = 30_000;
@@ -13,6 +14,8 @@ const EXPIRY_MS: u64 = 30 * 60_000;
 
 #[derive(Default)]
 pub(crate) struct Recharge {
+    schedule_revision: u64,
+    ticket: u64,
     last: Option<(u64, u64, u32)>,
     wheels: Option<[i32; 2]>,
     high: Option<High>,
@@ -28,7 +31,34 @@ struct High {
 impl Recharge {
     /// Arm only on a successful return from a short scheduled survey.
     /// Any gap, motion or fault invalidates the rest of this session.
-    pub fn observe(watch: &mut Option<Self>, now: u64, t: &TelemetryFrame) -> Option<f32> {
+    pub fn arm(schedule_revision: u64, ticket: u64) -> Self {
+        Self {
+            schedule_revision,
+            ticket,
+            ..Self::default()
+        }
+    }
+
+    pub fn measured(
+        watch: &mut Option<Self>,
+        schedule: &MappingSchedule,
+        ticket: u64,
+        now: u64,
+        t: &TelemetryFrame,
+    ) -> Option<f32> {
+        let this = watch.as_ref()?;
+        if !schedule.enabled
+            || !schedule.short_survey
+            || schedule.revision != this.schedule_revision
+            || ticket != this.ticket
+        {
+            *watch = None;
+            return None;
+        }
+        Self::observe(watch, now, t)
+    }
+
+    fn observe(watch: &mut Option<Self>, now: u64, t: &TelemetryFrame) -> Option<f32> {
         let this = watch.as_mut()?;
         match this.next(now, t) {
             Ok(measured) => measured,
@@ -40,15 +70,7 @@ impl Recharge {
     }
 
     fn next(&mut self, now: u64, t: &TelemetryFrame) -> Result<Option<f32>, ()> {
-        if !t.on_charger
-            || !(4.5..=5.5).contains(&t.charger_volts)
-            || t.body_temp_c >= 55
-            || t.safety_trip != SafetyTrip::None
-            || t.button_pressed
-            || t.touched
-            || t.cliff_mask != 0
-            || t.cliff_gray_mask != 0
-        {
+        if !super::clear_to_launch(t) {
             return Err(());
         }
         let pos = [t.encoders[0].pos, t.encoders[1].pos];
@@ -114,6 +136,7 @@ impl Recharge {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vector_proto::SafetyTrip;
 
     fn high(ms: u64) -> TelemetryFrame {
         TelemetryFrame {
@@ -173,6 +196,38 @@ mod tests {
         }
         assert!(Recharge::observe(&mut w, 300_000, &float(300_000)).is_none());
         assert!(w.is_none());
+    }
+
+    #[test]
+    fn switching_control_or_editing_the_schedule_discards_charge_even_between_ticks() {
+        for case in 0..5 {
+            let mut settings = MappingSchedule {
+                enabled: true,
+                short_survey: true,
+                ..Default::default()
+            };
+            let ticket = 12;
+            let mut w = Some(Recharge::arm(settings.revision, ticket));
+            for ms in (0..330_000).step_by(100) {
+                let t = if ms < 300_000 { high(ms) } else { float(ms) };
+                assert!(Recharge::measured(&mut w, &settings, ticket, ms, &t).is_none());
+                assert!(w.is_some());
+            }
+            match case {
+                0 => settings.enabled = false,
+                1 => settings.short_survey = false,
+                2 => {
+                    settings.update_settings(&serde_json::json!({"enabled": false}));
+                    settings.update_settings(&serde_json::json!({"enabled": true}));
+                }
+                3 | 4 => {}
+                _ => unreachable!(),
+            }
+            let current = if case == 3 { ticket + 1 } else { ticket };
+            let v = Recharge::measured(&mut w, &settings, current, 330_000, &float(330_000));
+            assert_eq!(v, (case == 4).then_some(4.081));
+            assert_eq!(w.is_some(), case == 4);
+        }
     }
 
     #[test]

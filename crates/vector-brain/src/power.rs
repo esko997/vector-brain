@@ -62,14 +62,28 @@ pub(crate) fn reading(
     (reading, warning)
 }
 
+/// Keep an active charge and a witnessed recharge subject to the same
+/// dock, warning, touch and floor guards. Recheck at the actual launch.
+fn clear_to_launch(t: &TelemetryFrame) -> bool {
+    t.on_charger
+        && (4.5..=5.5).contains(&t.charger_volts)
+        && t.body_temp_c < 55
+        && t.safety_trip == vector_proto::SafetyTrip::None
+        && !t.button_pressed
+        && !t.touched
+        && t.cliff_mask == 0
+        && t.cliff_gray_mask == 0
+        && t.encoders[..2].iter().all(|e| e.delta == 0)
+}
+
 /// A disconnected pack can look full on the dock while offering no
 /// measurement of the power available for a departure under motor load.
 /// Never substitute an assumed full-pack voltage to start unattended motion.
 pub(crate) fn schedule_voltage(t: &TelemetryFrame) -> Option<f32> {
-    match reading(t, true) {
-        (BatteryReading::Charging, None) if t.charger_volts > 4.0 => Some(t.battery_volts),
-        _ => None,
-    }
+    (clear_to_launch(t)
+        && t.battery_flags == ON_CHARGER | CHARGING
+        && (3.0..=4.25).contains(&t.battery_volts))
+        .then_some(t.battery_volts)
 }
 
 #[cfg(test)]
@@ -91,6 +105,36 @@ mod tests {
             t.battery_flags = flag | ON_CHARGER;
             assert!(motion_inhibited(&t));
             assert_eq!(schedule_voltage(&t), None);
+        }
+    }
+
+    #[test]
+    fn a_high_charging_sample_cannot_override_a_launch_inhibit() {
+        let ready = TelemetryFrame {
+            on_charger: true,
+            battery_volts: 4.07,
+            charger_volts: 5.0,
+            battery_flags: ON_CHARGER | CHARGING,
+            ..Default::default()
+        };
+        assert_eq!(schedule_voltage(&ready), Some(4.07));
+        for case in 0..11 {
+            let mut t = ready.clone();
+            match case {
+                0 => t.battery_flags |= 0x100,
+                1 => t.body_temp_c = 55,
+                2 => t.touched = true,
+                3 => t.button_pressed = true,
+                4 => t.cliff_mask = 1,
+                5 => t.cliff_gray_mask = 1,
+                6 => t.charger_volts = 4.1,
+                7 => t.charger_volts = f32::INFINITY,
+                8 => t.safety_trip = vector_proto::SafetyTrip::PickedUp,
+                9 => t.encoders[0].delta = 1,
+                10 => t.battery_volts = 4.4,
+                _ => unreachable!(),
+            }
+            assert_eq!(schedule_voltage(&t), None, "case {case}");
         }
     }
 

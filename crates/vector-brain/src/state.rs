@@ -330,6 +330,7 @@ pub struct BrainState {
     pub mode: RwLock<AutonomyMode>,
     pub flashlight_policy: RwLock<FlashlightPolicy>,
     pub schedule: RwLock<MappingSchedule>,
+    schedule_save: Mutex<()>,
     pub dock_stats: RwLock<DockStats>,
     pub nav_waypoints: RwLock<VecDeque<(f32, f32)>>,
     pub map: RwLock<SpatialMap>,
@@ -378,6 +379,7 @@ impl BrainState {
             mode: RwLock::new(AutonomyMode::Idle),
             flashlight_policy: RwLock::new(FlashlightPolicy::Auto),
             schedule: RwLock::new(schedule),
+            schedule_save: Mutex::new(()),
             dock_stats: RwLock::new(DockStats::default()),
             nav_waypoints: RwLock::new(VecDeque::new()),
             map: RwLock::new(map),
@@ -593,6 +595,9 @@ impl BrainState {
     }
 
     pub async fn save_schedule(&self) {
+        // Avoid racing an operator disable against the launch or completion
+        // writer. Both use the same on-disk rename target. Snapshot in order.
+        let _writer = self.schedule_save.lock().await;
         let path = self.cfg.read().await.data_dir.join("schedule.json");
         let sched = self.schedule.read().await.clone();
         let _ = tokio::task::spawn_blocking(move || {

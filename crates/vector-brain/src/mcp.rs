@@ -516,35 +516,7 @@ async fn call_tool(state: Arc<BrainState>, name: &str, args: Value) -> Value {
             let action = args["action"].as_str().unwrap_or("get");
             if action == "set" {
                 {
-                    let mut s = state.schedule.write().await;
-                    if let Some(en) = args["enabled"].as_bool() {
-                        s.enabled = en;
-                    }
-                    if let Some(sh) = args["start_hour"].as_u64() {
-                        s.start_hour = sh as u8;
-                    }
-                    if let Some(eh) = args["end_hour"].as_u64() {
-                        s.end_hour = eh as u8;
-                    }
-                    if let Some(iv) = args["interval_mins"].as_u64() {
-                        s.interval_mins = iv as u32;
-                    }
-                    if let Some(mr) = args["max_run_mins"].as_u64() {
-                        s.max_run_mins = mr as u32;
-                    }
-                    if let Some(mv) = args["min_launch_volts"].as_f64() {
-                        s.min_launch_volts = mv as f32;
-                    }
-                    if let Some(sn) = args["silent_night_mode"].as_bool() {
-                        s.silent_night_mode = sn;
-                    }
-                    if let Some(short) = args["short_survey"].as_bool() {
-                        s.short_survey = short;
-                    }
-                    if args["reset_failures"].as_bool().unwrap_or(false) {
-                        s.consecutive_dock_failures = 0;
-                    }
-                    s.sanitize();
+                    state.schedule.write().await.update_settings(&args);
                 }
                 state.save_schedule().await;
                 state.broadcast_schedule().await;

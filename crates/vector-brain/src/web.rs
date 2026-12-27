@@ -450,35 +450,7 @@ async fn api_set_schedule(
     Json(body): Json<Value>,
 ) -> Json<Value> {
     {
-        let mut s = state.schedule.write().await;
-        if let Some(en) = body["enabled"].as_bool() {
-            s.enabled = en;
-        }
-        if let Some(sh) = body["start_hour"].as_u64() {
-            s.start_hour = sh as u8;
-        }
-        if let Some(eh) = body["end_hour"].as_u64() {
-            s.end_hour = eh as u8;
-        }
-        if let Some(iv) = body["interval_mins"].as_u64() {
-            s.interval_mins = iv as u32;
-        }
-        if let Some(mr) = body["max_run_mins"].as_u64() {
-            s.max_run_mins = mr as u32;
-        }
-        if let Some(mv) = body["min_launch_volts"].as_f64() {
-            s.min_launch_volts = mv as f32;
-        }
-        if let Some(sn) = body["silent_night_mode"].as_bool() {
-            s.silent_night_mode = sn;
-        }
-        if let Some(short) = body["short_survey"].as_bool() {
-            s.short_survey = short;
-        }
-        if body["reset_failures"].as_bool().unwrap_or(false) {
-            s.consecutive_dock_failures = 0;
-        }
-        s.sanitize();
+        state.schedule.write().await.update_settings(&body);
     }
     state.save_schedule().await;
     state.broadcast_schedule().await;
