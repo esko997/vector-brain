@@ -441,6 +441,8 @@ pub struct TrialResult {
     pub stall_trips: u32,
     /// Controller ticks receiving a Stall report from the selected model.
     pub stall_report_ticks: u32,
+    /// Braking events from the relative wheel-speed check.
+    pub tread_slowdowns: u32,
     /// 100 ms simulation ticks in collision before visual handoff.
     pub homing_collision_ticks: u32,
     pub homing_ticks: u32,
@@ -1313,6 +1315,7 @@ fn run_trial(world: &World, cfg: &SimConfig, wheel_stalls: bool) -> TrialResult 
     let mut homing_ticks = 0;
     let mut stall_trips = 0u32;
     let mut stall_report_ticks = 0;
+    let mut tread_slowdowns = 0;
     let mut wheel_guard = crate::wheel_guard::WheelGuard::default();
     let mut max_retries = 0u8;
     let mut final_stage = "homing".to_string();
@@ -2549,6 +2552,7 @@ fn run_trial(world: &World, cfg: &SimConfig, wheel_stalls: bool) -> TrialResult 
                     cliff_trips,
                     stall_trips,
                     stall_report_ticks,
+                    tread_slowdowns,
                     homing_collision_ticks,
                     homing_ticks,
                     final_stage: "docked".to_string(),
@@ -2565,6 +2569,10 @@ fn run_trial(world: &World, cfg: &SimConfig, wheel_stalls: bool) -> TrialResult 
             }
         };
 
+        if act.tread_slowdown {
+            tread_slowdowns += 1;
+            anchored = false;
+        }
         if cfg.trace && mode == AutonomyMode::ReturningHome {
             println!(
                 "home t={} map=({:.1},{:.1},{:+.1}) next={:?} range={:?} ground=({:.1},{:.1},{:+.1}) touch={} trip={:?} request={:?} brake={}",
@@ -2735,6 +2743,7 @@ fn run_trial(world: &World, cfg: &SimConfig, wheel_stalls: bool) -> TrialResult 
                 cliff_trips,
                 stall_trips,
                 stall_report_ticks,
+                tread_slowdowns,
                 homing_collision_ticks,
                 homing_ticks,
                 final_stage: "docked".to_string(),
@@ -2772,6 +2781,7 @@ fn run_trial(world: &World, cfg: &SimConfig, wheel_stalls: bool) -> TrialResult 
         cliff_trips,
         stall_trips,
         stall_report_ticks,
+        tread_slowdowns,
         homing_collision_ticks,
         homing_ticks,
         final_stage,

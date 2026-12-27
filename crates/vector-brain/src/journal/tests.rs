@@ -320,6 +320,26 @@ async fn rail_contact_invalidates_position_and_only_the_immediate_pullout_shares
 }
 
 #[tokio::test]
+async fn a_tread_slowdown_ends_survey_trust_without_counting_a_stall() {
+    let dir = scratch();
+    let j = Journal::open(&dir, 1);
+    {
+        let mut l = j.live.write().await;
+        l.tracking.last_pose = pt(400., 20.);
+        l.tracking.anchored = true;
+        l.tracking.powered_since = Some(Instant::now());
+    }
+    j.event("tread_slowdown", "recheck route").await;
+    j.event("dock_attempt", "reacquired").await;
+    let l = j.live.read().await;
+    assert!(!l.tracking.anchored && l.tracking.powered_since.is_none());
+    assert!(l.data.history.events[0].located);
+    assert!(!l.data.history.events[1].located);
+    assert_eq!(l.data.history.stats().stuck, 0);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn grid_and_replay_share_the_anchor_and_the_first_packet_after_a_gap_is_excluded() {
     let dir = scratch();
     let j = Journal::open(&dir, 7);

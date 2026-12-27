@@ -1427,6 +1427,9 @@ async fn apply_nav_action(
         if act.dock_snag {
             state.journal.event("rail_contact", "Reverse interrupted by a possible ramp snag").await;
         }
+        if act.tread_slowdown {
+            state.journal.event("tread_slowdown", "Wheel speed fell under steady drive during the return").await;
+        }
         if act.dock_started {
             state.journal.event("dock_attempt", "Docking started off power").await;
             let mut ds = state.dock_stats.write().await;

@@ -66,6 +66,9 @@ pub struct NavAction {
     pub dock_started: bool,
     /// A reverse rail snag can invalidate the pose even with turning encoders.
     pub dock_snag: bool,
+    /// A sustained speed change can mean slip. Record a loss of map
+    /// confidence without inventing a physical obstacle or a stall.
+    pub tread_slowdown: bool,
     pub docked_success_ms: Option<u64>,
     pub dock_failed_reason: Option<&'static str>,
     pub nav_failed_reason: Option<(&'static str, String, &'static str)>,
@@ -416,6 +419,7 @@ impl HomingController {
                         self.brake_until_ms = now_ms.saturating_add(NAV_BLOCKED_REPLAN_MS);
                         self.blocked_since_ms = Some(now_ms);
                         act.stop_motors = true;
+                        act.tread_slowdown = true;
                         act.log = Some(("dock", "Treads slowed under steady drive, braking before replan".into()));
                         return act;
                     }

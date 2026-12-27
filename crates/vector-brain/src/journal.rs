@@ -408,11 +408,11 @@ impl Journal {
             }
         }
         live.data.history.record(now_ms(), p, located, kind, detail);
-        if kind == "rail_contact" {
+        if matches!(kind, "rail_contact" | "tread_slowdown") {
             live.tracking.scanner.close();
             live.tracking.last_snag = located.then(|| (Instant::now(), p));
             // A spinning tread can paint metres of impossible motion through
-            // the charger. Require power before trusting floor coordinates again.
+            // furniture or the charger. Require power before trusting floor coordinates again.
             live.tracking.anchored = false;
             live.tracking.powered_since = None;
         }

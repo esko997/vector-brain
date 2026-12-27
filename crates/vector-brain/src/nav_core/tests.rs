@@ -1799,7 +1799,8 @@ fn sustained_relative_slowdown_brakes_only_during_returning_home() {
             t.encoders[0].pos += ticks;
             t.encoders[1].pos -= ticks;
             let a = c.step(t.timestamp_ms, mode, &t, &v, true, &mut m, &mut path);
-            if i == 8 && mode == AutonomyMode::ReturningHome {
+            assert_eq!(a.tread_slowdown, i == 8 && mode == AutonomyMode::ReturningHome);
+            if a.tread_slowdown {
                 assert!(a.stop_motors && a.motors.is_none() && a.log.is_some());
                 assert!(c.brake_until_ms > t.timestamp_ms);
             } else {
