@@ -1784,6 +1784,33 @@ fn body_stop_interrupts_detour_and_latches_through_the_first_clear_packet() {
 }
 
 #[test]
+fn sustained_relative_slowdown_brakes_only_during_returning_home() {
+    for mode in [AutonomyMode::ReturningHome, AutonomyMode::Navigating] {
+        let mut c = HomingController::default();
+        let mut m = SpatialMap::default();
+        m.pose.x_mm = 1250.;
+        m.pose.yaw_rad = std::f32::consts::PI;
+        let mut path = VecDeque::from([(460., 0.)]);
+        let mut t = TelemetryFrame::default();
+        let v = VisionOverlay::default();
+        for i in 0..=8 {
+            let ticks = if i <= 4 { 45 } else { 28 };
+            t.timestamp_ms = 100 * i;
+            t.encoders[0].pos += ticks;
+            t.encoders[1].pos -= ticks;
+            let a = c.step(t.timestamp_ms, mode, &t, &v, true, &mut m, &mut path);
+            if i == 8 && mode == AutonomyMode::ReturningHome {
+                assert!(a.stop_motors && a.motors.is_none() && a.log.is_some());
+                assert!(c.brake_until_ms > t.timestamp_ms);
+            } else {
+                assert!(a.motors.is_some() && !a.stop_motors);
+            }
+        }
+        assert!(m.hazards.is_empty());
+    }
+}
+
+#[test]
 fn one_optical_slip_brakes_without_committing_to_a_detour() {
     let mut c = HomingController::default();
     let mut map = SpatialMap::default();
