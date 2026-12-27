@@ -11,6 +11,7 @@ pub(crate) fn router() -> Router<Shared> {
     Router::new()
         .route("/map", get(|| async { Html(include_str!("../map.html")) }))
         .route("/api/journal", get(journal))
+        .route("/api/survey", get(survey))
         .route("/api/journal/anchor", post(anchor))
         .route("/api/routes/save", post(save))
         .route("/api/routes/preview", post(preview))
@@ -35,19 +36,49 @@ struct Window {
     window: Option<String>,
 }
 
+impl Window {
+    fn bounds(&self, now: u64) -> Result<(&str, u64), String> {
+        let window = self.window.as_deref().unwrap_or("all");
+        let hours = match window {
+            "24h" => 24,
+            "7d" => 168,
+            "all" => return Ok((window, 0)),
+            _ => return Err("Choose 24h, 7d or all.".into()),
+        };
+        Ok((
+            window,
+            (now / history::HOUR).saturating_sub(hours - 1) * history::HOUR,
+        ))
+    }
+}
+
+async fn survey(State(state): State<Shared>, Query(q): Query<Window>) -> Json<Value> {
+    let now = now_ms();
+    let (window, since) = match q.bounds(now) {
+        Ok(range) => range,
+        Err(e) => return reply(Err(e)),
+    };
+    let (epoch, data, error) = {
+        let live = state.journal.live.read().await;
+        (
+            live.data.epoch,
+            live.data.survey.clone(),
+            live.storage_error
+                .clone()
+                .or_else(|| live.write_error.clone()),
+        )
+    };
+    Json(json!({
+        "version":1, "epoch":epoch, "window":window, "since_ms":since, "now_ms":now,
+        "survey":data.since(since), "storage_error":error,
+    }))
+}
+
 async fn journal(State(state): State<Shared>, Query(q): Query<Window>) -> Json<Value> {
     let now = now_ms();
-    let window = q.window.as_deref().unwrap_or("all");
-    let hours = match window {
-        "24h" => 24,
-        "7d" => 168,
-        "all" => 0,
-        _ => return reply(Err("Choose 24h, 7d or all.".into())),
-    };
-    let since = if hours == 0 {
-        0
-    } else {
-        (now / history::HOUR).saturating_sub(hours - 1) * history::HOUR
+    let (window, since) = match q.bounds(now) {
+        Ok(range) => range,
+        Err(e) => return reply(Err(e)),
     };
     let active = state
         .journal

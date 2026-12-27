@@ -145,6 +145,7 @@ pub fn capabilities_payload() -> Value {
             "battery_reading": true,
             "map_reset": true,
             "map_routes": true,
+            "range_survey": true,
             "ask": true,
             "say": true
         }

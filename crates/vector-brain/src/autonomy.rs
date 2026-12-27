@@ -1451,6 +1451,9 @@ async fn apply_nav_action(
             ds.last_result = "in_progress".to_string();
         }
         if let Some(st) = act.dock_stage {
+            if st == crate::nav_core::DockStage::Spinning180.as_str() {
+                state.journal.finish_survey().await;
+            }
             state.dock_stats.write().await.last_stage = st.to_string();
         }
         if let Some(dur_ms) = act.docked_success_ms {

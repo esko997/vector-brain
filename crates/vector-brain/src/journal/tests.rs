@@ -352,7 +352,18 @@ async fn canceled_dock_is_counted_once_and_does_not_become_a_failure() {
         state.set_mode(AutonomyMode::VisualDocking).await;
         state.journal.event("dock_attempt", "start").await;
         state.dock_stats.write().await.last_result = result.into();
-        if result == "in_progress" && state.journal.live.read().await.data.history.stats().dock_interruptions == 0 {
+        if result == "in_progress"
+            && state
+                .journal
+                .live
+                .read()
+                .await
+                .data
+                .history
+                .stats()
+                .dock_interruptions
+                == 0
+        {
             state.enter_transient_mode(AutonomyMode::Listening).await;
             state.enter_transient_mode(AutonomyMode::Thinking).await;
         }
@@ -370,7 +381,12 @@ async fn canceled_dock_is_counted_once_and_does_not_become_a_failure() {
     assert_eq!(h.stats().dock_attempts, 4);
     let mut old = serde_json::to_value(h.stats()).unwrap();
     old.as_object_mut().unwrap().remove("dock_interruptions");
-    assert_eq!(serde_json::from_value::<history::Stats>(old).unwrap().dock_interruptions, 0);
+    assert_eq!(
+        serde_json::from_value::<history::Stats>(old)
+            .unwrap()
+            .dock_interruptions,
+        0
+    );
     drop(l);
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -396,5 +412,49 @@ async fn canceled_patrol_cannot_resume_from_voice_or_manual_control() {
         assert!(!state.dock_stats.read().await.active_run_scheduled);
         assert_eq!(state.schedule.read().await.completed_runs, 0);
     }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn saved_ranges_are_scoped_to_one_powered_departure_and_never_resume_midway() {
+    let dir = scratch();
+    let j = Journal::open(&dir, 1);
+    let mut t = reading(10, 0);
+    let mut p = Pose2D::default();
+    t.on_charger = true;
+    t.charger_volts = 5.05;
+    j.observe(1, p, &t).await;
+    j.live.write().await.tracking.powered_since = Some(Instant::now() - Duration::from_secs(3));
+    t.timestamp_ms += 50;
+    j.observe(1, p, &t).await;
+    p.x_mm = 220.;
+    for t in [100, 150, 200] {
+        let mut r = reading(t, 2200);
+        r.prox.raw_range_mm = t as u16 + 48;
+        r.prox.signal_rate_mcps = 3000;
+        j.observe(1, p, &r).await;
+        j.observe(1, p, &r).await;
+    }
+    let before = serde_json::to_value(&j.live.read().await.data.survey).unwrap();
+    assert_eq!(before["trips"][0]["views"][0]["samples"], 2);
+    j.finish_survey().await;
+    for t in [250, 300] {
+        let mut r = reading(t, 2200);
+        r.prox.raw_range_mm = t as u16;
+        r.prox.signal_rate_mcps = 3000;
+        j.observe(1, p, &r).await;
+    }
+    j.flush().await.unwrap();
+    let restored = Journal::open(&dir, 1);
+    let l = restored.live.read().await;
+    assert_eq!(serde_json::to_value(&l.data.survey).unwrap(), before);
+    assert!(!l.tracking.anchored);
+    assert!(Journal::open(&dir, 2)
+        .live
+        .read()
+        .await
+        .data
+        .survey
+        .is_empty());
     std::fs::remove_dir_all(dir).unwrap();
 }

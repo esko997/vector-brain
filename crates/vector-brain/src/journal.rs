@@ -5,6 +5,7 @@ mod history;
 mod import;
 pub use import::import_journey;
 mod route;
+mod survey;
 #[cfg(test)]
 mod tests;
 
@@ -86,6 +87,8 @@ struct Archive {
     version: u32,
     epoch: u32,
     history: History,
+    #[serde(default, skip_serializing_if = "survey::Survey::is_empty")]
+    survey: survey::Survey,
     catalog: Catalog,
 }
 impl Archive {
@@ -94,6 +97,7 @@ impl Archive {
             version: 1,
             epoch,
             history: History::default(),
+            survey: survey::Survey::default(),
             catalog: Catalog::default(),
         }
     }
@@ -102,6 +106,7 @@ impl Archive {
 #[derive(Default)]
 struct Tracking {
     sampler: Sampler,
+    scanner: survey::Scanner,
     last: Option<(Instant, u32, u64)>,
     packet: Option<TelemetryFrame>,
     anchored: bool,
@@ -312,6 +317,10 @@ impl Journal {
             .then_some(live.data.epoch)
     }
 
+    pub(crate) async fn finish_survey(&self) {
+        self.live.write().await.tracking.scanner.close();
+    }
+
     pub(crate) async fn observe(&self, epoch: u32, pose: Pose2D, t: &TelemetryFrame) {
         let mut live = self.live.write().await;
         if live.data.epoch != epoch {
@@ -370,9 +379,17 @@ impl Journal {
         tracking.last_pose = p;
         tracking.last = Some((at, t.seq, t.timestamp_ms));
         tracking.packet = Some(t.clone());
+        let now = now_ms();
         *dirty |= tracking
             .sampler
-            .measure(&mut data.history, now_ms(), p, t, tracking.anchored);
+            .measure(&mut data.history, now, p, t, tracking.anchored);
+        let settled = tracking
+            .powered_since
+            .is_some_and(|p| p.elapsed() >= Duration::from_secs(2));
+        *dirty |=
+            tracking
+                .scanner
+                .sample(&mut data.survey, now, pose, t, tracking.anchored, settled);
         if t.safety_trip == SafetyTrip::Stall {
             tracking.anchored = false;
             tracking.powered_since = None;
@@ -394,6 +411,7 @@ impl Journal {
         }
         live.data.history.record(now_ms(), p, located, kind, detail);
         if kind == "rail_contact" {
+            live.tracking.scanner.close();
             live.tracking.last_snag = located.then(|| (Instant::now(), p));
             // A spinning tread can paint metres of impossible motion through
             // the charger. Require power before trusting floor coordinates again.
