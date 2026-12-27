@@ -15,7 +15,7 @@ fn healthy(t: &TelemetryFrame) -> bool {
         && !t.on_charger
         && !t.button_pressed
         && t.charger_volts < 0.6
-        && t.battery_flags & 0x8078 == 0
+        && crate::power::reading(t, true).1.is_none()
         && t.body_temp_c < 55
         && t.cliff_mask == 0
 }
@@ -74,6 +74,7 @@ impl Entry {
                 pulses: 0,
                 still: None,
                 stripe_side: None,
+                last_band: Band::Dark,
             })
         } else {
             None
@@ -91,8 +92,16 @@ pub(super) struct Crossing {
     heading: f32,
     budget: f32,
     pulses: u8,
-    still: Option<(u64, [i32; 2])>,
+    still: Option<(u64, [i32; 2], Band)>,
     stripe_side: Option<bool>,
+    last_band: Band,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Band {
+    Dark,
+    Stripe,
+    Transition,
 }
 
 fn hold() -> NavAction {
@@ -124,23 +133,34 @@ impl Crossing {
     }
     /// A stripe must remain on the same side. Near the upper lip the front
     /// channels can darken too. Demand both rear channels on the tray then.
-    fn footprint(&mut self, ir: [u16; 4], depth: f32) -> bool {
+    fn footprint(&mut self, ir: [u16; 4], depth: f32) -> Option<Band> {
         let [fl, fr, a, b] = ir;
         if fl.min(fr) < if depth < 39. { 300 } else { 100 } {
-            return false;
+            return None;
         }
         if [a, b].iter().all(|x| (85..=295).contains(x)) {
-            return true;
+            return Some(Band::Dark);
         }
         if depth > 61.
             || fl.min(fr) < 440
-            || !(85..=205).contains(&a.min(b))
+            || !(85..=260).contains(&a.min(b))
             || !(296..=500).contains(&a.max(b))
+            || self.last_band == Band::Transition
         {
-            return false;
+            return None;
         }
         let side = a > b;
-        *self.stripe_side.get_or_insert(side) == side
+        if a.min(b) > 205 {
+            // One sensor can enter the recessed bay first. Require the
+            // same stripe observed at the preceding stop and two bright
+            // fronts. The next stop must show both rear sensors dark.
+            return (self.stripe_side == Some(side)
+                && self.last_band == Band::Stripe
+                && (21.0..=50.0).contains(&depth)
+                && a.abs_diff(b) >= 125)
+                .then_some(Band::Transition);
+        }
+        (*self.stripe_side.get_or_insert(side) == side).then_some(Band::Stripe)
     }
 
     pub fn step(&mut self, now: u64, t: &TelemetryFrame, heading: f32, slip: bool) -> NavAction {
@@ -165,7 +185,10 @@ impl Crossing {
             || l.min(r) < -1.
             || (l - r).abs() > 6.5
             || !(-0.55..0.55).contains(&y)
-            || (dt >= 350 && y.abs() >= 0.13)
+            // Keep braking through the upper-lip oscillation. Sustained
+            // tilt terminates the attempt. While unsettled the independent
+            // 0.075 g motion gate below still forbids all power.
+            || (dt >= 700 && y.abs() >= 0.13)
             || t.cliffs.iter().any(|&v| v < 75)
         {
             return reject("ramp_limit");
@@ -200,11 +223,14 @@ impl Crossing {
             self.still = None;
             return hold();
         }
-        if !self.footprint(t.cliffs, depth) {
+        let Some(band) = self.footprint(t.cliffs, depth) else {
             return reject("ramp_footprint");
-        }
-        let Some((ms, at)) = self.still.filter(|&(_, at)| at == pos) else {
-            self.still = Some((t.timestamp_ms, pos));
+        };
+        let Some((ms, at, _)) = self
+            .still
+            .filter(|&(_, at, seen)| at == pos && seen == band)
+        else {
+            self.still = Some((t.timestamp_ms, pos, band));
             return hold();
         };
         if t.timestamp_ms - ms < 145 {
@@ -220,6 +246,7 @@ impl Crossing {
             return reject("ramp_travel_limit");
         }
         self.prev = pos;
+        self.last_band = band;
         self.pulses += 1;
         self.brake = now;
         self.still = None;
@@ -242,5 +269,44 @@ impl Crossing {
             )),
             ..Default::default()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_split_rear_transition_must_follow_a_known_stripe_and_end_in_a_dark_bay() {
+        let mut entry = Entry::default();
+        let mut t = TelemetryFrame {
+            seq: 1,
+            timestamp_ms: 10,
+            cliffs: [612; 4],
+            ..Default::default()
+        };
+        let origin = [640, -640];
+        t.encoders[0].pos = 300;
+        t.encoders[1].pos = -300;
+        assert!(entry.observe(100, &t, origin, 172., 0.).is_none());
+        t.seq += 1;
+        t.timestamp_ms += 300;
+        t.encoders[0].pos = 80;
+        t.encoders[1].pos = -80;
+        t.cliffs = [690, 820, 121, 127];
+        let mut c = entry.observe(400, &t, origin, 172., 0.).unwrap();
+        let split = [714, 824, 406, 228];
+        assert_eq!(c.footprint(split, 31.), None);
+        assert_eq!(c.footprint([704, 852, 420, 143], 25.), Some(Band::Stripe));
+        c.last_band = Band::Stripe;
+        assert_eq!(c.footprint([704, 852, 219, 420], 31.), None);
+        assert_eq!(c.footprint([148, 152, 406, 228], 31.), None);
+        assert_eq!(c.footprint([704, 852, 311, 228], 31.), None);
+        assert_eq!(c.footprint(split, 11.), None);
+        assert_eq!(c.footprint(split, 55.), None);
+        assert_eq!(c.footprint(split, 31.), Some(Band::Transition));
+        c.last_band = Band::Transition;
+        assert_eq!(c.footprint(split, 37.), None);
+        assert_eq!(c.footprint([714, 824, 406, 139], 37.), None);
+        assert_eq!(c.footprint([714, 824, 132, 230], 37.), Some(Band::Dark));
     }
 }

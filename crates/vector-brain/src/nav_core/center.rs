@@ -51,7 +51,7 @@ impl Center {
             && now - v.frame_ms < 450
             && t.safety_trip == SafetyTrip::None
             && !t.button_pressed
-            && t.battery_flags & 0x8078 == 0
+            && crate::power::reading(t, true).1.is_none()
             && t.body_temp_c < 55
             && !t.on_charger
             && t.charger_volts < 0.6
