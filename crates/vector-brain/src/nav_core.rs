@@ -118,6 +118,7 @@ pub struct HomingController {
     detour_until_ms: Option<u64>,
     detour_dir: f32,
     corridor: corridor::Corridor,
+    brake_until_ms: u64,
     replans: u8,
     contact: ContactDwell,
 }
@@ -126,6 +127,7 @@ impl HomingController {
     pub fn reset(&mut self) {
         self.active_mode = None;
         self.corridor = corridor::Corridor::default();
+        self.brake_until_ms = 0;
         self.contact = ContactDwell::default();
         self.goal = None;
         self.blocked_since_ms = None;
@@ -189,6 +191,7 @@ impl HomingController {
         if self.active_mode != Some(mode) || goal_changed {
             self.active_mode = Some(mode);
             self.corridor = corridor::Corridor::default();
+            self.brake_until_ms = 0;
             self.goal = cur_goal;
             self.started_at_ms = now_ms;
             self.wp_since_ms = now_ms;
@@ -234,9 +237,26 @@ impl HomingController {
 
         let range = telem.prox.filtered_range_mm();
         self.corridor.observe(now_ms, pose, range);
+        // Even a single body stop is significant. Losing sight of a
+        // corner, or the stall monitor clearing as the wheels stop,
+        // must not immediately reissue the previous forward command.
+        if matches!(telem.safety_trip, SafetyTrip::Cliff | SafetyTrip::Stall)
+            || (vision_fresh && vis.visual_slip)
+        {
+            self.brake_until_ms = now_ms.saturating_add(NAV_BLOCKED_REPLAN_MS);
+            self.blocked_since_ms.get_or_insert(now_ms);
+            self.detour_until_ms = None;
+            act.stop_motors = true;
+            return act;
+        }
+        if now_ms < self.brake_until_ms {
+            act.stop_motors = true;
+            return act;
+        }
+        let retry = std::mem::take(&mut self.brake_until_ms) != 0;
         let front_blocked = range.is_some_and(|d| d < 115)
             || self.corridor.blocked(pose)
-            || map.is_near_keepout_line(
+            || map.is_in_hazard(
                 pose.x_mm + 130.0 * pose.yaw_rad.cos(),
                 pose.y_mm + 130.0 * pose.yaw_rad.sin(),
             );
@@ -248,9 +268,7 @@ impl HomingController {
                 if rem_ms > 550 {
                     act.motors = Some((0.42 * self.detour_dir, -0.42 * self.detour_dir, 0.0, 0.0, 220));
                 } else {
-                    let clear = !front_blocked
-                        && !matches!(telem.safety_trip, SafetyTrip::Cliff | SafetyTrip::Stall)
-                        && !vis.visual_slip;
+                    let clear = !front_blocked;
                     if clear {
                         act.motors = Some((0.40, 0.40, 0.0, 0.0, 220));
                     } else {
@@ -272,7 +290,7 @@ impl HomingController {
                 let dx = wx - pose.x_mm;
                 let dy = wy - pose.y_mm;
                 let dist = (dx * dx + dy * dy).sqrt();
-                if dist < 95.0 {
+                if dist < 95.0 && !retry {
                     waypoints.pop_front();
                     self.wp_since_ms = now_ms;
                     return act;
@@ -280,9 +298,7 @@ impl HomingController {
                 let desired_yaw = dy.atan2(dx);
                 let err = normalize_angle(desired_yaw - pose.yaw_rad);
                 let obstacle = front_blocked;
-                let blocked_now = (obstacle && err.abs() <= 0.35)
-                    || matches!(telem.safety_trip, SafetyTrip::Cliff | SafetyTrip::Stall)
-                    || vis.visual_slip;
+                let blocked_now = retry || (obstacle && err.abs() <= 0.35);
                 if blocked_now {
                     if self.blocked_since_ms.is_none() {
                         self.blocked_since_ms = Some(now_ms);
@@ -296,7 +312,7 @@ impl HomingController {
                 let wp_stuck = now_ms.saturating_sub(self.wp_since_ms) >= NAV_WAYPOINT_TIMEOUT_MS;
                 if blocked || wp_stuck {
                     let goal = self.goal.unwrap_or((wx, wy));
-                    if blocked && (goal.0 - pose.x_mm).hypot(goal.1 - pose.y_mm) < 250.0 {
+                    if !retry && blocked && (goal.0 - pose.x_mm).hypot(goal.1 - pose.y_mm) < 250.0 {
                         waypoints.clear();
                         return act;
                     }
