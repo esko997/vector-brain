@@ -405,6 +405,7 @@ pub struct DockingController {
     roll_brake: Option<RollBrake>,
     seating: Option<seat::Seating>,
     tagged: bool,
+    printed_id_required: bool,
     center_tag: center::Center,
     confirmed_tray: bool,
     paired_turn: bool,
@@ -465,6 +466,7 @@ impl Default for DockingController {
             roll_brake: None,
             seating: None,
             tagged: false,
+            printed_id_required: false,
             center_tag: center::Center::default(),
             confirmed_tray: false,
             paired_turn: false,
@@ -507,7 +509,13 @@ impl DockingController {
     /// A decoded ID 0 identifies this dock for the rest of this return,
     /// including retries facing away from the charger.
     pub fn requires_tag(&self) -> bool {
-        self.tagged
+        self.tagged || self.printed_id_required
+    }
+
+    /// Pin identity from the first observation of a marked short survey.
+    /// A camera frame must still supply the marker and the physical plaque.
+    pub(crate) fn require_printed_id(&mut self) {
+        self.printed_id_required = true;
     }
 
     /// Signed yaw error from the commanded outward heading while reversing.
@@ -579,7 +587,12 @@ impl DockingController {
         let inconsistent = wrong_way
             || range.is_some_and(|d| d < 190 && vis.charger_dist_mm > 330.)
             || (self.retries > 0 && vis.charger_dist_mm > 425.);
-        let source_ok = !self.tagged || vis.charger_source == "apriltag";
+        let source_ok = if self.printed_id_required {
+            vis.charger_source == "apriltag"
+                && vis.detected_tags.iter().any(|t| t.id == 0 && t.bit_errors <= 1)
+        } else {
+            !self.tagged || vis.charger_source == "apriltag"
+        };
         let charger_seen = if source_ok && vis.charger_detected && !inconsistent && vision_fresh && vis.frame_seq != 0
             && vis.frame_ms <= now_ms && now_ms - vis.frame_ms <= 700 {
             if vis.charger_source == "apriltag" {
@@ -732,6 +745,9 @@ impl DockingController {
                             vis.charger_source, vis.charger_cx_norm, vis.charger_dist_mm
                         ),
                     ));
+                } else if full_360_done && self.printed_id_required {
+                    self.reset();
+                    return failed_stop("dock_tag_not_found");
                 } else if full_360_done && self.search_relocates < 4 {
                     // Finished a true gyro-verified 360° step-scan (or snagged mid-spin) without
                     // seeing the dock: relocate to a clearer vantage!

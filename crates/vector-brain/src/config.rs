@@ -22,6 +22,10 @@ pub struct MappingSchedule {
     /// This limits exploration. Return maneuvers can leave the departure lane.
     #[serde(default)]
     pub short_survey: bool,
+    /// Opt in only when the temporary ID 0 is mounted. Applies at the next
+    /// short launch. An unsuccessful scan stops without a blind relocation.
+    #[serde(default)]
+    pub short_require_tag: bool,
     /// Epoch ms when the last scheduled run launched
     #[serde(default)]
     pub last_run_ms: u64,
@@ -51,6 +55,7 @@ impl Default for MappingSchedule {
             min_launch_volts: 4.00,
             silent_night_mode: true,
             short_survey: false,
+            short_require_tag: false,
             last_run_ms: 0,
             consecutive_dock_failures: 0,
             completed_runs: 0,
@@ -89,6 +94,9 @@ impl MappingSchedule {
         }
         if let Some(short) = values["short_survey"].as_bool() {
             self.short_survey = short;
+        }
+        if let Some(required) = values["short_require_tag"].as_bool() {
+            self.short_require_tag = required;
         }
         if values["reset_failures"].as_bool() == Some(true) {
             self.consecutive_dock_failures = 0;
@@ -549,13 +557,17 @@ mod tests {
     fn old_schedules_load_without_short_surveys_and_new_ones_preserve_launch_limits() {
         let mut value = serde_json::to_value(MappingSchedule::default()).unwrap();
         value.as_object_mut().unwrap().remove("short_survey");
+        value.as_object_mut().unwrap().remove("short_require_tag");
         let mut s: MappingSchedule = serde_json::from_value(value).unwrap();
-        assert!(!s.short_survey && !s.enabled);
+        assert!(!s.short_survey && !s.short_require_tag && !s.enabled);
+        s.update_settings(&serde_json::json!({"short_require_tag":true}));
+        s.update_settings(&serde_json::json!({"short_require_tag":"false"}));
+        assert!(s.short_require_tag && !s.short_survey && !s.enabled);
         s.short_survey = true;
         s.interval_mins = 1;
         s.sanitize();
         let s: MappingSchedule = serde_json::from_value(serde_json::to_value(s).unwrap()).unwrap();
-        assert!(s.short_survey && !s.enabled);
+        assert!(s.short_survey && s.short_require_tag && !s.enabled);
         assert_eq!(s.interval_mins, 20);
         assert!(!s.due_to_launch(10_000_000, 0, true, 4.08));
     }

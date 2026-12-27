@@ -1657,3 +1657,63 @@ fn an_axis_rejection_before_staging_cannot_expire_a_new_paired_check() {
         }
     }
 }
+
+#[test]
+fn a_marked_survey_rejects_lookalikes_before_the_first_tag_and_after_loss() {
+    let mut m = SpatialMap::default();
+    m.pose.yaw_rad = std::f32::consts::PI;
+    let t = TelemetryFrame::default();
+    for (source, id, bit_errors, acquire) in [
+        ("charger_cnn", Some(0), 0, false),
+        ("native_chevron", None, 0, false),
+        ("visual_memory", None, 0, false),
+        ("apriltag", None, 0, false),
+        ("apriltag", Some(3), 0, false),
+        ("apriltag", Some(0), 2, false),
+        ("apriltag", Some(0), 1, true),
+        ("apriltag", Some(0), 0, true),
+    ] {
+        let mut c = DockingController {
+            active: true, stage: DockStage::Searching, ..Default::default()
+        };
+        c.require_printed_id();
+        let mut v = image(41, 1000, 0.);
+        v.charger_source = source.into();
+        if let Some(id) = id {
+            v.detected_tags.push(crate::state::DetectedTagUi {
+                id, bit_errors, paired: false, exposures: 1, contrast_recovered: false,
+                cx_norm: 0., cy_norm: -0.2, dist_mm: 220., quad: None,
+            });
+        }
+        let a = c.step(1000, &t, &v, true, 0.2, None, &mut m);
+        assert!(c.requires_tag());
+        assert_eq!(c.tagged, acquire, "{source} {id:?} {bit_errors}");
+        if acquire {
+            assert!(a.stop_motors);
+            assert_eq!(c.stage, DockStage::Approaching);
+            let other = image(42, 1100, 0.);
+            let lost = c.step(1100, &t, &other, true, 0.2, None, &mut m);
+            assert!(lost.stop_motors && lost.motors.is_none());
+            assert!(c.requires_tag());
+        } else {
+            assert_eq!(c.stage, DockStage::Searching);
+            assert!(a.motors.is_none_or(|(l, r, ..)| (l+r).abs() < 0.001));
+        }
+    }
+}
+
+#[test]
+fn a_marked_search_stops_without_relocating_and_resets_the_next_attempt() {
+    let mut c = DockingController {
+        active: true, stage: DockStage::Searching, ..Default::default()
+    };
+    c.require_printed_id();
+    let t = TelemetryFrame::default();
+    let a = step(&mut c, 23_000, &t, &image(41, 23_000, 0.));
+    assert!(a.stop_motors && a.motors.is_none());
+    assert_eq!(a.next_mode, Some(AutonomyMode::Idle));
+    assert_eq!(a.dock_failed_reason, Some("dock_tag_not_found"));
+    assert!(!c.requires_tag() && !c.active);
+    assert!(step(&mut c, 24_000, &t, &VisionOverlay::default()).dock_started);
+    assert!(!c.requires_tag());
+}

@@ -21,13 +21,17 @@ const cutoff = options.includes('--cutoff');
 const cancel = options.includes('--cancel-recharge');
 const field = options.includes('--field-tray');
 const stopExit = options.includes('--stop-on-exit');
+const marked = options.includes('--require-tag');
+const hideTag = options.includes('--hide-tag');
+if(marked && !short)throw Error('--require-tag needs --short-survey');
+if(hideTag && (!marked || two || stopExit))throw Error('--hide-tag needs a single marked return');
 if(cutoff && !(short && two))throw Error('--cutoff needs --short-survey --two-cycles');
 if(cancel && !cutoff)throw Error('--cancel-recharge needs --cutoff');
 if(stopExit && (!short || two))throw Error('--stop-on-exit needs a single --short-survey');
 const firstReadyMs = powerCheck ? 13500 : 5000;
 if (!simPath || typeof WebSocket === 'undefined' ||
-    options.some(o => !['--two-cycles', '--trace', '--no-stripe', '--power-check', '--short-survey', '--cutoff', '--cancel-recharge', '--stop-on-exit', '--field-tray'].includes(o))) {
-  throw Error('node scripts/test-dock-cycles.mjs BRAIN SIM [--two-cycles] [--no-stripe] [--power-check] [--short-survey] [--cutoff [--cancel-recharge]] [--stop-on-exit] [--field-tray] [--trace]');
+    options.some(o => !['--two-cycles', '--trace', '--no-stripe', '--power-check', '--short-survey', '--cutoff', '--cancel-recharge', '--stop-on-exit', '--field-tray', '--require-tag', '--hide-tag'].includes(o))) {
+  throw Error('node scripts/test-dock-cycles.mjs BRAIN SIM [--two-cycles] [--no-stripe] [--power-check] [--short-survey] [--cutoff [--cancel-recharge]] [--stop-on-exit] [--field-tray] [--require-tag [--hide-tag]] [--trace]');
 }
 
 for (const path of [brainPath, simPath]) accessSync(resolve(path), constants.X_OK);
@@ -157,6 +161,8 @@ function command({data}) {
     motor.set(issued,c);
     if(stopping && !brakeAt && c.type==='emergency_stop')brakeAt=Date.now();
     if(c.left||c.right) {
+      if(hideTag && mode==='visual_docking' && Math.abs(c.left+c.right)>.01)
+        fail(Error('Translated during printed tag search'));
       if(brakeAt || cancelled)fail(Error('Motion after stop'));
       // Approximate the whole encoder response to an isolated tray pulse.
       // The two treads trade the lead while crossing the upper lip. The
@@ -284,7 +290,7 @@ function sample() {
   if(now>=nextFrame) {
     nextFrame=now+(contact && now-onSince>10000 ? 1000:200);
     camera.stdin.write(JSON.stringify({x,y,yaw,pitch,omega,light:t.flashlight,
-      stripe:stripe && departures<2,acquired_ms:now,frame:++frame})+'\n');
+      stripe:stripe && departures<2,...(hideTag?{hide_tag:true}:{}),acquired_ms:now,frame:++frame})+'\n');
   }
   while(queued.length&&queued[0].due<=now)ws.send(queued.shift().bytes);
 }
@@ -305,7 +311,8 @@ async function test() {
   tick=setInterval(()=>{try{sample()}catch(e){fault=e}},25);
   // Saving the short option must leave a disabled schedule disabled.
   if(short) {
-    const saved=await api('schedule',{short_survey:true});
+    const saved=await api('schedule',{short_survey:true,short_require_tag:marked});
+    assert.equal(saved.schedule.short_require_tag,marked);
     assert.equal(saved.schedule.short_survey,true);
     assert.equal(saved.schedule.enabled,false);
   }
@@ -313,7 +320,9 @@ async function test() {
     max_run_mins:2,min_launch_volts:4.0,silent_night_mode:true});
   assert.equal(settings.schedule.enabled,true);
   if(short)assert.equal(settings.schedule.short_survey,true);
+  assert.equal(settings.schedule.short_require_tag,marked);
   const shortReturns = new Set();
+  let sawScan=false, rejectedAt=0, policyChanged=false;
   let fromCutoff=false;
   let stage='',lastState='',lastLog=0;
   for(;;){
@@ -396,6 +405,37 @@ async function test() {
       await checkMetrics(1,false,false);
       log('Passed canceled recharge beyond the next launch time');
       return;
+    }
+    if(hideTag) {
+      if(mode==='visual_docking') {
+        assert.ok(['','pre_posture','searching'].includes(stage),'Unexpected stage '+stage);
+        if(stage==='searching')sawScan=true;
+        if(sawScan && !policyChanged) {
+          const edit=await api('schedule',{short_require_tag:false});
+          assert.equal(edit.schedule.short_require_tag,false);
+          policyChanged=true;
+        }
+      }
+      if(schedule.consecutive_dock_failures || rejectedAt) {
+        assert.ok(sawScan && policyChanged && departures===1 && !t.on_charger);
+        assert.equal(schedule.completed_runs,0);
+        assert.equal(d.successes,0);
+        assert.equal(d.attempts,1);
+        assert.equal(schedule.consecutive_dock_failures,1);
+        if(!rejectedAt) {
+          assert.ok(status.logs.some(l=>l.message.includes('dock_tag_not_found')));
+          rejectedAt=Date.now();
+          cancelled=true;
+        } else if(Date.now()-rejectedAt>4000) {
+          assert.equal(mode,'idle');
+          assert.equal(d.active_run_scheduled,false);
+          log('Passed hidden tag, no translation, no relocation or retry, one failed attempt');
+          return;
+        }
+      }
+      if(Date.now()-started>60000)throw Error('Missing tag did not stop in time');
+      await pause(80);
+      continue;
     }
     if(schedule.consecutive_dock_failures || (departures>completed && !d.active_run_scheduled && d.last_result!=='docked' && schedule.completed_runs===completed)) {
       throw Error('Interrupted or failed: '+JSON.stringify([d,status.logs.slice(-4)]));

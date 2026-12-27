@@ -148,6 +148,7 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
     let mut scheduled_run_deadline: Option<Instant> = None;
     let mut scheduled_silent = false;
     let mut short_revision = None;
+    let mut short_require_tag = false;
     let mut recharge = None;
 
     let mut tick = tokio::time::interval(Duration::from_millis(100));
@@ -267,9 +268,12 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                     vision_stale_marked = false;
 
                     let sample_ms = ts.saturating_sub(frame_at.elapsed().as_millis() as u64);
+                    let marked = short_require_tag && scheduled_run_deadline.is_some();
+                    let weak_id = marked && vres.charger_source == "apriltag"
+                        && !vres.tags.iter().any(|t| t.id == 0 && t.bit_errors <= 1);
                     let observation = charger_confirm.observe(
-                        &vres, sample_ms, telem.cam_luma, telem.flashlight, docking.requires_tag(),
-                        telem.on_charger || points_away || docking.using_outward_view(),
+                        &vres, sample_ms, telem.cam_luma, telem.flashlight, marked || docking.requires_tag(),
+                        telem.on_charger || points_away || docking.using_outward_view() || weak_id,
                     );
                     let confirmed_charger = observation.confirmed;
                     latest_fp = Some(vres.fingerprint);
@@ -450,6 +454,7 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
             scheduled_run_deadline = None;
             scheduled_silent = false;
             short_revision = None;
+            short_require_tag = false;
         }
         let quiet = cfg.is_quiet_hours_now();
         let fl_policy = *state.flashlight_policy.read().await;
@@ -650,7 +655,8 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                     sched.last_run_ms = now_epoch;
                     sched.last_charge = None;
                     let timing = (sched.max_run_mins, sched.silent_night_mode,
-                        sched.short_survey.then_some(sched.revision));
+                        sched.short_survey.then_some(sched.revision),
+                        sched.short_survey && sched.short_require_tag);
                     drop(sched);
                     state.journal.stop_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     state.dock_stats.write().await.active_run_scheduled = true;
@@ -660,7 +666,7 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                     None
                 }
             };
-            if let Some((max_mins, silent, revision)) = launch {
+            if let Some((max_mins, silent, revision, marked)) = launch {
                 let short = revision.is_some();
                 let recharged = crate::power::schedule_voltage(&telem).is_none();
                 recharge = None;
@@ -670,6 +676,9 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                 departure = Some((Instant::now(), departure::Departure::new(&telem)));
                 roam_sub = RoamSubState::DockRollout;
                 short_revision = revision;
+                // Capture this policy with the launch. Settings changed in
+                // flight must never weaken the current return.
+                short_require_tag = marked;
                 scheduled_run_deadline = Some(Instant::now() + Duration::from_secs(max_mins as u64 * 60));
                 scheduled_silent = silent;
                 state.save_schedule().await;
@@ -678,8 +687,8 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                     .log(
                         "schedule",
                         format!(
-                            "Launching scheduled mapping patrol (max {}m, silent={}, short={}, verified recharge={})",
-                            max_mins, silent, short, recharged
+                            "Launching scheduled mapping patrol (max {}m, silent={}, short={}, verified recharge={}, require ID 0={})",
+                            max_mins, silent, short, recharged, marked
                         ),
                     )
                     .await;
@@ -1369,6 +1378,9 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                 let vis = state.vision.read().await.clone();
                 let act = {
                     let mut map = state.map.write().await;
+                    if short_require_tag && scheduled_run_deadline.is_some() {
+                        docking.require_printed_id();
+                    }
                     let before = docking.stage;
                     let now = now_ms();
                     let action = docking.step(

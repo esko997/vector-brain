@@ -162,8 +162,10 @@ input[type="range"] { flex: 1; accent-color: var(--accent); }
       <label>Max <input id="schMax" type="number" min="2" max="25" value="8" style="width:40px;background:#0c1118;color:var(--text);border:1px solid #263549;border-radius:5px;padding:3px 4px">m</label>
       <label><input id="schSilent" type="checkbox" checked> Silent</label>
       <label title="Return after clearing the base. Docking may take more space."><input id="schShort" type="checkbox"> Short survey · return after rollout</label>
+      <label id="tagRequirement" hidden><input id="schTag" type="checkbox" aria-describedby="tagHint"> Require charger tag 0</label>
       <button onclick="saveSchedule()">Save</button>
     </div>
+    <div id="tagHint" style="font-size:12px;color:var(--muted);margin-top:6px" hidden>Short surveys only. Mount ID 0 above the charger. If a scan misses the tag, Vector stops away from power. Changes apply at the next launch.</div>
     <div id="chargeProgress" style="font-size:12px;color:var(--muted);margin-top:6px" hidden></div>
 
     <h2><span>Event &amp; Conversation Log</span></h2>
@@ -297,6 +299,8 @@ function applyScheduleUi(sched, ds, forceInputs=false) {
       document.getElementById('schMax').value = sched.max_run_mins ?? 8;
       document.getElementById('schSilent').checked = sched.silent_night_mode !== false;
       document.getElementById('schShort').checked = sched.short_survey === true;
+      document.getElementById('schTag').checked = sched.short_require_tag === true;
+      syncTagRequirement();
       schedHydrated = true;
     }
   }
@@ -312,6 +316,13 @@ async function toggleSchedule() {
   const res = await postJson('/api/schedule', change);
   applyScheduleUi(res.schedule, res.dock_stats, true);
 }
+function syncTagRequirement() {
+  const short = document.getElementById('schShort').checked;
+  document.getElementById('tagRequirement').hidden = !short;
+  document.getElementById('tagHint').hidden = !short || !document.getElementById('schTag').checked;
+}
+document.getElementById('schShort').addEventListener('change', syncTagRequirement);
+document.getElementById('schTag').addEventListener('change', syncTagRequirement);
 function scheduleInputs() {
   const hour = (id, fallback) => {
     const value = parseInt(document.getElementById(id).value, 10);
@@ -323,7 +334,8 @@ function scheduleInputs() {
     interval_mins: parseInt(document.getElementById('schInt').value, 10) || 90,
     max_run_mins: parseInt(document.getElementById('schMax').value, 10) || 8,
     silent_night_mode: document.getElementById('schSilent').checked,
-    short_survey: document.getElementById('schShort').checked
+    short_survey: document.getElementById('schShort').checked,
+    short_require_tag: document.getElementById('schTag').checked
   };
 }
 async function saveSchedule() {

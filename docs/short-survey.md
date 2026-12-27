@@ -8,6 +8,12 @@ The charger supplies an origin for the map. Both the body and host clocks must a
 
 [Charging evidence](battery-status.md) determines whether the next scheduled launch can proceed. A first launch needs active charging. After a successful short survey, the same process can use a continuously observed recharge for a limited period after cutoff. A schedule edit clears this history. Disable the schedule to prevent future launches and use Stop to interrupt motion.
 
+## When the printed tag is mounted
+
+**Require charger tag 0** is an optional protection against familiar-looking furniture during a short survey. Its setting is `short_require_tag` on the same API. The default is off. Mount the printed ID 0 above the physical backplate and leave the backplate visible. Saving the option alone does not start a run. The controller takes the choice at launch and keeps it through that return, even if the next launch's settings change. It does not apply to manual returns or longer patrols.
+
+This option accepts only a decoded ID 0 with at most one corrected bit for visual acquisition. An ordinary image match cannot substitute for the tag. The print can guide a search, but alignment for the final turn still needs independent evidence from the backplate. If the first search sweep misses the marker, Vector stops with `dock_tag_not_found` without driving to try another vantage point. **He may be off power and need assistance.** Test while present, especially if the lighting or mount has changed.
+
 ## Isolated loopback test
 
 Build both release binaries and run the test with Node.js 22 or newer. The test creates a temporary private map and uses only loopback sockets. It launches its own brain process with an isolated configuration. It cannot attach to an existing robot. The two-cycle option takes a little over 20 real minutes, including the production interval between launches.
@@ -16,6 +22,8 @@ Build both release binaries and run the test with Node.js 22 or newer. The test 
 cargo build --release --locked -p vector-brain -p vector-sim
 node scripts/test-dock-cycles.mjs target/release/vector-brain target/release/vector-sim --short-survey --two-cycles --trace
 node scripts/test-dock-cycles.mjs target/release/vector-brain target/release/vector-sim --power-check --trace
+node scripts/test-dock-cycles.mjs target/release/vector-brain target/release/vector-sim --short-survey --field-tray --require-tag --trace
+node scripts/test-dock-cycles.mjs target/release/vector-brain target/release/vector-sim --short-survey --field-tray --require-tag --hide-tag --trace
 node scripts/test-dock-cycles.mjs target/release/vector-brain target/release/vector-sim --short-survey --stop-on-exit --trace
 node scripts/test-dock-cycles.mjs target/release/vector-brain target/release/vector-sim --short-survey --two-cycles --cutoff --trace
 node scripts/test-dock-cycles.mjs target/release/vector-brain target/release/vector-sim --short-survey --two-cycles --cutoff --cancel-recharge --trace

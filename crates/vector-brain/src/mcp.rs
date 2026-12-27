@@ -149,6 +149,7 @@ pub fn tools_list() -> Value {
                         "min_launch_volts": { "type": "number" },
                         "silent_night_mode": { "type": "boolean" },
                         "short_survey": { "type": "boolean", "description": "Return at the end of the guarded departure without entering free exploration. This does not limit docking maneuvers." },
+                        "short_require_tag": { "type": "boolean", "description": "On the next short survey require the printed charger ID 0. A failed scan stops in place. Leave off without the print." },
                         "reset_failures": { "type": "boolean" }
                     },
                     "required": ["action"]

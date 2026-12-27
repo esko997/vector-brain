@@ -20,6 +20,8 @@ struct Sample {
     acquired_ms: u64,
     light: FlashlightMode,
     stripe: bool,
+    #[serde(default)]
+    hide_tag: bool,
 }
 
 fn snap(world: &World, sample: Sample) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
@@ -45,7 +47,7 @@ fn snap(world: &World, sample: Sample) -> Result<Vec<u8>, Box<dyn std::error::Er
         sample.light,
         Some(9.),
         Some(stripe),
-        Some(PairedTagRender::id0_dim_mount()),
+        (!sample.hide_tag).then(PairedTagRender::id0_dim_mount),
         &mut rng,
     );
     let stamp = CameraStamp {
@@ -90,6 +92,7 @@ mod tests {
                 acquired_ms: 2489,
                 light: FlashlightMode::FullWhite,
                 stripe: false,
+                hide_tag: false,
             },
         )
         .unwrap();

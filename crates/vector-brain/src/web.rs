@@ -140,6 +140,7 @@ pub fn capabilities_payload() -> Value {
             "clear_hazards": true,
             "quiet_hours": true,
             "scheduled_mapping": true,
+            "short_require_tag": true,
             "dock_stats": true,
             "battery_gauge": true,
             "battery_reading": true,
@@ -465,14 +466,15 @@ async fn api_set_schedule(
         .log(
             "schedule",
             format!(
-                "Updated mapping schedule: enabled={} window={:02}:00-{:02}:00 every {}m (max {}m, silent={}, short={})",
+                "Updated mapping schedule: enabled={} window={:02}:00-{:02}:00 every {}m (max {}m, silent={}, short={}, require ID 0={})",
                 schedule.enabled,
                 schedule.start_hour,
                 schedule.end_hour,
                 schedule.interval_mins,
                 schedule.max_run_mins,
                 schedule.silent_night_mode,
-                schedule.short_survey
+                schedule.short_survey,
+                schedule.short_require_tag
             ),
         )
         .await;
