@@ -57,6 +57,44 @@ pub fn suite() -> Vec<(World, SimConfig)> {
     result
 }
 
+/// Blind comparison grid. Vary turn direction, individual wheel strengths,
+/// gyro bias, the installation of the marker and image delivery separately.
+/// The matched-pose suites intentionally correlate several of these terms.
+pub fn varied() -> Vec<(World, SimConfig)> {
+    use crate::render::SimpleRng;
+    let base = crate::field_tray::suite();
+    let mut rng = SimpleRng::new(74_109);
+    let mut tests = Vec::new();
+    for i in 0..72 {
+        let (world, mut cfg) = base[20 * (i % 3)].clone();
+        cfg.seed = 2600 + i as u64;
+        cfg.scenario = "varied_approach".into();
+        let departing = i % 2 == 0;
+        cfg.start_x_mm = if departing { 444. } else { 298. } + 18. * rng.signed();
+        cfg.start_y_mm = 32. * rng.signed();
+        cfg.start_yaw_rad = (if departing { 0. } else { 180. } + 5. * rng.signed()).to_radians();
+        cfg.left_wheel_scale = 1. + 0.04 * rng.signed();
+        cfg.right_wheel_scale = 1. + 0.04 * rng.signed();
+        cfg.gyro_bias_dps = 0.35 * rng.signed();
+        cfg.battery_volts = 3.93 + 0.16 * rng.signed();
+        cfg.camera_delay_ticks = if rng.signed() < -0.35 { 3 } else { 2 };
+        let hw = cfg.hardware.as_mut().unwrap();
+        hw.camera_stream = Some(Camera {
+            drop_rad: 0.067 + 0.035 * rng.signed(),
+        });
+        hw.luma_cap = 7. + 3. * rng.signed();
+        let tag = hw.paired_tag.as_mut().unwrap();
+        tag.offset_y_mm = 8. * rng.signed();
+        tag.recess_mm = 12. + 6. * rng.signed();
+        tag.offset_z_mm = 3. * rng.signed();
+        tag.roll_rad = (1.5 * rng.signed()).to_radians();
+        tag.plaque_illum_scale = 0.36 + 0.10 * rng.signed();
+        tag.contrast_scale = 0.8 + 0.12 * rng.signed();
+        tests.push((world, cfg));
+    }
+    tests
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

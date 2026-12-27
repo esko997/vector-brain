@@ -1828,7 +1828,9 @@ fn main() {
             .windows(2)
             .any(|w| w[0] == "--suite" && (w[1] == "paired" || w[1] == "paired-alcove"));
 
-    let suite = if args.iter().any(|s| s == "--stream-approach") {
+    let suite = if args.iter().any(|s| s == "--varied-approach") {
+        stream::varied()
+    } else if args.iter().any(|s| s == "--stream-approach") {
         stream::suite()
     } else if args.iter().any(|s| s == "--offset-approach") {
         field_tray::offset_suite()
