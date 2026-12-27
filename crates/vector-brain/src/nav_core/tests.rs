@@ -1242,3 +1242,36 @@ fn distinct_second_lip_after_lower_ramp_check_requires_new_level_readings() {
         }
     }
 }
+
+#[test]
+fn completed_tray_alignment_is_not_undone_by_a_drifted_axis_on_reacquisition() {
+    for (measured, slipped) in [(true, false), (true, true), (false, false)] {
+        let mut m = SpatialMap::default();
+        m.pose.yaw_rad = 2.90;
+        let mut c = DockingController {
+            active: true,
+            stage: DockStage::AlignCenterline,
+            tray_alignment: measured,
+            align_turning_to_charger: true,
+            align_charger_xy: (-260., 64.),
+            align_maneuvers: 1,
+            ..Default::default()
+        };
+        let t = TelemetryFrame::default();
+        let mut v = VisionOverlay { visual_slip: slipped, ..Default::default() };
+        c.step(100, &t, &v, true, 0.2, None, &mut m);
+        assert_eq!(c.stage, DockStage::Searching);
+        let completed = measured && !slipped;
+        assert_eq!(c.tray_staged, completed);
+        v = image(2, 300, 8.);
+        v.charger_pose_3d.as_mut().unwrap().forward_mm = 280.;
+        v.charger_dist_mm = 280.;
+        c.step(300, &t, &v, true, 0.2, None, &mut m);
+        assert_eq!(c.stage, DockStage::Approaching);
+        v.frame_seq += 1;
+        v.frame_ms = 500;
+        c.step(500, &t, &v, true, 0.2, None, &mut m);
+        assert_eq!(c.stage == DockStage::AlignCenterline, !completed);
+        assert_eq!(c.align_maneuvers, if completed { 1 } else { 2 });
+    }
+}
