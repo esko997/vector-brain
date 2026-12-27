@@ -36,3 +36,15 @@ target/release/vector-sim --survey-approach --report /tmp/vector-survey.json
 `--survey-approach` starts off the charger and exercises the navigation controller in the simulator. It does not exercise the schedule. Compare seeds 1700–1719, which have a long reflective stripe, with 1800–1819, which use the same starting poses, a recessed contact bay, reduced traction and a different noise seed. Each set includes ten positions facing away after a rollout and ten closer off-center poses. Both directions of tread imbalance are present.
 
 Record dock counts and terminal reasons for each model separately. Several cases brake as the front sensors reach the lip while one rear sensor still reads a bright stripe. Preserve these cases even when the other tray model performs well. The [paired suite](paired-alcove.md) includes explicit cases for misplaced paper, lost traction, partial voltage and tilt.
+
+### Compare crossings at normal battery voltage
+
+`vector-sim --field-approach --report /tmp/field.json` runs 60 approaches at 4.06 V with a dim mounted ID and a weak visual stripe. The same twenty starts and initial random streams appear in each variant. The model separates the visual stripe from infrared reflectance under the robot.
+
+| Seeds | Contact after rear lip | End of bright band | Pulse response |
+|---|---:|---:|---|
+| 1900–1919 | 83 mm | 46 mm | Treads exchange lead at 30 mm depth |
+| 2000–2019 | 77 mm | 39 mm | Mirrored, 8% quicker |
+| 2100–2119 | 90 mm | 51 mm | 8% slower |
+
+These approximate positions come from encoder displacement. A change in traction can alter encoder distance without the same change in chassis position. Each variant changes several parameters together. This suite tests sensitivity to the combined changes. Use the loopback fixture to exercise scheduler timing and pulse settling. Use the original stress cases for misplaced tags, partial contact, long bright bands, stalled treads and roll. None of the simulated cases qualifies a physical route for unsupervised travel.
