@@ -8,7 +8,9 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import io.github.esko997.vectorbrain.data.DriveMath
+import io.github.esko997.vectorbrain.data.ManualDriveGate
 import io.github.esko997.vectorbrain.data.MapRoutesLogic
+import io.github.esko997.vectorbrain.data.MotorDispatch
 import io.github.esko997.vectorbrain.data.PendingGotoTarget
 import io.github.esko997.vectorbrain.data.ProjectedRangePoint
 import io.github.esko997.vectorbrain.data.RouteDraftState
@@ -117,6 +119,7 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
     private var startSentAtMs: Long = 0L
     private val logsBootstrapped = AtomicBoolean(false)
     private val surveyRequestToken = AtomicLong(0L)
+    private val driveGate = ManualDriveGate()
 
     @Volatile private var curLeft: Float = 0f
     @Volatile private var curRight: Float = 0f
@@ -164,6 +167,7 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
         val normalized = prefs.setServerUrl(rawUrl)
         logsBootstrapped.set(false)
         surveyRequestToken.incrementAndGet()
+        clearLocalDriveState()
         lastKnownMapRevision = -1L
         lastKnownJournalEpoch = null
         capabilitiesLoadedForUrl = null
@@ -175,6 +179,9 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
                 serverReachable = false,
                 wsConnected = false,
                 lastError = null,
+                drivingActive = false,
+                driveLeft = 0f,
+                driveRight = 0f,
                 status = it.status.copy(mappingStorageIssue = null),
                 logs = emptyList(),
                 cameraFrame = null,
@@ -439,21 +446,42 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
 
     // --- Manual Drive (Deadman Heartbeat) ---
 
+    private fun clearLocalDriveState() {
+        curLeft = 0f
+        curRight = 0f
+        curLift = 0f
+        curHead = 0f
+        driveJob?.cancel()
+        driveJob = null
+        driveGate.onServerChanged()
+        _ui.update { it.copy(drivingActive = false, driveLeft = 0f, driveRight = 0f) }
+    }
+
     fun setJoystickDrive(x: Float, y: Float) {
+        val url = _ui.value.serverUrl
         val wheels = DriveMath.joystickToWheels(x, y)
+        if (url.isBlank()) {
+            clearLocalDriveState()
+            return
+        }
         curLeft = wheels.left
         curRight = wheels.right
-        val active = wheels.left != 0f || wheels.right != 0f || curLift != 0f || curHead != 0f
+        val active = curLeft != 0f || curRight != 0f || curLift != 0f || curHead != 0f
         _ui.update { it.copy(drivingActive = active, driveLeft = wheels.left, driveRight = wheels.right) }
-        ensureDriveLoop(active)
+        applyDriveDispatch(url, driveGate.onDriveInput(curLeft, curRight, curLift, curHead))
     }
 
     fun setAuxDrive(lift: Float, head: Float) {
+        val url = _ui.value.serverUrl
+        if (url.isBlank()) {
+            clearLocalDriveState()
+            return
+        }
         curLift = lift
         curHead = head
         val active = curLeft != 0f || curRight != 0f || curLift != 0f || curHead != 0f
         _ui.update { it.copy(drivingActive = active) }
-        ensureDriveLoop(active)
+        applyDriveDispatch(url, driveGate.onDriveInput(curLeft, curRight, curLift, curHead))
     }
 
     fun stopDriveImmediate(emergency: Boolean = false) {
@@ -463,39 +491,48 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
         curHead = 0f
         driveJob?.cancel()
         driveJob = null
+        val dispatch = driveGate.onStopRequested(emergency = emergency)
         _ui.update { it.copy(drivingActive = false, driveLeft = 0f, driveRight = 0f) }
         val url = _ui.value.serverUrl
         if (url.isBlank()) return
-        viewModelScope.launch {
-            if (emergency) {
-                api.emergencyStop(url)
-            } else {
-                api.setMotors(url, 0f, 0f, 0f, 0f, ttlMs = 100)
-            }
+        when (dispatch) {
+            MotorDispatch.SendEmergencyStop -> viewModelScope.launch { api.emergencyStop(url) }
+            MotorDispatch.SendStopZero -> viewModelScope.launch { api.setMotors(url, 0f, 0f, 0f, 0f, ttlMs = 100) }
+            MotorDispatch.None, MotorDispatch.SendMotors -> Unit
         }
     }
 
-    private fun ensureDriveLoop(active: Boolean) {
-        val url = _ui.value.serverUrl
-        if (url.isBlank()) return
-        if (!active) {
-            driveJob?.cancel()
-            driveJob = null
-            viewModelScope.launch {
-                api.setMotors(url, 0f, 0f, 0f, 0f, ttlMs = 100)
+    private fun applyDriveDispatch(url: String, dispatch: MotorDispatch) {
+        when (dispatch) {
+            MotorDispatch.None -> Unit
+            MotorDispatch.SendStopZero -> {
+                driveJob?.cancel()
+                driveJob = null
+                viewModelScope.launch {
+                    api.setMotors(url, 0f, 0f, 0f, 0f, ttlMs = 100)
+                }
             }
-            return
-        }
-        if (driveJob?.isActive == true) return
-        driveJob = viewModelScope.launch {
-            while (isActive) {
-                val l = curLeft
-                val r = curRight
-                val li = curLift
-                val hd = curHead
-                api.setMotors(url, l, r, li, hd, ttlMs = 350)
-                if (l == 0f && r == 0f && li == 0f && hd == 0f) break
-                delay(150)
+            MotorDispatch.SendEmergencyStop -> {
+                driveJob?.cancel()
+                driveJob = null
+                viewModelScope.launch {
+                    api.emergencyStop(url)
+                }
+            }
+            MotorDispatch.SendMotors -> {
+                if (driveJob?.isActive == true) return
+                driveJob = viewModelScope.launch {
+                    while (isActive) {
+                        val l = curLeft
+                        val r = curRight
+                        val li = curLift
+                        val hd = curHead
+                        if (!driveGate.onLoopTickDispatched(l, r, li, hd)) break
+                        api.setMotors(url, l, r, li, hd, ttlMs = 350)
+                        if (l == 0f && r == 0f && li == 0f && hd == 0f) break
+                        delay(150)
+                    }
+                }
             }
         }
     }
