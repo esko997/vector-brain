@@ -496,8 +496,12 @@ impl DockingController {
         // vantage relocate so kidnapped/carried robots still recover across 360°!)
         let charger_seen = if vis.charger_detected && vision_fresh && vis.frame_seq != 0
             && vis.frame_ms <= now_ms && now_ms - vis.frame_ms <= 700 {
-            if vis.charger_source == "apriltag" || vis.charger_source == "charger_cnn" {
+            if vis.charger_source == "apriltag" {
                 true
+            } else if vis.charger_source == "charger_cnn" {
+                // A saturated near-range box with no fitted corners can be a
+                // furniture leg. Never rotate or back up on that crop alone.
+                vis.charger_pose_3d.is_some() || vis.charger_dist_mm > 75.0
             } else {
                 let tof_contradicts = telem.prox.filtered_range_mm().map_or(false, |d| d > 380)
                     && vis.charger_dist_mm > 20.0
@@ -580,6 +584,7 @@ impl DockingController {
                     || (elapsed > 9000 && self.search_swept_rad < 0.70);
 
                 if charger_seen {
+                    act.stop_motors = true;
                     self.stage = DockStage::Approaching;
                     self.stage_since_ms = now_ms;
                     self.approach_lost_since_ms = None;
@@ -622,7 +627,7 @@ impl DockingController {
                     // 2) Wait 600ms DEAD STILL FIRST (> 200ms post-turn frame + 300ms camera lag),
                     //    then fire a 200ms @ +-0.50*batt_boost pulse (~18-20 deg on real skid-steer hardwood!).
                     let phase_ms = elapsed % 800;
-                    if vis.charger_glimpse && vision_fresh {
+                    if vis.charger_glimpse && !vis.charger_detected && vision_fresh {
                         act.motors = Some((0.0, 0.0, 0.0, head_level_cmd, 220));
                     } else if phase_ms >= 600 {
                         let spd = (0.50 * batt_boost).min(0.64);
@@ -683,7 +688,14 @@ impl DockingController {
                 }
                 self.approach_lost_since_ms = None;
                 self.loss_nudged = false;
-                let cx = vis.charger_cx_norm;
+                // The fitted plaque corners locate the bearing more precisely
+                // than the classifier's winning crop, especially near saturation.
+                let cx = fresh_pose_3d.filter(|p| {
+                    p.tz_mm > 0.0 && p.tx_mm.is_finite() && p.reproj_err_px <= 1.35
+                        && p.forward_mm <= 300.0
+                }).map_or(vis.charger_cx_norm, |p| {
+                    p.tx_mm / (p.tz_mm * (crate::charger_pose::POSE_HFOV_RAD * 0.5).tan())
+                });
                 let est_dist = if let Some(p3) = fresh_pose_3d {
                     p3.forward_mm
                 } else if vis.charger_dist_mm > 30.0 {
@@ -710,7 +722,15 @@ impl DockingController {
                 let ray_yaw = pose.yaw_rad - (cx * (crate::charger_pose::POSE_HFOV_RAD * 0.5).tan()).atan();
                 let ray_axis_err = normalize_angle(ray_yaw - dock_in_yaw);
 
-                if self.align_maneuvers < 3 && est_dist < 420.0 && cx.abs() <= 0.24 {
+                // A small accumulated gyro error is enough to trigger a blind
+                // lateral maneuver at the dock. A well-centered close plaque
+                // with a feasible rail entry should retain visual control.
+                let viable_close_pose = fresh_pose_3d.is_some_and(|p| {
+                    p.forward_mm <= 245.0 && p.lateral_mm.abs() <= 20.0
+                        && p.reproj_err_px <= 1.35 && rail_aim(p).is_some()
+                });
+                if self.align_maneuvers < 3 && est_dist < 420.0 && cx.abs() <= 0.24
+                    && !viable_close_pose {
                     if self.retries == 0
                         && est_dist < 320.0
                         && ray_axis_err.abs() > 0.19

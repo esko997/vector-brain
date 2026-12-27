@@ -345,3 +345,44 @@ fn reverse_brakes_on_impact_and_resumes_only_after_fresh_level_samples() {
         assert_eq!(c.stage, expected);
     }
 }
+
+#[test]
+fn a_close_centered_plaque_keeps_visual_control_despite_gyro_drift() {
+    for side in [-1., 1.] {
+        let mut c = DockingController {
+            active: true,
+            stage: DockStage::Approaching,
+            ..Default::default()
+        };
+        let mut m = SpatialMap::default();
+        m.pose.yaw_rad = side * 170_f32.to_radians();
+        let mut v = image(1, 100, 9.0 * side);
+        let p = v.charger_pose_3d.as_mut().unwrap();
+        p.forward_mm = 226.0;
+        p.tz_mm = 226.0;
+        p.tx_mm = 4.8 * side;
+        v.charger_cx_norm = 0.09 * side;
+        let t = TelemetryFrame::default();
+        c.step(100, &t, &v, true, 0.2, None, &mut m);
+        assert_eq!(c.stage, DockStage::Approaching);
+        assert_eq!(c.align_maneuvers, 0);
+    }
+}
+
+#[test]
+fn saturated_unposed_cnn_crop_cannot_trigger_docking_or_freeze_scan() {
+    let mut c = DockingController {
+        active: true,
+        stage: DockStage::Searching,
+        search_dir: 1.0,
+        ..Default::default()
+    };
+    let mut v = image(1, 650, 0.);
+    v.charger_pose_3d = None;
+    v.charger_dist_mm = 75.0;
+    v.charger_glimpse = true;
+    v.charger_cx_norm = -0.32;
+    let a = step(&mut c, 650, &TelemetryFrame::default(), &v);
+    assert_eq!(c.stage, DockStage::Searching);
+    assert!(a.motors.is_some_and(|(l, r, ..)| l < 0.0 && r > 0.0));
+}
