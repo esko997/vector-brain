@@ -221,6 +221,8 @@ pub struct HardwareDiagnostics {
     pub ramp_tof_close_ticks: u32,
     pub min_ramp_pitch_g: Option<f32>,
     pub max_rev_yaw_deflect_deg: f32,
+    /// Controller estimate relative to the requested heading, including spin error.
+    pub max_rev_heading_error_deg: f32,
     pub failed_reason: Option<String>,
     pub within_provisional_10mm: bool,
 }
@@ -1393,6 +1395,8 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
                     if let (Some(y0), Some(d)) = (rev_start_true_yaw, hw_diag.as_mut()) {
                         let defl = normalize_angle(true_yaw - y0).abs().to_degrees();
                         d.max_rev_yaw_deflect_deg = d.max_rev_yaw_deflect_deg.max(defl);
+                        let heading = docking.reverse_heading_error(map.pose.yaw_rad).abs().to_degrees();
+                        d.max_rev_heading_error_deg = d.max_rev_heading_error_deg.max(heading);
                     }
                 }
                 if docking.stage != DockStage::BackingOntoDock {

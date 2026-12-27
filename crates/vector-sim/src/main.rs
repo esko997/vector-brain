@@ -1084,7 +1084,7 @@ fn format_hardware_diag(r: &TrialResult) -> Option<String> {
             .min_ramp_pitch_g
             .map_or_else(|| "-".to_string(), |v| format!("{:+.2}g", v));
         format!(
-            " ir_tr={}/{} asym={} lip_b={} ramp_res={} tw_snags={} tof_cl={} min_az={} rev_defl={:.1}deg",
+            " ir_tr={}/{} asym={} lip_b={} ramp_res={} tw_snags={} tof_cl={} min_az={} rev_defl={:.1}deg heading_err={:.1}deg",
             d.rl_ramp_transitions,
             d.rr_ramp_transitions,
             d.asym_rear_cliff_ticks,
@@ -1094,6 +1094,7 @@ fn format_hardware_diag(r: &TrialResult) -> Option<String> {
             d.ramp_tof_close_ticks,
             min_az,
             d.max_rev_yaw_deflect_deg,
+            d.max_rev_heading_error_deg,
         )
     } else {
         String::new()
@@ -1618,13 +1619,18 @@ mod tests {
                         d.one_wheel_rail_snags >= 1
                             && d.right_rail_snags >= 1
                             && d.ramp_twist_snags >= 1
-                            && d.max_rev_yaw_deflect_deg > 8.0
+                            // Physical change since spin completion and controller
+                            // error from spin target use different references.
+                            // Allow the controller’s 0.047 rad spin tolerance only.
+                            && d.max_rev_yaw_deflect_deg > (0.14_f32 - 0.047).to_degrees()
+                            && d.max_rev_heading_error_deg > 0.14_f32.to_degrees()
                             && r.retries >= 1,
-                        "1306 should trigger low-roll ramp_twist: snags={} R={} tw={} defl={:.1} retries={}",
+                        "1306 should trigger low-roll ramp_twist: snags={} R={} tw={} defl={:.1} heading_err={:.1} retries={}",
                         d.one_wheel_rail_snags,
                         d.right_rail_snags,
                         d.ramp_twist_snags,
                         d.max_rev_yaw_deflect_deg,
+                        d.max_rev_heading_error_deg,
                         r.retries
                     );
                 }

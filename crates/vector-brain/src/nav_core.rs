@@ -483,6 +483,12 @@ impl Default for DockingController {
 }
 
 impl DockingController {
+    /// Signed yaw error from the commanded outward heading while reversing.
+    /// A residual spin error is already present before either tread moves.
+    pub fn reverse_heading_error(&self, yaw_rad: f32) -> f32 {
+        normalize_angle(yaw_rad - self.spin_target_yaw)
+    }
+
     pub fn reset(&mut self) {
         *self = Self::default();
     }
@@ -1344,7 +1350,7 @@ impl DockingController {
                 let left_stalled = now_ms.saturating_sub(self.rev_l_progress_ms) >= 650;
                 let right_stalled = now_ms.saturating_sub(self.rev_r_progress_ms) >= 650;
                 // Rail deflection: yaw twisted > 15 deg from spin_target_yaw OR chassis rolled > 0.20g up a rail!
-                let rev_yaw_deflect = normalize_angle(pose.yaw_rad - self.spin_target_yaw);
+                let rev_yaw_deflect = self.reverse_heading_error(pose.yaw_rad);
                 let roll = telem.imu.accel_g[1].abs();
                 let rail_climb_roll = roll > 0.20;
                 // Both rear reflectance channels darken on the ramp. A yaw
