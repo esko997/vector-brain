@@ -612,7 +612,7 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                 // Capture the starting packet here. A contact dropout between
                 // selecting the run and the next tick must never skip rollout.
                 exploring = true;
-                departure = Some((Instant::now(), departure::Departure::new(&first)));
+                departure = Some((Instant::now(), departure::Departure::scheduled(&first, marked)));
                 roam_sub = RoamSubState::DockRollout;
                 short_revision = revision;
                 // Capture this policy with the launch. Settings changed in
@@ -878,7 +878,14 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                                 action.log = Some(("schedule", format!(
                                     "Short survey cleared the dock after {dist:.0}mm, returning home"
                                 )));
-                                action.next_mode = Some(AutonomyMode::ReturningHome);
+                                // A marked survey has just checked its lane. Start
+                                // the search here. Planning a path to the usual
+                                // staging point could undo the short rollout.
+                                action.next_mode = Some(if short_require_tag {
+                                    AutonomyMode::VisualDocking
+                                } else {
+                                    AutonomyMode::ReturningHome
+                                });
                             } else if state.map.read().await.charger_keyframes.is_empty() {
                                 sweep_anchor_yaw = normalize_angle(pose.yaw_rad + std::f32::consts::PI);
                                 roam_sub = RoamSubState::CaptureChargerTurn;
@@ -1552,7 +1559,9 @@ async fn apply_nav_action(
         if *state.mode.read().await == source {
             state.journal.stop_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             state.cancel_route_locked(&mut guard, next).await;
-            if source == AutonomyMode::CuriousRoam && next == AutonomyMode::ReturningHome {
+            if source == AutonomyMode::CuriousRoam
+                && matches!(next, AutonomyMode::ReturningHome | AutonomyMode::VisualDocking)
+            {
                 state.nav_waypoints.write().await.clear();
             }
             state.set_mode_locked(next).await;

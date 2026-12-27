@@ -17,12 +17,24 @@ pub(super) struct Departure {
     origin: [i32; 2],
     packet: Option<(u32, u64, u64)>,
     off: bool,
+    marked: bool,
+    target_mm: f32,
     progress: [(f32, u64); 2],
 }
 
 impl Departure {
     pub fn new(t: &TelemetryFrame) -> Self {
+        Self::scheduled(t, false)
+    }
+
+    pub fn scheduled(t: &TelemetryFrame, marked: bool) -> Self {
+        // A 48 mm print is only ~22 px at the usual end of rollout.
+        // Keep it closer in the very dark alcove. Freeze this choice on
+        // the powered launch sample. Zero is also the legacy default.
+        let near = marked && (1.0..=10.0).contains(&t.cam_luma);
         Self {
+            marked,
+            target_mm: if near { 300. } else { 440. },
             origin: [t.encoders[0].pos, t.encoders[1].pos],
             packet: None,
             off: false,
@@ -118,8 +130,11 @@ impl Departure {
             return Stop("departure_range");
         }
         let wood = t.cliffs.iter().all(|&x| x > 300);
-        if forward >= 440. || ms >= 5200 {
-            return if self.off && forward >= 160. && left.min(right) >= 155. && wood {
+        if forward >= self.target_mm || ms >= 5200 {
+            // A marked test enters its scan right here instead of
+            // planning a drive to the normal 460 mm staging waypoint.
+            let clearance = if self.marked { 300. } else { 160. };
+            return if self.off && forward >= clearance && left.min(right) >= 155. && wood {
                 Clear(forward)
             } else {
                 Stop("departure_clearance")
@@ -178,6 +193,57 @@ mod tests {
         t.on_charger = false;
         t.charger_volts = 0.;
         t.battery_flags = 0;
+    }
+
+    #[test]
+    fn short_marked_departure_uses_only_valid_dark_launch_luma_and_clear_floor() {
+        for (marked, luma, near, wood) in [
+            (true, 7., true, true),
+            (true, 10., true, false),
+            (true, 1., true, true),
+            (false, 7., false, true),
+            (true, 11., false, true),
+            (true, 0., false, true),
+            (true, f32::NAN, false, true),
+        ] {
+            let (_, mut t) = start();
+            t.cam_luma = luma;
+            let mut d = Departure::scheduled(&t, marked);
+            assert!(matches!(sample(&mut d, &mut t, 0, 0., 0.), Drive(..)));
+            release(&mut t);
+            t.cam_luma = if near { 42. } else { 4. };
+            t.cliffs = [680, 800, 620, if wood { 710 } else { 150 }];
+            for i in 1..=20 {
+                let mm = i as f32 * 15.2;
+                let decision = sample(&mut d, &mut t, 165 * i, mm, mm);
+                if i < 20 || !near {
+                    assert!(matches!(decision, Drive(..)), "{decision:?}");
+                } else if wood {
+                    assert!(matches!(decision, Clear(x) if (x - 304.).abs() < 0.1));
+                } else {
+                    assert_eq!(decision, Stop("departure_clearance"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn marked_timeout_cannot_pivot_next_to_the_rails() {
+        let (_, mut t) = start();
+        t.cam_luma = 6.;
+        let mut d = Departure::scheduled(&t, true);
+        assert!(matches!(sample(&mut d, &mut t, 0, 0., 0.), Drive(..)));
+        release(&mut t);
+        t.cliffs = [680; 4];
+        for i in 1..=26 {
+            let mm = i as f32 * 10.;
+            let decision = sample(&mut d, &mut t, 200 * i, mm, mm);
+            if i == 26 {
+                assert_eq!(decision, Stop("departure_clearance"));
+            } else {
+                assert!(matches!(decision, Drive(..)), "{decision:?}");
+            }
+        }
     }
 
     #[test]
