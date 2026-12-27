@@ -1753,3 +1753,80 @@ fn a_marked_search_stops_without_relocating_and_resets_the_next_attempt() {
     assert!(step(&mut c, 24_000, &t, &VisionOverlay::default()).dock_started);
     assert!(!c.requires_tag());
 }
+
+#[test]
+fn body_stop_interrupts_detour_and_latches_through_the_first_clear_packet() {
+    for trip in [SafetyTrip::Stall, SafetyTrip::Cliff] {
+        let mut c = HomingController::default();
+        let mut map = SpatialMap::default();
+        map.pose.x_mm = 1200.;
+        map.pose.yaw_rad = std::f32::consts::PI;
+        let mut path = VecDeque::from([(460., 0.)]);
+        let mut packet = TelemetryFrame::default();
+        let vis = VisionOverlay::default();
+        let mut tick = |c: &mut HomingController, now, t: &TelemetryFrame| {
+            c.step(now, AutonomyMode::ReturningHome, t, &vis, true, &mut map, &mut path)
+        };
+        assert!(tick(&mut c, 0, &packet).motors.is_some());
+        c.detour_until_ms = Some(500);
+        packet.safety_trip = trip;
+        let halt = tick(&mut c, 50, &packet);
+        assert!(halt.stop_motors && halt.motors.is_none() && c.detour_until_ms.is_none());
+        packet.safety_trip = SafetyTrip::None;
+        let held = tick(&mut c, 49 + NAV_BLOCKED_REPLAN_MS, &packet);
+        assert!(held.stop_motors && held.motors.is_none());
+        let retry = tick(&mut c, 50 + NAV_BLOCKED_REPLAN_MS, &packet);
+        assert!(retry.motors.is_none() && retry.log.is_some());
+        assert_eq!(c.replans, 1);
+        let (l, r, ..) = tick(&mut c, 150 + NAV_BLOCKED_REPLAN_MS, &packet).motors.unwrap();
+        assert_eq!(l, -r);
+    }
+}
+
+#[test]
+fn one_optical_slip_brakes_without_committing_to_a_detour() {
+    let mut c = HomingController::default();
+    let mut map = SpatialMap::default();
+    map.pose.x_mm = 950.;
+    map.pose.yaw_rad = std::f32::consts::PI;
+    let mut path = VecDeque::from([(460., 0.)]);
+    let t = TelemetryFrame::default();
+    let mut v = VisionOverlay::default();
+    v.visual_slip = true;
+    let a = c.step(0, AutonomyMode::ReturningHome, &t, &v, true, &mut map, &mut path);
+    assert!(a.stop_motors && a.motors.is_none());
+    v.visual_slip = false;
+    let b = c.step(250, AutonomyMode::ReturningHome, &t, &v, true, &mut map, &mut path);
+    let (l, r, ..) = b.motors.unwrap();
+    assert!(l > 0. && r > 0.);
+    assert_eq!(c.replans, 0);
+}
+
+#[test]
+fn sidestep_cannot_drive_over_a_virtual_barrier_or_a_recent_range_hit() {
+    for barrier in [true, false] {
+        let mut c = HomingController::default();
+        let mut map = SpatialMap::default();
+        map.pose.x_mm = 1200.;
+        map.pose.yaw_rad = std::f32::consts::PI;
+        let mut path = VecDeque::from([(460., 0.)]);
+        let mut t = TelemetryFrame::default();
+        let v = VisionOverlay::default();
+        if barrier {
+            map.add_keepout_line("edge".into(), 1070., -100., 1070., 100., 80., false);
+        } else {
+            t.prox.raw_range_mm = 101;
+            t.prox.signal_rate_mcps = 4000;
+        }
+        let a = c.step(0, AutonomyMode::ReturningHome, &t, &v, true, &mut map, &mut path);
+        assert!(a.stop_motors && a.motors.is_none());
+        c.detour_until_ms = Some(550);
+        c.detour_dir = 1.;
+        t.prox.signal_rate_mcps = 0;
+        let b = c.step(150, AutonomyMode::ReturningHome, &t, &v, true, &mut map, &mut path);
+        let (l, r, ..) = b.motors.unwrap();
+        assert!(l > 0. && r == -l);
+        c.reset();
+        assert!(!c.corridor.blocked(map.pose));
+    }
+}

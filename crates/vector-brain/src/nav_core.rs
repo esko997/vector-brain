@@ -169,7 +169,9 @@ impl HomingController {
         // If close to home (< 520mm where charger icon is rock-solid >= 7px) and ALREADY roughly
         // on the dock centerline (< 110mm off-axis), switch straight into precision VisualDocking!
         // Otherwise let HomingController finish driving to the on-axis staging point first.
-        if returning && vision_fresh && vis.charger_detected && map.distance_to_charger_mm() < 520.0 {
+        if returning && vision_fresh && vis.charger_detected && map.distance_to_charger_mm() < 520.0
+            && !vis.visual_slip && telem.safety_trip == SafetyTrip::None && self.brake_until_ms == 0
+        {
             let axis_off = (map.pose.y_mm - map.charger_pose.y_mm).abs();
             if axis_off < 110.0 {
                 act.log = Some((
@@ -271,8 +273,7 @@ impl HomingController {
                 } else if rem_ms > 550 {
                     act.motors = Some((0.42 * self.detour_dir, -0.42 * self.detour_dir, 0.0, 0.0, 220));
                 } else {
-                    let clear = !front_blocked;
-                    if clear {
+                    if !front_blocked {
                         act.motors = Some((0.40, 0.40, 0.0, 0.0, 220));
                     } else {
                         act.motors =
@@ -295,13 +296,13 @@ impl HomingController {
                 let dist = (dx * dx + dy * dy).sqrt();
                 if dist < 95.0 && !retry {
                     waypoints.pop_front();
+                    act.stop_motors = front_blocked || slip;
                     self.wp_since_ms = now_ms;
                     return act;
                 }
                 let desired_yaw = dy.atan2(dx);
                 let err = normalize_angle(desired_yaw - pose.yaw_rad);
-                let obstacle = front_blocked;
-                let blocked_now = retry || slip || (obstacle && err.abs() <= 0.35);
+                let blocked_now = retry || slip || (front_blocked && err.abs() <= 0.35);
                 if blocked_now {
                     if self.blocked_since_ms.is_none() {
                         self.blocked_since_ms = Some(now_ms);
@@ -315,7 +316,9 @@ impl HomingController {
                 let wp_stuck = now_ms.saturating_sub(self.wp_since_ms) >= NAV_WAYPOINT_TIMEOUT_MS;
                 if blocked || wp_stuck {
                     let goal = self.goal.unwrap_or((wx, wy));
-                    if !retry && blocked && (goal.0 - pose.x_mm).hypot(goal.1 - pose.y_mm) < 250.0 {
+                    if returning && !retry && !slip && blocked
+                        && (goal.0 - pose.x_mm).hypot(goal.1 - pose.y_mm) < 250.0
+                    {
                         waypoints.clear();
                         return act;
                     }
@@ -327,27 +330,7 @@ impl HomingController {
                         self.goal = path.last().copied();
                         *waypoints = path.into();
                         if blocked {
-                            // Prefer detouring toward the charger side rather than blindly alternating
-                            // into a long dividing wall; flip every 3rd replan if still stuck.
-                            let bear_home = (map.charger_pose.y_mm - pose.y_mm)
-                                .atan2(map.charger_pose.x_mm - pose.x_mm);
-                            let home_err = normalize_angle(bear_home - pose.yaw_rad);
-                            let pref = if home_err.abs() > 0.15 {
-                                home_err.signum()
-                            } else if self.replans % 2 == 1 {
-                                1.0
-                            } else {
-                                -1.0
-                            };
-                            // Positive yaw needs a slower left wheel. Follow a
-                            // reroute around the obstruction on its chosen side.
-                            let turn = waypoints.iter().find_map(|&(x, y)| {
-                                let (dx, dy) = (x - pose.x_mm, y - pose.y_mm);
-                                (dx.hypot(dy) >= 95.).then(|| normalize_angle(dy.atan2(dx) - pose.yaw_rad))
-                            });
-                            self.detour_dir = if let Some(err) = turn.filter(|d| d.abs() > 0.35) {
-                                -err.signum()
-                            } else if self.replans % 3 == 0 { -pref } else { pref };
+                            self.detour_dir = corridor::turn_left_motor(pose, map.charger_pose, waypoints, self.replans);
                             self.detour_until_ms = Some(now_ms + 1150);
                         }
                         act.log = Some((
@@ -393,7 +376,7 @@ impl HomingController {
                 } else if err.abs() > 0.35 {
                     let s = err.signum();
                     act.motors = Some((-0.42 * s, 0.42 * s, 0.0, 0.0, 250));
-                } else if obstacle {
+                } else if front_blocked {
                     act.stop_motors = true;
                 } else {
                     let turn = (err * 0.65).clamp(-0.22, 0.22);
