@@ -286,25 +286,34 @@ impl OpticalFlowTracker {
     }
 }
 
-/// Multi-signal wheel-slip / snag detector shared by live `autonomy.rs` and `vector-sim`:
-/// flags `slipping = true` in `< 1 s` when wheels are actively commanded AND encoders keep
-/// advancing (`>= 12` ticks) yet optical flow across the 40x30 camera thumbnail stays frozen
-/// (`mean_abs_diff < 3.4` in lit scenes `cam_luma >= 14`), catching smooth-hardwood table-leg
-/// snags, dock-rail hangs, and shaggy-rug spinouts that bypass hardware motor stall!
+/// Wheel-slip detector shared by live `autonomy.rs` and `vector-sim`. It reports a slip when a
+/// lit, textured 40x30 thumbnail stays unchanged (`mean_abs_diff < 1.35`) for 1.2 s while the
+/// treads advance between every pair of frames in that period, 18 summed ticks or more in all.
+///
+/// A frame pair with no tread advance clears the timer. Without that rule, a stationary wait
+/// used up the 1.2 s and the first ticks of the next move reported a slip, and short ramp pulses
+/// separated by still frames reported one whenever two pulses in a row changed the image by less
+/// than sensor noise. The detector therefore does not cover pulsed motion. The ramp crossing
+/// checks each pulse with the encoders, the tilt and the heading instead.
 #[derive(Debug, Default)]
 pub struct VisualSlipDetector {
     flow: OpticalFlowTracker,
     slip_since_ms: Option<u64>,
     anchor_enc: Option<[i32; 2]>,
+    last_enc: Option<[i32; 2]>,
     pub last_flow_diff: f32,
     pub slipping: bool,
 }
 
 impl VisualSlipDetector {
+    /// Smallest summed tread advance between two frames that counts as driving.
+    const MIN_FRAME_TICKS: i32 = 4;
+
     pub fn reset(&mut self) {
         self.flow.reset();
         self.slip_since_ms = None;
         self.anchor_enc = None;
+        self.last_enc = None;
         self.last_flow_diff = 0.0;
         self.slipping = false;
     }
@@ -317,6 +326,9 @@ impl VisualSlipDetector {
         encoders: [i32; 2],
         wheels_commanded: bool,
     ) -> bool {
+        let advanced = self.last_enc.replace(encoders).is_some_and(|last| {
+            (encoders[0] - last[0]).abs() + (encoders[1] - last[1]).abs() >= Self::MIN_FRAME_TICKS
+        });
         let diff = match self.flow.update(thumb) {
             Some((d, _)) => d,
             None => {
@@ -326,9 +338,8 @@ impl VisualSlipDetector {
         };
         self.last_flow_diff = diff;
 
-        // Compute spatial edge energy of the 40x30 scene: flat untextured walls/floors have
-        // tiny optical flow even while moving normally, so require real visual structure (>= 7.5)
-        // before declaring the camera "frozen" due to wheel slip!
+        // Flat walls and floors change little even in normal motion, so require visible
+        // structure (edge energy of 7.5 or more) before treating an unchanged image as evidence.
         let mut edge_sum = 0u32;
         let mut edge_n = 0u32;
         for y in 3..27 {
@@ -343,8 +354,9 @@ impl VisualSlipDetector {
         }
         let edge_energy = edge_sum as f32 / edge_n.max(1) as f32;
 
-        // Never false-trip in pitch darkness, on flat untextured views, or while stationary
-        if !wheels_commanded || cam_luma < 14.0 || edge_energy < 7.5 {
+        // No evidence in darkness, on flat views, without a drive command, or between two
+        // frames with no tread advance.
+        if !wheels_commanded || !advanced || cam_luma < 14.0 || edge_energy < 7.5 {
             self.slip_since_ms = None;
             self.anchor_enc = None;
             self.slipping = false;
@@ -352,7 +364,7 @@ impl VisualSlipDetector {
         }
 
         if diff >= 1.35 {
-            // Healthy real scene motion -> reset slip timer
+            // The scene moved. Restart the timer from here.
             self.slip_since_ms = None;
             self.anchor_enc = Some(encoders);
             self.slipping = false;
@@ -2720,6 +2732,36 @@ mod tests {
         assert!(!det.update(400, &tex, 50.0, [8, -8], true));
         assert!(!det.update(1000, &tex, 50.0, [16, -16], true));
         assert!(det.update(1600, &tex, 50.0, [24, -24], true), "must detect visual slip on frozen textured scene");
+
+        // A wait with no tread motion must not use up the timer. The first ticks of the next
+        // move arrive before the camera shows it (field runs b02 and c02).
+        det.reset();
+        assert!(!det.update(0, &tex, 30.0, [0, 0], true));
+        for i in 1..=8 {
+            assert!(!det.update(i * 200, &tex, 30.0, [0, 0], true));
+        }
+        assert!(!det.update(1800, &tex, 30.0, [14, -14], true));
+        assert!(!det.update(2000, &tex, 30.0, [30, -30], true));
+
+        // Ramp pulses of about 4.5 mm per tread every 600 ms, with two still frames between
+        // them, on a view that changes less than sensor noise (loopback run aud3).
+        det.reset();
+        assert!(!det.update(0, &tex, 21.0, [0, 0], true));
+        let mut enc = 0;
+        for i in 1..=30u64 {
+            if i % 3 == 1 {
+                enc += 36;
+            }
+            assert!(!det.update(i * 200, &tex, 21.0, [-enc, enc], true), "pulse frame {i}");
+        }
+
+        // The same view with the treads advancing between every frame is still a slip.
+        det.reset();
+        assert!(!det.update(0, &tex, 21.0, [0, 0], true));
+        let hits: Vec<bool> = (1..=8u64)
+            .map(|i| det.update(i * 200, &tex, 21.0, [-(i as i32) * 20, i as i32 * 20], true))
+            .collect();
+        assert_eq!(hits, [false, false, false, false, false, false, true, true]);
 
         // Flat untextured corridor wall must NEVER false-trip visual slip
         let flat = [95u8; 40 * 30];
