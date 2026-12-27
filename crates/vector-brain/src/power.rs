@@ -1,6 +1,7 @@
 //! The Spine battery field can hold its previous on-dock sample all the
 //! way through a drive. Syscon compares a separate ADC reading against its
 //! low-power limits. See WireOS robot/syscon/{schema/messages.h,src/analog.cpp}.
+use crate::state::{BatteryReading, BatteryWarning};
 use vector_proto::TelemetryFrame;
 
 const ON_CHARGER: u16 = 1;
@@ -20,6 +21,45 @@ pub(crate) fn low_warning(t: &TelemetryFrame) -> bool {
     t.battery_flags & TOO_LOW != 0
 }
 
+fn full_float(t: &TelemetryFrame) -> bool {
+    t.on_charger
+        && t.battery_flags & (ON_CHARGER | CHARGING | DISCONNECTED) == ON_CHARGER | DISCONNECTED
+        && (3.52..=3.61).contains(&t.battery_volts)
+}
+
+pub(crate) fn reading(
+    t: &TelemetryFrame,
+    connected: bool,
+) -> (BatteryReading, Option<BatteryWarning>) {
+    if !connected {
+        return (BatteryReading::Unknown, None);
+    }
+    let flags = t.battery_flags;
+    let warning = [
+        (SHORTED, BatteryWarning::Short),
+        (SHUTDOWN, BatteryWarning::Shutdown),
+        (OVERHEATED, BatteryWarning::Overheat),
+        (CHARGER_OVERHEAT, BatteryWarning::ChargerOverheat),
+        (TOO_LOW, BatteryWarning::Low),
+    ]
+    .into_iter()
+    .find_map(|(mask, w)| (flags & mask != 0).then_some(w));
+    let reading = if !(2.0..=4.5).contains(&t.battery_volts) {
+        BatteryReading::Unknown
+    } else if !t.on_charger {
+        BatteryReading::Held
+    } else if warning.is_none() && full_float(t) {
+        BatteryReading::FullFloat
+    } else if warning.is_none()
+        && flags & (ON_CHARGER | CHARGING | DISCONNECTED) == ON_CHARGER | CHARGING
+    {
+        BatteryReading::Charging
+    } else {
+        BatteryReading::External
+    };
+    (reading, warning)
+}
+
 /// A weak battery undergoing charge can overlap the voltage range of the
 /// floating rail. Only a positive disconnect indication supports full charge.
 pub(crate) fn schedule_voltage(t: &TelemetryFrame) -> Option<f32> {
@@ -31,10 +71,8 @@ pub(crate) fn schedule_voltage(t: &TelemetryFrame) -> Option<f32> {
     {
         return None;
     }
-    let float =
-        t.battery_flags & (ON_CHARGER | CHARGING | DISCONNECTED) == ON_CHARGER | DISCONNECTED;
     if t.battery_flags & DISCONNECTED != 0 {
-        (float && (3.52..=3.61).contains(&t.battery_volts)).then_some(4.18)
+        full_float(t).then_some(4.18)
     } else {
         Some(t.battery_volts)
     }

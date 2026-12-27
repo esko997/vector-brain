@@ -1,7 +1,7 @@
 use crate::mcp;
 use crate::map::SpatialMap;
 use crate::state::{
-    estimate_battery_status, now_ms, sanitize_body_command, AutonomyMode, BodyLink, BrainState,
+    battery_status, now_ms, sanitize_body_command, AutonomyMode, BodyLink, BrainState,
     ControlQueue, FlashlightPolicy,
 };
 use crate::vision;
@@ -85,7 +85,7 @@ async fn api_status(State(state): State<Arc<BrainState>>) -> Json<Value> {
     let schedule = state.schedule.read().await.clone();
     let dock_stats = state.dock_stats.read().await.clone();
     let return_volts = (cfg.low_battery_volts + (dist_home_m * 0.04).min(0.14)).clamp(3.65, 3.82);
-    let battery = estimate_battery_status(telemetry.battery_volts, telemetry.on_charger, return_volts);
+    let battery = battery_status(&telemetry, return_volts, robot.connected);
     Json(json!({
         "robot": robot,
         "mode": mode,
@@ -138,6 +138,7 @@ pub fn capabilities_payload() -> Value {
             "scheduled_mapping": true,
             "dock_stats": true,
             "battery_gauge": true,
+            "battery_reading": true,
             "map_reset": true,
             "ask": true,
             "say": true
@@ -778,7 +779,40 @@ mod tests {
         assert_eq!(caps["features"]["scheduled_mapping"], true);
         assert_eq!(caps["features"]["dock_stats"], true);
         assert_eq!(caps["features"]["battery_gauge"], true);
+        assert_eq!(caps["features"]["battery_reading"], true);
         assert_eq!(caps["features"]["map_reset"], true);
+    }
+
+    #[tokio::test]
+    async fn status_exposes_voltage_provenance_and_warning_separately() {
+        let cfg = BrainConfig::load();
+        let ai = AiBridge::new(cfg.clone()).unwrap();
+        let (mic_tx, _mic_rx) = mpsc::channel(4);
+        let (touch_tx, _touch_rx) = mpsc::channel(4);
+        let state = BrainState::new(cfg, ai, mic_tx, touch_tx);
+        let Json(offline) = api_status(State(state.clone())).await;
+        assert_eq!(offline["battery"]["reading"], "unknown");
+        state.robot.write().await.connected = true;
+        for (flags, volts, reading, warning) in [
+            (0, 4.069, "held", None),
+            (32, 4.069, "held", Some("low")),
+            (3, 3.565, "charging", None),
+            (5, 3.565, "full_float", None),
+            (1, 3.565, "external", None),
+        ] {
+            {
+                let mut t = state.telemetry.write().await;
+                t.battery_volts = volts;
+                t.battery_flags = flags;
+                t.on_charger = flags & 1 != 0;
+            }
+            let Json(status) = api_status(State(state.clone())).await;
+            let b = &status["battery"];
+            assert_eq!(b["reading"], reading);
+            assert_eq!(b["warning"], json!(warning));
+            assert!(b["percent"].is_u64() && b["est_runtime_mins"].is_u64());
+            assert_eq!(b["state"] == "full", flags == 5);
+        }
     }
 
     #[tokio::test]

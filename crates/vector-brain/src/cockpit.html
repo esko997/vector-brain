@@ -575,6 +575,38 @@ function drawMap(m) {
   document.getElementById('wfDock').textContent = m.charger_templates || 0;
 }
 
+function showBattery(b, t, connected) {
+  const value = document.getElementById('stBatt');
+  const label = document.getElementById('stBattEta');
+  const bar = document.getElementById('stBattBar');
+  const dock = document.getElementById('stChg');
+  const reading = connected ? b?.reading ?? (t.on_charger ? 'external' : 'held') : 'unknown';
+  const warning = connected && b?.warning;
+  const warnings = {low:'Low battery', shutdown:'Shutdown', overheat:'Too hot',
+                    charger_overheat:'Charger hot', short:'Battery fault'};
+  const full = reading === 'full_float';
+  const charging = reading === 'charging';
+  const showEstimate = !warning && (charging || full) && Number.isFinite(b?.percent);
+  const volts = b?.volts ?? t.battery_volts;
+  const voltage = Number.isFinite(volts) ? volts.toFixed(2) + ' V' : '—';
+  const held = reading === 'held';
+  value.textContent = warning ? warnings[warning] || 'Check power'
+    : reading === 'unknown' ? '—'
+    : full ? 'Full'
+    : held ? 'Last ' + voltage
+    : showEstimate ? '≈' + b.percent + '% · ' + voltage
+    : voltage;
+  value.style.color = warning ? (warning === 'low' ? 'var(--warn)' : 'var(--danger)') : '';
+  value.title = held ? 'Voltage may stay unchanged for an entire drive. Remaining time is unknown.'
+    : full ? 'The pack is disconnected on charger power.' : '';
+  label.textContent = warning ? 'ALERT' : held ? 'HELD' : charging ? 'EST.' : '';
+  bar.parentElement.hidden = !showEstimate;
+  bar.style.width = showEstimate ? b.percent + '%' : '0%';
+  bar.style.background = 'var(--blue)';
+  dock.textContent = !connected ? '—' : !t.on_charger ? 'Off dock'
+    : (charging && !warning ? 'Charging' : 'On dock') + ' · ' + t.charger_volts.toFixed(1) + ' V';
+}
+
 async function pollStatus() {
   try {
     const r = await fetch('/api/status');
@@ -584,21 +616,7 @@ async function pollStatus() {
     cp.className = 'pill ' + (s.robot.connected ? 'ok' : 'bad');
     document.getElementById('modePill').textContent = s.mode;
     const t = s.telemetry;
-    const b = s.battery;
-    if (b) {
-      document.getElementById('stBatt').textContent = `${b.percent}% (${b.volts.toFixed(2)}V)`;
-      document.getElementById('stBattEta').textContent = b.on_charger
-        ? (b.state === 'full' ? 'FULL' : 'CHG')
-        : `~${b.est_runtime_mins}m`;
-      const bar = document.getElementById('stBattBar');
-      bar.style.width = `${b.percent}%`;
-      bar.style.background = b.state === 'critical' ? 'var(--danger)'
-        : b.state === 'low' ? 'var(--warn)'
-        : b.on_charger ? 'var(--blue)' : 'var(--accent)';
-    } else {
-      document.getElementById('stBatt').textContent = t.battery_volts.toFixed(2) + ' V';
-    }
-    document.getElementById('stChg').textContent = t.on_charger ? `CHARGING (${t.charger_volts.toFixed(1)}V)` : 'Off dock';
+    showBattery(s.battery, t, s.robot.connected);
     document.getElementById('stTemp').textContent = t.body_temp_c + ' °C';
     document.getElementById('stProx').textContent = t.prox.raw_range_mm + ' mm';
     document.getElementById('stLuma').textContent = `${(t.cam_luma||0).toFixed(0)} (${t.flashlight||'off'})`;
