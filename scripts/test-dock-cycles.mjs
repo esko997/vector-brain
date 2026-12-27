@@ -62,6 +62,21 @@ async function api(name, data) {
   assert.ok(response.ok);
   return response.json();
 }
+async function checkMetrics(completed,watching,observed) {
+  const r=await fetch('http://'+bind+'/metrics',{redirect:'error',signal:AbortSignal.timeout(2000)});
+  assert.ok(r.ok);
+  const metrics=new Map((await r.text()).split('\n').filter(s=>s.startsWith('vector_')).map(s=>s.split(/\s+/)));
+  const gauge=k=>Number(metrics.get('vector_'+k));
+  assert.equal(gauge('mapping_schedule_enabled'),1);
+  assert.equal(gauge('scheduled_returns_total'),completed);
+  assert.equal(gauge('recharge_tracking'),Number(watching));
+  assert.equal(gauge('recharge_observed'),Number(observed));
+  assert.equal(gauge('recharge_expires_before_interval'),0);
+  if(observed){
+    assert.ok(gauge('recharge_high_seconds')>=285);
+    assert.ok(gauge('recharge_remaining_seconds')>0);
+  }
+}
 function send(packet) {
   ws.send(Buffer.concat([Buffer.from([1]),Buffer.from(JSON.stringify(packet))]));
 }
@@ -326,7 +341,10 @@ async function test() {
       assert.equal(mode,'charging');
       assert.ok(status.telemetry.on_charger);
       assert.ok(!cancelled, 'Charge evidence survived an emergency stop');
-      if (!phases.has(p.phase)) log('Recharge observation',p.phase,p.high_s,p.since_cutoff_s);
+      if (!phases.has(p.phase)) {
+        log('Recharge observation',p.phase,p.high_s,p.since_cutoff_s);
+        await checkMetrics(schedule.completed_runs,true,p.phase==='observed');
+      }
       phases.add(p.phase);
       if (p.phase==='observed') {
         assert.ok(cutoff && p.high_s >= p.high_required_s);
@@ -375,6 +393,7 @@ async function test() {
       assert.equal(departures,1);
       assert.equal(fromCutoff,false);
       assert.ok(t.on_charger && t.battery_flags===5);
+      await checkMetrics(1,false,false);
       log('Passed canceled recharge beyond the next launch time');
       return;
     }
