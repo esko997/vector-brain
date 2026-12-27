@@ -1254,14 +1254,15 @@ fn lip_alcove_suite() -> Vec<(World, SimConfig)> {
 
 /// Opt-in paired printed-tag (`tag36h11` ID 0 above factory house) alcove suite
 /// (`--paired-alcove` or `--suite paired`):
-/// 11 deterministic seeds (`1600..=1610`) rendering a faithful 48 mm outside-black-square
+/// 13 deterministic seeds (`1600..=1612`) rendering a faithful 48 mm outside-black-square
 /// standard `tag36h11` marker on a wide white sheet with a 6 mm bottom quiet zone directly
 /// above the 76 mm matte-black charger plaque on the same upright plane (`z_tag = 104 mm`,
 /// `z_house = 36 mm`).
 ///
 /// Covers:
 /// - Lighting variants: bright (`1600`), dim mount-like contrast & grain (`1601`), and
-///   low-contrast high-ISO noise with washed-out tray (`1602`, exercises `Maneuver::PairedTurn`).
+///   low-contrast noise with washed-out tray and partial-power stop (`1602`) versus
+///   centered zero-to-full contact (`1611`, `1612`).
 /// - Approach & adverse rail/shock variants (all deriving IR purely from physical sensor
 ///   locations via `compute_ramp_cliffs`): off-axis centerline align (`1603`), wood + lower-lip
 ///   shock resume and upper-lip apron seating (`1604`), adverse one-sided rail tilt (`1605`),
@@ -1468,6 +1469,34 @@ fn paired_alcove_suite() -> Vec<(World, SimConfig)> {
             ramp: RampProfile::default(),
             max_sim_secs: 60.0,
         },
+        PairedSeed {
+            seed: 1611,
+            label: "paired_no_stripe_pads",
+            ambient_luma: 6.0,
+            luma_cap: 9.0,
+            x_mm: 210.0,
+            y_mm: -14.0,
+            yaw_deg: 177.0,
+            // Washed-out tray forces `Maneuver::PairedTurn` (paired house reference without stripe).
+            tray_contrast_scale: 0.04,
+            tag: PairedTagRender::id0_low_contrast_noise(),
+            ramp: RampProfile { centered_pad_contact: true, ..RampProfile::default() },
+            max_sim_secs: 70.0,
+        },
+        PairedSeed {
+            seed: 1612,
+            label: "paired_centered_pads",
+            ambient_luma: 6.0,
+            luma_cap: 9.0,
+            x_mm: 210.0,
+            y_mm: 0.0,
+            yaw_deg: 180.0,
+            // Washed-out tray forces `Maneuver::PairedTurn` (paired house reference without stripe).
+            tray_contrast_scale: 0.04,
+            tag: PairedTagRender::id0_low_contrast_noise(),
+            ramp: RampProfile { centered_pad_contact: true, ..RampProfile::default() },
+            max_sim_secs: 70.0,
+        },
     ];
 
     specs
@@ -1535,7 +1564,7 @@ fn format_hardware_diag(r: &TrialResult) -> Option<String> {
     };
     let paired_extra = if let Some(pd) = d.paired_diag.as_ref() {
         format!(
-            " tag0={}(paired={}/unp={}) wrong_id={} tag_lock={} tag_blk={} turn={}/{} ramp_ir={} bit_err={}",
+            " tag0={}(paired={}/unp={}) wrong_id={} tag_lock={} tag_blk={} turn={}/{} ramp_ir={} ramp_checks={} ramp_pulses={} bit_err={}",
             pd.tag_id0_hits,
             pd.paired_hits,
             pd.unpaired_id0_hits,
@@ -1545,6 +1574,8 @@ fn format_hardware_diag(r: &TrialResult) -> Option<String> {
             if pd.paired_turn_used { "paired" } else { "-" },
             if pd.stripe_turn_used { "stripe" } else { "-" },
             if pd.gated_ramp_entry_seen { "ok" } else { "-" },
+            pd.checking_ramp_ticks,
+            pd.seating_ramp_pulses,
             pd.max_tag_bit_errors,
         )
     } else {
@@ -2374,7 +2405,7 @@ mod tests {
     #[test]
     fn paired_alcove_cases_are_separate_deterministic_and_start_clear() {
         let suite = paired_alcove_suite();
-        assert_eq!(suite.len(), 11);
+        assert_eq!(suite.len(), 13);
         let mut seeds = std::collections::HashSet::new();
         let mut saw_low_contrast = false;
         let mut saw_displaced_lat = false;
@@ -2494,16 +2525,20 @@ mod tests {
                     assert_eq!(pd.wrong_tag_id_hits, 0);
                     assert_eq!(r.retries, 0);
                 }
-                1602 => {
-                    assert!(
-                        r.docked,
-                        "1602 low-contrast noise should dock via PairedTurn: stage={} log={}",
-                        r.final_stage, r.last_log
-                    );
+                1602 | 1611 | 1612 => {
                     assert!(pd.tag_id0_hits > 0 && pd.paired_hits > 0 && pd.apriltag_lock_ticks > 0);
-                    assert!(pd.gated_ramp_entry_seen, "1602 should cross physical gated ramp entry");
-                    assert!(!d.tray_recognized, "1602 washed-out tray should stay unrecognized");
-                    assert!(pd.paired_turn_used, "1602 should exercise Maneuver::PairedTurn");
+                    assert!(pd.gated_ramp_entry_seen && pd.paired_turn_used);
+                    assert!(!d.tray_recognized);
+                    assert!(pd.checking_ramp_ticks > 0 && pd.seating_ramp_pulses > 0);
+                    if r.seed == 1602 {
+                        // Preserve the original centered partial window. A 2.2 V graze
+                        // must brake without another pulse or success credit.
+                        assert!(!r.docked && d.partial_contact_ticks > 0);
+                        assert_eq!(r.final_stage, "ramp_partial_contact");
+                    } else {
+                        assert!(r.docked && d.partial_contact_ticks == 0,
+                            "{} should dock via pulses: {} {}", r.seed, r.final_stage, r.last_log);
+                    }
                 }
                 1603 => {
                     assert!(
@@ -2563,12 +2598,14 @@ mod tests {
                     assert!(pd.tag_id0_hits > 0, "1607 laterally displaced ID 0 should decode");
                     assert_eq!(pd.paired_hits, 0, "1607 laterally displaced ID 0 must never pair with house");
                     assert!(!d.tray_recognized, "1607 unpaired displaced tag must not expose tray");
-                    assert!(!r.docked, "1607 +34mm displaced tag must not dock cleanly");
+                    assert!(!r.docked && r.spins == 0 && r.retries == 0);
+                    assert_eq!(d.left_rail_snags + d.right_rail_snags, 0);
                 }
                 1608 => {
                     assert!(pd.tag_id0_hits > 0, "1608 vertically displaced ID 0 should decode");
                     assert_eq!(pd.paired_hits, 0, "1608 vertically displaced ID 0 must never pair with house");
                     assert!(!d.tray_recognized, "1608 unpaired high tag must not expose tray");
+                    assert!(!r.docked && r.spins == 0 && r.retries == 0);
                 }
                 1609 => {
                     assert_eq!(pd.tag_id0_hits, 0, "1609 fake ID 1 must never decode as ID 0");

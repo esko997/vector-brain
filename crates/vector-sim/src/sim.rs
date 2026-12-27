@@ -121,6 +121,9 @@ pub struct RampProfile {
     /// Model per-sensor IR reflectance zones (floor -> matte-black lip -> bright gray center
     /// stripe -> dark side channel / rear contact bay -> rail-lifted corner air-gap drop).
     pub detailed_ir_zones: bool,
+    /// Centered approaches see zero volts until the pads touch. Off-axis
+    /// contacts still have the partial-voltage window.
+    pub centered_pad_contact: bool,
     /// Peak nose-down chassis pitch drop (rad) while bridging the ramp step (`rear_on_ramp && !front_on_ramp`).
     pub bridge_pitch_drop_rad: f32,
     /// Settled nose-down pitch drop (rad) once both front and rear are on the charger base.
@@ -262,6 +265,7 @@ impl Default for RampProfile {
     fn default() -> Self {
         Self {
             detailed_ir_zones: true,
+            centered_pad_contact: false,
             bridge_pitch_drop_rad: 0.34,
             seated_pitch_drop_rad: 0.14,
             reverse_tof_floor_return: true,
@@ -1614,11 +1618,11 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
                 h.rail_clearance_mm,
                 h.partial_clearance_mm,
             );
-            // In `--seat-alcove` / `--lip-alcove`, a centered straight robot on the upper apron
+            // In the pad-contact cases a centered straight robot on the upper apron
             // (`true_x > 26`) stays at 0V until it physically reaches the charging contacts (`<= 26`).
             if h.ramp_model
                 .as_ref()
-                .is_some_and(|rp| rp.seat_model.is_some() || rp.lip_model.is_some())
+                .is_some_and(|rp| rp.centered_pad_contact || rp.seat_model.is_some() || rp.lip_model.is_some())
                 && raw == DockContact::Partial
                 && true_x > 26.0
                 && true_y.abs() <= h.rail_clearance_mm

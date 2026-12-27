@@ -151,6 +151,9 @@ impl Crossing {
         let [x, y, z] = t.imu.accel_g;
         // Contact verification always precedes this step. No wiggle on
         // partial power and no turn or pullout on a questionable footprint.
+        if t.charger_volts >= 0.6 && !t.on_charger {
+            return reject("ramp_partial_contact");
+        }
         if !healthy(t)
             || slip
             || !heading.is_finite()
