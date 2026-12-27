@@ -3,6 +3,7 @@
 //! physics simulator so every improvement tested in simulation runs identically on the real robot.
 
 mod center;
+mod corridor;
 mod lip;
 mod ramp;
 mod roll;
@@ -116,6 +117,7 @@ pub struct HomingController {
     blocked_since_ms: Option<u64>,
     detour_until_ms: Option<u64>,
     detour_dir: f32,
+    corridor: corridor::Corridor,
     replans: u8,
     contact: ContactDwell,
 }
@@ -123,6 +125,7 @@ pub struct HomingController {
 impl HomingController {
     pub fn reset(&mut self) {
         self.active_mode = None;
+        self.corridor = corridor::Corridor::default();
         self.contact = ContactDwell::default();
         self.goal = None;
         self.blocked_since_ms = None;
@@ -185,6 +188,7 @@ impl HomingController {
         };
         if self.active_mode != Some(mode) || goal_changed {
             self.active_mode = Some(mode);
+            self.corridor = corridor::Corridor::default();
             self.goal = cur_goal;
             self.started_at_ms = now_ms;
             self.wp_since_ms = now_ms;
@@ -228,6 +232,15 @@ impl HomingController {
             return act;
         }
 
+        let range = telem.prox.filtered_range_mm();
+        self.corridor.observe(now_ms, pose, range);
+        let front_blocked = range.is_some_and(|d| d < 115)
+            || self.corridor.blocked(pose)
+            || map.is_near_keepout_line(
+                pose.x_mm + 130.0 * pose.yaw_rad.cos(),
+                pose.y_mm + 130.0 * pose.yaw_rad.sin(),
+            );
+
         // Active reactive obstacle detour during ReturningHome (pivot around chair leg / wall)
         if let Some(until) = self.detour_until_ms {
             if now_ms < until {
@@ -235,11 +248,7 @@ impl HomingController {
                 if rem_ms > 550 {
                     act.motors = Some((0.42 * self.detour_dir, -0.42 * self.detour_dir, 0.0, 0.0, 220));
                 } else {
-                    let clear = !telem.prox.filtered_range_mm().map_or(false, |d| d < 115)
-                        && !map.is_near_keepout_line(
-                            pose.x_mm + 130.0 * pose.yaw_rad.cos(),
-                            pose.y_mm + 130.0 * pose.yaw_rad.sin(),
-                        )
+                    let clear = !front_blocked
                         && !matches!(telem.safety_trip, SafetyTrip::Cliff | SafetyTrip::Stall)
                         && !vis.visual_slip;
                     if clear {
@@ -270,11 +279,7 @@ impl HomingController {
                 }
                 let desired_yaw = dy.atan2(dx);
                 let err = normalize_angle(desired_yaw - pose.yaw_rad);
-                let look_x = pose.x_mm + 130.0 * pose.yaw_rad.cos();
-                let look_y = pose.y_mm + 130.0 * pose.yaw_rad.sin();
-                let barrier_ahead = map.is_near_keepout_line(look_x, look_y);
-                let obstacle = barrier_ahead
-                    || telem.prox.filtered_range_mm().map_or(false, |d| d < 115);
+                let obstacle = front_blocked;
                 let blocked_now = (obstacle && err.abs() <= 0.35)
                     || matches!(telem.safety_trip, SafetyTrip::Cliff | SafetyTrip::Stall)
                     || vis.visual_slip;
