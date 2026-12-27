@@ -38,25 +38,62 @@ pub enum FlashlightPolicy {
     FullWhite,
 }
 
+/// Indicates which measurements may be presented as current on this body.
+/// A moving robot can emit new telemetry with a held voltage for a whole trip.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BatteryReading {
+    #[default]
+    Unknown,
+    Held,
+    Charging,
+    FullFloat,
+    External,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BatteryWarning {
+    Low,
+    Shutdown,
+    Overheat,
+    ChargerOverheat,
+    Short,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BatteryStatus {
     pub volts: f32,
-    /// Estimated 1S LiPo state of charge [0..=100]
+    /// Voltage-derived estimate for compatibility. See reading before display.
     pub percent: u8,
-    /// "full" | "charging" | "healthy" | "low" | "critical"
+    /// "full" | "charging" | "low" | "critical" | "unknown"
     pub state: String,
-    /// Rough active roaming minutes remaining (~40m nominal at 100% on 600mAh Vector 2.0 cell)
+    /// Legacy projection from the same voltage. Never a live countdown.
     pub est_runtime_mins: u16,
     pub on_charger: bool,
     pub return_volts: f32,
+    #[serde(default)]
+    pub reading: BatteryReading,
+    #[serde(default)]
+    pub warning: Option<BatteryWarning>,
 }
 
-/// Estimate Vector 2.0 1S 600 mAh LiPo percentage & health from pack voltage.
-/// Compensates for ~0.10 V charging IR rise so percentage stays smooth on/off the charger,
-/// and recognizes Anki `syscon`'s post-full-charge battery-disconnect float rail (~3.55..3.61 V
-/// while sitting on a 5 V charger after charge completion).
+/// Legacy voltage-only estimate. A voltage cannot identify a disconnected
+/// float rail on its own. Prefer battery_status for real telemetry.
 pub fn estimate_battery_status(volts: f32, on_charger: bool, return_volts: f32) -> BatteryStatus {
-    let syscon_full_float = on_charger && (3.52..=3.61).contains(&volts);
+    let t = TelemetryFrame {
+        battery_volts: volts,
+        on_charger,
+        ..Default::default()
+    };
+    battery_status(&t, return_volts, true)
+}
+
+pub fn battery_status(t: &TelemetryFrame, return_volts: f32, connected: bool) -> BatteryStatus {
+    let volts = t.battery_volts;
+    let on_charger = t.on_charger;
+    let (reading, warning) = crate::power::reading(t, connected);
+    let syscon_full_float = reading == BatteryReading::FullFloat;
     let eff_v = if on_charger { volts - 0.10 } else { volts };
     const CURVE: [(f32, f32); 8] = [
         (3.50, 0.0),
@@ -90,22 +127,28 @@ pub fn estimate_battery_status(volts: f32, on_charger: bool, return_volts: f32) 
         p
     };
     let percent = pct_f.round().clamp(0.0, 100.0) as u8;
-    let state = if on_charger && percent >= 98 {
+    let state = if let Some(w) = warning {
+        if w == BatteryWarning::Low { "low" } else { "critical" }
+    } else if matches!(reading, BatteryReading::Unknown | BatteryReading::External) {
+        "unknown"
+    } else if syscon_full_float {
         "full"
-    } else if on_charger {
+    } else if reading == BatteryReading::Charging {
         "charging"
     } else if (volts > 2.0 && volts <= return_volts - 0.06) || percent <= 12 {
         "critical"
     } else if (volts > 2.0 && volts <= return_volts) || percent <= 25 {
         "low"
     } else {
-        "healthy"
+        "unknown"
     };
     let est_runtime_mins = ((percent as f32) * 0.40).round() as u16;
     BatteryStatus {
         volts,
         percent,
         state: state.to_string(),
+        reading,
+        warning,
         est_runtime_mins,
         on_charger,
         return_volts,
@@ -902,17 +945,29 @@ mod tests {
 
     #[test]
     fn battery_gauge_estimates_soc_and_charge_compensation() {
-        let full = estimate_battery_status(4.22, true, 3.65);
+        let mut t = TelemetryFrame {
+            on_charger: true,
+            battery_flags: 3,
+            battery_volts: 4.22,
+            ..Default::default()
+        };
+        let full = battery_status(&t, 3.65, true);
         assert_eq!(full.percent, 100);
-        assert_eq!(full.state, "full");
-
-        // Anki syscon disconnects the pack on charger once full, reading ~3.56V Vsys float rail
-        let float_full = estimate_battery_status(3.565, true, 3.65);
+        assert_eq!(full.state, "charging");
+        assert_eq!(full.reading, BatteryReading::Charging);
+        t.battery_volts = 3.565;
+        assert_eq!(battery_status(&t, 3.65, true).state, "charging");
+        assert_ne!(estimate_battery_status(3.565, true, 3.65).percent, 100);
+        t.battery_flags = 5;
+        let float_full = battery_status(&t, 3.65, true);
+        assert_eq!(float_full.reading, BatteryReading::FullFloat);
         assert_eq!(float_full.percent, 100);
         assert_eq!(float_full.state, "full");
 
         // Charging voltage rise compensation: 3.90V on charger should read lower % than 3.90V off charger
-        let on_chg = estimate_battery_status(3.90, true, 3.65);
+        t.battery_volts = 3.90;
+        t.battery_flags = 3;
+        let on_chg = battery_status(&t, 3.65, true);
         let off_chg = estimate_battery_status(3.90, false, 3.65);
         assert_eq!(on_chg.state, "charging");
         assert!(on_chg.percent < off_chg.percent);
@@ -922,5 +977,40 @@ mod tests {
         let crit = estimate_battery_status(3.55, false, 3.68);
         assert_eq!(crit.state, "critical");
         assert!(crit.est_runtime_mins <= 5);
+    }
+
+    #[test]
+    fn held_high_sample_cannot_conceal_syscon_warnings() {
+        let mut t = TelemetryFrame {
+            battery_volts: 4.069,
+            ..Default::default()
+        };
+        let b = battery_status(&t, 3.65, true);
+        assert_eq!(b.percent, 95);
+        assert_eq!(b.reading, BatteryReading::Held);
+        assert_eq!(b.state, "unknown");
+        for (flags, expected) in [
+            (0x20, "low"),
+            (0x40, "shutdown"),
+            (0x08, "overheat"),
+            (0x10, "charger_overheat"),
+            (0x8060, "short"),
+        ] {
+            t.battery_flags = flags;
+            let b = serde_json::to_value(battery_status(&t, 3.65, true)).unwrap();
+            assert_eq!(b["warning"], expected);
+            assert_eq!(b["state"], if flags == 32 { "low" } else { "critical" });
+        }
+        t.on_charger = true;
+        t.battery_volts = 3.565;
+        t.battery_flags = 0x15;
+        let b = battery_status(&t, 3.65, true);
+        assert_eq!(b.reading, BatteryReading::External);
+        assert_eq!(b.state, "critical");
+        assert_ne!(b.percent, 100);
+        let stale = battery_status(&t, 3.65, false);
+        assert_eq!(stale.reading, BatteryReading::Unknown);
+        assert_eq!(stale.warning, None);
+        assert_eq!(stale.state, "unknown");
     }
 }
