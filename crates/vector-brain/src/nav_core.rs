@@ -584,8 +584,8 @@ impl DockingController {
             && vis.frame_ms <= now_ms && now_ms - vis.frame_ms <= 700 {
             if vis.charger_source == "apriltag" {
                 true
-            } else if vis.charger_source == "charger_cnn"
-                || (vis.charger_source == "native_chevron" && vis.charger_pose_3d.is_some()) {
+            } else if matches!(vis.charger_source.as_str(),
+                "charger_cnn" | "native_chevron" | "visual_memory") {
                 // Nearby furniture can fill a classifier box for multiple
                 // exposures. Require a fitted plaque before a terminal maneuver.
                 // Far crops can guide the initial approach when the map agrees.
@@ -607,23 +607,7 @@ impl DockingController {
                         && normalize_angle(seen_yaw - dy.atan2(dx)).abs() < 0.75
                 }
             } else {
-                let tof_contradicts = telem.prox.filtered_range_mm().map_or(false, |d| d > 380)
-                    && vis.charger_dist_mm > 20.0
-                    && vis.charger_dist_mm < 175.0;
-                let dist_to_dock = (pose.x_mm - charger_pose.x_mm).hypot(pose.y_mm - charger_pose.y_mm);
-                let bearing_gate_active = self.stage == DockStage::Searching
-                    && self.search_relocates == 0
-                    && dist_to_dock < 900.0
-                    && now_ms.saturating_sub(self.stage_since_ms) < 5500;
-                let bearing_contradicts = if bearing_gate_active {
-                    let expected_yaw = (charger_pose.y_mm - pose.y_mm)
-                        .atan2(charger_pose.x_mm - pose.x_mm);
-                    let seen_yaw = normalize_angle(pose.yaw_rad - vis.charger_cx_norm * 0.90);
-                    normalize_angle(seen_yaw - expected_yaw).abs() > 1.15
-                } else {
-                    false
-                };
-                !tof_contradicts && !bearing_contradicts
+                false
             }
         } else {
             false
@@ -1104,18 +1088,11 @@ impl DockingController {
                     }
                 }
 
-                let is_cnn = vis.charger_source == "charger_cnn";
-                let prox_close = telem.prox.filtered_range_mm().map_or(false, |d| d < 185)
-                    && fresh_pose_3d.map_or(!is_cnn || vis.charger_dist_mm < 210.0, |p| p.forward_mm < 240.0);
-                let vision_close = if let Some(p3) = fresh_pose_3d {
-                    p3.forward_mm < 225.0
-                } else if is_cnn {
-                    vis.charger_dist_mm > 20.0 && vis.charger_dist_mm < 210.0
-                } else {
-                    vis.charger_size_norm >= 0.21
-                        || (vis.charger_dist_mm > 20.0 && vis.charger_dist_mm < 220.0)
-                };
-                let close_enough = vision_close || prox_close;
+                // All detectors have the same terminal requirement. A crop,
+                // bright island or saved room image may help the far approach,
+                // but none can locate the rails without a physical pose.
+                let close_enough = fresh_pose_3d.is_some_and(|p| p.forward_mm < 225.
+                    || (p.forward_mm < 240. && range.is_some_and(|mm| mm < 185)));
 
                 // Image centering alone cannot override an off-axis pose. Hold
                 // for a new observation; never relax this veto after retries.
@@ -1167,7 +1144,7 @@ impl DockingController {
                     self.turn_aim = sight.and_then(|p| TurnAim::from_plaque(
                         (pose.x_mm, pose.y_mm), pose.yaw_rad, p, p.reproj_err_px <= 1.6,
                     ));
-                    if (is_cnn || is_tag) && self.turn_aim.is_none() {
+                    if self.turn_aim.is_none() {
                         act.stop_motors = true;
                         return act;
                     }

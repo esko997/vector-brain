@@ -393,33 +393,36 @@ fn saturated_unposed_cnn_crop_cannot_trigger_docking_or_freeze_scan() {
 
 #[test]
 fn furniture_matches_cannot_authorize_an_unposed_close_approach() {
-    for (range, yaw, accept) in [
-        (83., 180_f32, false),
-        (233., 180., false),
-        (406., 0., false),
-        (406., 180., true),
-    ] {
-        let mut c = DockingController {
-            active: true,
-            stage: DockStage::Searching,
-            ..Default::default()
-        };
-        let mut map = SpatialMap::default();
-        map.pose.x_mm = 240.;
-        map.pose.yaw_rad = yaw.to_radians();
-        let mut v = image(2, 500, 0.);
-        v.charger_dist_mm = range;
-        v.charger_pose_3d = None;
-        c.step(
-            500,
-            &TelemetryFrame::default(),
-            &v,
-            true,
-            0.2,
-            None,
-            &mut map,
-        );
-        assert_eq!(c.stage == DockStage::Approaching, accept);
+    for source in ["charger_cnn", "native_chevron", "visual_memory"] {
+        for (range, yaw, accept) in [
+            (83., 180_f32, false),
+            (233., 180., false),
+            (406., 0., false),
+            (406., 180., true),
+        ] {
+            let mut c = DockingController {
+                active: true,
+                stage: DockStage::Searching,
+                ..Default::default()
+            };
+            let mut map = SpatialMap::default();
+            map.pose.x_mm = 240.;
+            map.pose.yaw_rad = yaw.to_radians();
+            let mut v = image(2, 500, 0.);
+            v.charger_dist_mm = range;
+            v.charger_source = source.into();
+            v.charger_pose_3d = None;
+            c.step(
+                500,
+                &TelemetryFrame::default(),
+                &v,
+                true,
+                0.2,
+                None,
+                &mut map,
+            );
+            assert_eq!(c.stage == DockStage::Approaching, accept);
+        }
     }
 }
 
