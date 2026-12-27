@@ -460,7 +460,18 @@ async function test() {
       assert.equal(ranges.epoch,j.epoch);
       const trips=ranges.survey.trips;
       assert.equal(trips.length,completed,'One range history per powered survey');
-      const observations=trips.at(-1).views;
+      const {views:observations,status}=trips.at(-1);
+      assert.ok(status && status.departed_ms > 0, 'Record the powered departure');
+      assert.ok(status.sampling_end && status.return_check, 'Keep the scan and return outcomes distinct');
+      const {reason,residual}=status.return_check;
+      if(reason==='settled_contact'){
+        assert.ok(residual && [residual.dx_mm,residual.dy_mm,residual.dyaw_rad].every(Number.isFinite));
+        assert.ok(residual.contact_ms>=status.departed_ms && residual.contact_ms<=status.return_check.at_ms);
+        assert.ok(Math.abs(residual.dyaw_rad)<=Math.PI+1e-6);
+      }else{
+        assert.equal(residual,undefined,'Untrusted travel cannot supply a dock correction');
+      }
+      log('Survey stop and return check',status.sampling_end.reason,reason,JSON.stringify(residual??null));
       assert.ok(observations.length>0 && observations.length<=192);
       for(const p of observations) {
         assert.equal(p.signal_rate_mcps,5300,'Reject lift reflections and weak samples');

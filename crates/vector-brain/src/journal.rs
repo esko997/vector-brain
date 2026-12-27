@@ -107,6 +107,7 @@ impl Archive {
 struct Tracking {
     sampler: Sampler,
     scanner: survey::Scanner,
+    arrival: survey::Arrival,
     last: Option<(Instant, u32, u64)>,
     packet: Option<TelemetryFrame>,
     anchored: bool,
@@ -246,10 +247,12 @@ impl Journal {
                 file.display()
             )
         }
+        let mut data = loaded.unwrap_or_else(|| Archive::new(epoch));
+        let dirty = data.survey.interrupt(now_ms(), "restart");
         let live = Live {
-            data: loaded.unwrap_or_else(|| Archive::new(epoch)),
+            data,
             tracking: Tracking::default(),
-            dirty: false,
+            dirty,
             storage_error,
             write_error: None,
         };
@@ -338,10 +341,20 @@ impl Journal {
     }
 
     pub(crate) async fn finish_survey(&self) {
-        self.live.write().await.tracking.scanner.close();
+        let mut live = self.live.write().await;
+        live.tracking.scanner.close();
+        if live.data.survey.end_sampling(now_ms(), "docking_turn") {
+            live.dirty = true;
+        }
     }
 
-    pub(crate) async fn observe(&self, epoch: u32, pose: Pose2D, t: &TelemetryFrame) {
+    pub(crate) async fn observe(
+        &self,
+        epoch: u32,
+        pose: Pose2D,
+        t: &TelemetryFrame,
+        before_snap: Option<(Pose2D, Pose2D)>,
+    ) {
         let mut live = self.live.write().await;
         if live.data.epoch != epoch {
             return;
@@ -356,14 +369,15 @@ impl Journal {
         if tracking.last.is_some_and(|(_, seq, time)| time == t.timestamp_ms && seq == t.seq) {
             return;
         }
-        if tracking.interruption(t).is_some() {
+        if let Some(reason) = tracking.interruption(t) {
+            *dirty |= data.survey.interrupt(now_ms(), reason);
             *tracking = Tracking::default();
         }
         let p = Point::from(pose);
         if matches!(
             t.safety_trip,
             SafetyTrip::PickedUp | SafetyTrip::LinkTimeout
-        ) || !p.valid()
+        ) || !p.valid() || !(-std::f32::consts::PI..=std::f32::consts::PI).contains(&pose.yaw_rad)
         {
             tracking.anchored = false;
             tracking.powered_since = None;
@@ -401,6 +415,9 @@ impl Journal {
         let settled = tracking
             .powered_since
             .is_some_and(|p| p.elapsed() >= Duration::from_secs(2));
+        *dirty |= tracking.arrival.observe(
+            &mut data.survey, now, t, before_snap, tracking.anchored, settled,
+        );
         *dirty |=
             tracking
                 .scanner
@@ -425,8 +442,13 @@ impl Journal {
             }
         }
         live.data.history.record(now_ms(), p, located, kind, detail);
-        if matches!(kind, "rail_contact" | "tread_slowdown") {
+        if matches!(kind, "rail_contact" | "tread_slowdown" | "dock_interrupted"
+            | "schedule_interrupted" | "dock_failed" | "departure_failed" | "navigation_failed")
+        {
             live.tracking.scanner.close();
+            live.data.survey.interrupt(now_ms(), kind);
+        }
+        if matches!(kind, "rail_contact" | "tread_slowdown") {
             live.tracking.last_snag = located.then(|| (Instant::now(), p));
             // A spinning tread can paint metres of impossible motion through
             // furniture or the charger. Require power before trusting floor coordinates again.

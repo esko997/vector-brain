@@ -1,7 +1,9 @@
 //! Bounded, read-only range evidence for comparing departures. Distances
 //! stay in the sensor's own frame. Neither the grid nor planning consumes it.
+mod status;
 use super::{Point, Pose2D, SafetyTrip, TelemetryFrame};
 use serde::{Deserialize, Serialize};
+pub(super) use status::Arrival;
 use std::collections::VecDeque;
 use vector_proto::ProxSample;
 
@@ -18,6 +20,8 @@ pub(super) struct Survey {
 struct Trip {
     id: u64,
     views: Vec<View>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    status: Option<status::Status>,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -59,6 +63,7 @@ impl Survey {
 #[derive(Default)]
 pub(super) struct Scanner {
     origin: Option<Point>,
+    departed_ms: Option<u64>,
     prev: Option<Previous>,
     bins: Vec<Bin>,
 }
@@ -97,6 +102,7 @@ fn repeated(a: ProxSample, b: ProxSample) -> bool {
 impl Scanner {
     pub(super) fn close(&mut self) {
         self.origin = None;
+        self.departed_ms = None;
         self.prev = None;
         self.bins.clear();
     }
@@ -132,6 +138,7 @@ impl Scanner {
         let Some(origin) = self.origin else {
             return false;
         };
+        self.departed_ms.get_or_insert(at_ms);
         let spin = norm(t.imu.gyro_dps);
         let Some(prev) = self.prev.replace(Previous {
             pose,
@@ -224,6 +231,7 @@ impl Scanner {
             survey.trips.push_back(Trip {
                 id,
                 views: Vec::new(),
+                status: Some(status::Status::new(self.departed_ms.unwrap_or(ray.at_ms))),
             });
         }
         self.bins.push(Bin {

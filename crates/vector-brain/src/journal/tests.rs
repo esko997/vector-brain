@@ -348,11 +348,11 @@ async fn grid_and_replay_share_the_anchor_and_the_first_packet_after_a_gap_is_ex
     assert_eq!(j.survey_epoch(&t).await, None);
     t.on_charger = true;
     t.charger_volts = 5.;
-    j.observe(7, p, &t).await;
+    j.observe(7, p, &t, None).await;
     j.live.write().await.tracking.powered_since = Some(Instant::now() - Duration::from_secs(3));
     t.seq += 1;
     t.timestamp_ms += 100;
-    j.observe(7, p, &t).await;
+    j.observe(7, p, &t, None).await;
     let mut fresh = reading(300, 10);
     assert_eq!(j.survey_epoch(&fresh).await, Some(7));
     assert_eq!(j.survey_epoch(&reading(450, 10)).await, Some(7));
@@ -447,17 +447,17 @@ async fn saved_ranges_are_scoped_to_one_powered_departure_and_never_resume_midwa
     let mut p = Pose2D::default();
     t.on_charger = true;
     t.charger_volts = 5.05;
-    j.observe(1, p, &t).await;
+    j.observe(1, p, &t, None).await;
     j.live.write().await.tracking.powered_since = Some(Instant::now() - Duration::from_secs(3));
     t.timestamp_ms += 50;
-    j.observe(1, p, &t).await;
+    j.observe(1, p, &t, None).await;
     p.x_mm = 220.;
     for t in [100, 150, 200] {
         let mut r = reading(t, 700);
         r.prox.raw_range_mm = t as u16 + 48;
         r.prox.signal_rate_mcps = 3000;
-        j.observe(1, p, &r).await;
-        j.observe(1, p, &r).await;
+        j.observe(1, p, &r, None).await;
+        j.observe(1, p, &r, None).await;
     }
     let before = serde_json::to_value(&j.live.read().await.data.survey).unwrap();
     assert_eq!(before["trips"][0]["views"][0]["samples"], 2);
@@ -466,12 +466,17 @@ async fn saved_ranges_are_scoped_to_one_powered_departure_and_never_resume_midwa
         let mut r = reading(t, 700);
         r.prox.raw_range_mm = t as u16;
         r.prox.signal_rate_mcps = 3000;
-        j.observe(1, p, &r).await;
+        j.observe(1, p, &r, None).await;
     }
     j.flush().await.unwrap();
     let restored = Journal::open(&dir, 1);
     let l = restored.live.read().await;
-    assert_eq!(serde_json::to_value(&l.data.survey).unwrap(), before);
+    let after = serde_json::to_value(&l.data.survey).unwrap();
+    assert_eq!(after["trips"][0]["views"], before["trips"][0]["views"]);
+    let status = &after["trips"][0]["status"];
+    assert_eq!(status["sampling_end"]["reason"], "docking_turn");
+    assert_eq!(status["return_check"]["reason"], "restart");
+    assert!(status["return_check"].get("residual").is_none());
     assert!(!l.tracking.anchored);
     assert!(Journal::open(&dir, 2)
         .live
@@ -481,4 +486,127 @@ async fn saved_ranges_are_scoped_to_one_powered_departure_and_never_resume_midwa
         .survey
         .is_empty());
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+async fn begin_survey(j: &Journal) {
+    let mut p = Pose2D::default();
+    let mut t = reading(1, 0);
+    t.on_charger = true;
+    t.charger_volts = 5.;
+    j.observe(1, p, &t, None).await;
+    j.live.write().await.tracking.powered_since = Some(Instant::now() - Duration::from_secs(3));
+    t.timestamp_ms += 50;
+    j.observe(1, p, &t, None).await;
+    for i in 1..=18 {
+        let mut r = reading(51 + i * 100, 80 * i as i32);
+        p.x_mm = 10. * i as f32;
+        r.prox.raw_range_mm = 380 - 10 * i as u16;
+        r.prox.signal_rate_mcps = 3000;
+        j.observe(1, p, &r, None).await;
+    }
+    // A stationary reading after the approach should open a range group.
+    let mut r = reading(1951, 1440);
+    r.prox.raw_range_mm = 201;
+    r.prox.signal_rate_mcps = 3000;
+    j.observe(1, p, &r, None).await;
+    assert!(!j.live.read().await.data.survey.is_empty());
+}
+
+#[tokio::test]
+async fn retain_the_pre_correction_pose_through_the_turn_and_first_settled_contact() {
+    let dir = scratch();
+    let j = Journal::open(&dir, 1);
+    begin_survey(&j).await;
+    j.finish_survey().await;
+    let dock = Pose2D {
+        x_mm: 120.,
+        y_mm: 15.,
+        yaw_rad: 179_f32.to_radians(),
+    };
+    let mut p = Pose2D {
+        x_mm: 36.,
+        y_mm: 88.,
+        yaw_rad: (-178_f32).to_radians(),
+    };
+    let mut t = reading(2001, 1440);
+    t.on_charger = true;
+    t.charger_volts = 5.;
+    j.observe(1, dock, &t, Some((p, dock))).await;
+    let pending = serde_json::to_value(&j.live.read().await.data.survey).unwrap();
+    assert!(pending["trips"][0]["status"].get("return_check").is_none());
+    p = dock;
+    j.live.write().await.tracking.powered_since = Some(Instant::now() - Duration::from_secs(3));
+    for _ in 0..2 {
+        t.timestamp_ms += 50;
+        j.observe(1, dock, &t, Some((p, dock))).await;
+    }
+    j.flush().await.unwrap();
+    let copy = Journal::open(&dir, 1);
+    let h = serde_json::to_value(&copy.live.read().await.data.survey).unwrap();
+    let s = &h["trips"][0]["status"];
+    assert_eq!(s["sampling_end"]["reason"], "docking_turn");
+    assert_eq!(s["return_check"]["reason"], "settled_contact");
+    let r = &s["return_check"]["residual"];
+    assert_eq!(r["dx_mm"].as_f64(), Some(-84.));
+    assert_eq!(r["dy_mm"].as_f64(), Some(73.));
+    assert!((r["dyaw_rad"].as_f64().unwrap().to_degrees() - 3.).abs() < 0.001);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn never_use_a_later_successful_dock_to_rate_interrupted_travel() {
+    for reason in [
+        "body_gap",
+        "encoder_jump",
+        "contact_lost",
+        "stall",
+        "rail_contact",
+        "tread_slowdown",
+        "dock_interrupted",
+        "weak_contact",
+        "button",
+    ] {
+        let dir = scratch();
+        let j = Journal::open(&dir, 1);
+        begin_survey(&j).await;
+        let p = Pose2D::default();
+        let mut t = reading(2001, 1440);
+        match reason {
+            "body_gap" => t.timestamp_ms = 2202,
+            "encoder_jump" => t.encoders[1].pos += 946,
+            "contact_lost" => {
+                t.on_charger = true;
+                t.charger_volts = 5.;
+                j.observe(1, p, &t, Some((p, p))).await;
+                t.on_charger = false;
+                t.timestamp_ms += 50;
+            }
+            "weak_contact" => {
+                t.on_charger = true;
+                t.charger_volts = 4.1;
+            }
+            "stall" => t.safety_trip = SafetyTrip::Stall,
+            "button" => t.button_pressed = true,
+            event => j.event(event, "interrupted").await,
+        }
+        j.observe(1, p, &t, None).await;
+        if matches!(
+            reason,
+            "encoder_jump" | "body_gap" | "stall" | "tread_slowdown"
+        ) {
+            assert!(!j.live.read().await.tracking.anchored);
+        }
+        t = reading(t.timestamp_ms + 50, 1440);
+        t.on_charger = true;
+        t.charger_volts = 5.;
+        j.observe(1, p, &t, Some((p, p))).await;
+        j.live.write().await.tracking.powered_since = Some(Instant::now() - Duration::from_secs(3));
+        t.timestamp_ms += 50;
+        j.observe(1, p, &t, Some((p, p))).await;
+        let h = serde_json::to_value(&j.live.read().await.data.survey).unwrap();
+        let end = &h["trips"][0]["status"]["return_check"];
+        assert_eq!(end["reason"], reason);
+        assert!(end.get("residual").is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

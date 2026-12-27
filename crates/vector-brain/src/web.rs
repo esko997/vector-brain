@@ -693,13 +693,16 @@ async fn handle_body_event(state: &Arc<BrainState>, ev: BodyEvent) {
                 state.route_button(false).await;
             }
             let trusted = state.journal.survey_epoch(&t).await;
-            let (epoch, pose) = {
+            let (epoch, pose, before_snap) = {
                 let mut map = state.map.write().await;
                 let anchored = Some(map.epoch) == trusted;
+                // The first powered packet already moves the pose 20%
+                // toward the dock. Preserve the last off-power estimate.
+                let before_snap = t.on_charger.then_some((map.pose, map.charger_pose));
                 map.integrate_telemetry(&t, anchored);
-                (map.epoch, map.pose)
+                (map.epoch, map.pose, before_snap)
             };
-            state.journal.observe(epoch, pose, &t).await;
+            state.journal.observe(epoch, pose, &t, before_snap).await;
             let unsafe_packet = t.safety_trip != vector_proto::SafetyTrip::None || t.button_pressed
                 || t.cliff_mask != 0 || t.cliff_gray_mask != 0 || crate::power::motion_inhibited(&t)
                 || crate::power::low_warning(&t);
