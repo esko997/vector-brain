@@ -60,14 +60,22 @@ pub fn suite() -> Vec<(World, SimConfig)> {
 /// Blind comparison grid. Vary turn direction, individual wheel strengths,
 /// gyro bias, the installation of the marker and image delivery separately.
 /// The matched-pose suites intentionally correlate several of these terms.
-pub fn varied() -> Vec<(World, SimConfig)> {
+pub fn varied(batch: u32) -> Vec<(World, SimConfig)> {
     use crate::render::SimpleRng;
     let base = crate::field_tray::suite();
-    let mut rng = SimpleRng::new(74_109);
+    // Preserve the published batch zero. Keep any additional groups
+    // disjoint in both sensor seed and initial-condition sequence.
+    let first_seed = if batch == 0 {
+        2600
+    } else {
+        10_000 + u64::from(batch) * 100
+    };
+    let offset = u64::from(batch).wrapping_mul(0xd1b5_4a32_d192_ed03);
+    let mut rng = SimpleRng::new(74_109 ^ offset);
     let mut tests = Vec::new();
     for i in 0..72 {
         let (world, mut cfg) = base[20 * (i % 3)].clone();
-        cfg.seed = 2600 + i as u64;
+        cfg.seed = first_seed + i as u64;
         cfg.scenario = "varied_approach".into();
         let departing = i % 2 == 0;
         cfg.start_x_mm = if departing { 444. } else { 298. } + 18. * rng.signed();
@@ -101,7 +109,7 @@ mod tests {
 
     #[test]
     fn varied_grid_breaks_bias_correlation() {
-        let all = varied();
+        let all = varied(0);
         assert_eq!(all.len(), 72);
         for chunk in all.chunks(24) {
             let mut directions = [false; 4];
@@ -114,6 +122,17 @@ mod tests {
             }
             assert!(directions.iter().all(|v| *v));
         }
+    }
+
+    #[test]
+    fn batches_reproduce_and_separate_experiments() {
+        let base = varied(0);
+        assert_eq!((base[0].1.seed, base[71].1.seed), (2600, 2671));
+        let other = varied(1);
+        assert_eq!(other[0].1.seed, 10100);
+        assert_ne!(other[0].1.start_y_mm, base[0].1.start_y_mm);
+        assert_eq!(other[23].1.start_x_mm, varied(1)[23].1.start_x_mm);
+        assert!(other.last().unwrap().1.seed < varied(2)[0].1.seed);
     }
 
     #[test]

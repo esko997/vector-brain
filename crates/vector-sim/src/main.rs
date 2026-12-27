@@ -1828,8 +1828,14 @@ fn main() {
             .windows(2)
             .any(|w| w[0] == "--suite" && (w[1] == "paired" || w[1] == "paired-alcove"));
 
+    let batch = args.iter().position(|s| s == "--varied-batch").map(|i| {
+        assert!(args.iter().any(|s| s == "--varied-approach"),
+            "--varied-batch requires --varied-approach");
+        args.get(i+1).and_then(|s| s.parse::<u32>().ok())
+            .expect("--varied-batch requires an unsigned integer")
+    });
     let suite = if args.iter().any(|s| s == "--varied-approach") {
-        stream::varied()
+        stream::varied(batch.unwrap_or(0))
     } else if args.iter().any(|s| s == "--stream-approach") {
         stream::suite()
     } else if args.iter().any(|s| s == "--offset-approach") {
