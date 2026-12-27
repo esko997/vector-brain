@@ -343,6 +343,7 @@ data class ScheduleResponse(
 data class WorldPoint(
     @SerialName("x_mm") val xMm: Float = 0f,
     @SerialName("y_mm") val yMm: Float = 0f,
+    @SerialName("break_before") val breakBefore: Boolean = false,
 )
 
 @Serializable
@@ -384,11 +385,14 @@ data class WalkthroughLandmark(
     @SerialName("y_mm") val yMm: Float? = null,
 ) {
     val isMapped: Boolean get() = xMm != null && yMm != null
+    val isDock: Boolean
+        get() = kind.equals("dock", ignoreCase = true) || id.equals("dock", ignoreCase = true)
 }
 
 @Serializable
 data class SavedRoute(
     val id: Int = 0,
+    val revision: Int = 1,
     val name: String = "",
     val points: List<WorldPoint> = emptyList(),
     @SerialName("return_home") val returnHome: Boolean = true,

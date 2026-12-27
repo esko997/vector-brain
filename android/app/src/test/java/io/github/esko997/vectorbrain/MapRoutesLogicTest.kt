@@ -4,6 +4,7 @@ import io.github.esko997.vectorbrain.data.MapRoutesLogic
 import io.github.esko997.vectorbrain.data.RouteDraftState
 import io.github.esko997.vectorbrain.protocol.BatteryStatus
 import io.github.esko997.vectorbrain.protocol.JournalCell
+import io.github.esko997.vectorbrain.protocol.JournalResponse
 import io.github.esko997.vectorbrain.protocol.RobotInfo
 import io.github.esko997.vectorbrain.protocol.SavedRoute
 import io.github.esko997.vectorbrain.protocol.StatusResponse
@@ -49,9 +50,10 @@ class MapRoutesLogicTest {
     }
 
     @Test
-    fun onlySavedCleanRoutesMayStartWhenLinkAndSafetyAreClear() {
+    fun savedRouteMustBeLoadedCleanAndPreviewedBeforeConfirmation() {
         val saved = SavedRoute(
             id = 1,
+            revision = 2,
             name = "Window",
             points = listOf(WorldPoint(300f, 100f)),
             returnHome = true,
@@ -61,22 +63,44 @@ class MapRoutesLogicTest {
             telemetry = TelemetryFrame(safetyTrip = "none"),
             battery = BatteryStatus(volts = 4.0f, reading = "held", warning = null),
         )
-        val loadedDraft = RouteDraftState().loadSaved(saved)
-        assertTrue(loadedDraft.hasSavedCleanRoute)
-        assertTrue(MapRoutesLogic.canStartSavedRoute(saved, loadedDraft, serverReachable = true, status = onlineClear))
 
-        // Unsaved edits to loaded route block direct start until saved
-        val editedDraft = loadedDraft.addPoint(600f, 100f)
+        // Loaded without preview yet -> cannot confirm start
+        val loadedNoPreview = RouteDraftState().loadSaved(saved)
+        assertTrue(loadedNoPreview.hasSavedCleanRoute)
+        assertFalse(loadedNoPreview.hasVisiblePreviewFor(saved))
+        assertFalse(MapRoutesLogic.canStartSavedRoute(saved, loadedNoPreview, serverReachable = true, status = onlineClear))
+
+        // Once previewed for (id=1, rev=2) -> allowed
+        val previewed = loadedNoPreview.withPreview(
+            listOf(WorldPoint(0f, 0f), WorldPoint(300f, 100f)),
+            lengthMm = 316f,
+        )
+        assertTrue(previewed.hasVisiblePreviewFor(saved))
+        assertTrue(MapRoutesLogic.canStartSavedRoute(saved, previewed, serverReachable = true, status = onlineClear))
+
+        // Different revision cannot reuse old preview
+        val newerRev = saved.copy(revision = 3)
+        assertFalse(previewed.hasVisiblePreviewFor(newerRev))
+        assertFalse(MapRoutesLogic.canStartSavedRoute(newerRev, previewed, serverReachable = true, status = onlineClear))
+
+        // Unsaved edits clear preview and block direct start until saved + previewed again
+        val editedDraft = previewed.addPoint(600f, 100f)
+        assertFalse(editedDraft.hasVisiblePreviewFor(saved))
         assertFalse(MapRoutesLogic.canStartSavedRoute(saved, editedDraft, serverReachable = true, status = onlineClear))
 
-        // Re-saving makes it runnable again
-        val resaved = saved.copy(points = editedDraft.points)
-        val cleanAgain = editedDraft.onSaved(resaved)
+        // Previewing edited draft then saving preserves matching geometry preview on new revision
+        val editedPreviewed = editedDraft.withPreview(
+            listOf(WorldPoint(0f, 0f), WorldPoint(300f, 100f), WorldPoint(600f, 100f)),
+            lengthMm = 640f,
+        )
+        val resaved = saved.copy(revision = 3, points = editedDraft.points)
+        val cleanAgain = editedPreviewed.onSaved(resaved)
+        assertTrue(cleanAgain.hasVisiblePreviewFor(resaved))
         assertTrue(MapRoutesLogic.canStartSavedRoute(resaved, cleanAgain, serverReachable = true, status = onlineClear))
 
         // Offline server, offline robot, safety trip, and severe battery warnings all block
         assertNotNull(MapRoutesLogic.computeBlockedReason(false, onlineClear))
-        assertFalse(MapRoutesLogic.canStartSavedRoute(saved, loadedDraft, false, onlineClear))
+        assertFalse(MapRoutesLogic.canStartSavedRoute(saved, previewed, false, onlineClear))
 
         val offlineRobot = onlineClear.copy(robot = RobotInfo(connected = false))
         assertNotNull(MapRoutesLogic.computeBlockedReason(true, offlineRobot))
@@ -89,18 +113,95 @@ class MapRoutesLogicTest {
     }
 
     @Test
-    fun mappedLandmarksStrictlyExcludeSchematicOnlyEntries() {
-        val landmarks = listOf(
-            WalkthroughLandmark(id = "hall", label = "Hallway", atS = 26f, x = 0.4f, y = 0.2f, kind = "place", xMm = null, yMm = null),
-            WalkthroughLandmark(id = "dock", label = "Charger", atS = 0f, x = 0.1f, y = 0.8f, kind = "dock", xMm = 0f, yMm = 0f),
-            WalkthroughLandmark(id = "stairs", label = "Stairs", atS = 45f, x = 0.9f, y = 0.5f, kind = "hazard", xMm = 1200f, yMm = null),
-            WalkthroughLandmark(id = "desk", label = "Desk", atS = 14f, x = 0.5f, y = 0.4f, kind = "place", xMm = 450f, yMm = -120f),
+    fun reconcileClearsStaleSelectionOnEpochOrRevisionChange() {
+        val rev2 = SavedRoute(id = 1, revision = 2, name = "Window", points = listOf(WorldPoint(300f, 100f)))
+        val previewedDraft = RouteDraftState()
+            .loadSaved(rev2)
+            .withPreview(listOf(WorldPoint(0f, 0f), WorldPoint(300f, 100f)), 316f)
+
+        // Same epoch & same revision -> selection and dialog remain intact
+        val sameJournal = JournalResponse(epoch = 5, routes = listOf(rev2))
+        val unchanged = MapRoutesLogic.reconcileWithJournal(
+            draft = previewedDraft,
+            prevEpoch = 5,
+            journal = sameJournal,
+            pendingConfirmStart = rev2,
+            pendingDelete = null,
+            pinningLandmarkId = null,
         )
+        assertEquals(1, unchanged.draft.editingRouteId)
+        assertEquals(rev2, unchanged.pendingConfirmStart)
+        assertNull(unchanged.staleNotice)
+
+        // Revision bumped by another client -> clears draft and pending confirmation dialog
+        val rev3 = rev2.copy(revision = 3)
+        val bumpedJournal = JournalResponse(epoch = 5, routes = listOf(rev3))
+        val onRevChange = MapRoutesLogic.reconcileWithJournal(
+            draft = previewedDraft,
+            prevEpoch = 5,
+            journal = bumpedJournal,
+            pendingConfirmStart = rev2,
+            pendingDelete = rev2,
+            pinningLandmarkId = null,
+        )
+        assertNull(onRevChange.draft.editingRouteId)
+        assertTrue(onRevChange.draft.points.isEmpty())
+        assertNull(onRevChange.pendingConfirmStart)
+        assertNull(onRevChange.pendingDelete)
+        assertNotNull(onRevChange.staleNotice)
+
+        // Map epoch changed -> clears everything including landmark pin
+        val newEpochJournal = JournalResponse(epoch = 6, routes = listOf(rev2))
+        val onEpochChange = MapRoutesLogic.reconcileWithJournal(
+            draft = previewedDraft,
+            prevEpoch = 5,
+            journal = newEpochJournal,
+            pendingConfirmStart = rev2,
+            pendingDelete = null,
+            pinningLandmarkId = "hall",
+        )
+        assertNull(onEpochChange.draft.editingRouteId)
+        assertNull(onEpochChange.pendingConfirmStart)
+        assertNull(onEpochChange.pinningLandmarkId)
+        assertTrue(onEpochChange.staleNotice!!.contains("epoch"))
+    }
+
+    @Test
+    fun trailSplitsOnBreakBeforePoints() {
+        val trail = listOf(
+            WorldPoint(0f, 0f, breakBefore = false),
+            WorldPoint(100f, 0f, breakBefore = false),
+            WorldPoint(500f, 500f, breakBefore = true),
+            WorldPoint(600f, 500f, breakBefore = false),
+            WorldPoint(900f, 200f, breakBefore = true),
+        )
+        val segments = MapRoutesLogic.splitTrailSegments(trail)
+        assertEquals(3, segments.size)
+        assertEquals(2, segments[0].size)
+        assertEquals(2, segments[1].size)
+        assertEquals(1, segments[2].size)
+        assertEquals(500f, segments[1][0].xMm, 1e-3f)
+    }
+
+    @Test
+    fun mappedLandmarksExcludeSchematicOnlyAndDockCannotUnpin() {
+        val dock = WalkthroughLandmark(id = "dock", label = "Charger", atS = 0f, x = 0.1f, y = 0.8f, kind = "dock", xMm = 0f, yMm = 0f)
+        val hall = WalkthroughLandmark(id = "hall", label = "Hallway", atS = 26f, x = 0.4f, y = 0.2f, kind = "place", xMm = null, yMm = null)
+        val stairs = WalkthroughLandmark(id = "stairs", label = "Stairs", atS = 45f, x = 0.9f, y = 0.5f, kind = "hazard", xMm = 1200f, yMm = null)
+        val desk = WalkthroughLandmark(id = "desk", label = "Desk", atS = 14f, x = 0.5f, y = 0.4f, kind = "place", xMm = 450f, yMm = -120f)
+        val landmarks = listOf(hall, dock, stairs, desk)
+
         val mapped = MapRoutesLogic.mappedLandmarks(landmarks)
         assertEquals(listOf("dock", "desk"), mapped.map { it.id })
 
         val ordered = MapRoutesLogic.orderedWalkthroughLandmarks(landmarks)
         assertEquals(listOf("dock", "desk", "hall", "stairs"), ordered.map { it.id })
+
+        // Dock is always pre-pinned and cannot be unpinned; mapped non-dock can be unpinned
+        assertTrue(dock.isDock)
+        assertFalse(MapRoutesLogic.canUnpinLandmark(dock))
+        assertTrue(MapRoutesLogic.canUnpinLandmark(desk))
+        assertFalse(MapRoutesLogic.canUnpinLandmark(hall))
     }
 
     @Test

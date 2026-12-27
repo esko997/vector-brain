@@ -146,14 +146,17 @@ class VectorModelsTest {
             {
               "version":1,"epoch":2,"window":"all","cell_mm":80,
               "cells":[{"x_mm":40,"y_mm":40,"travel_mm":100,"visits":4,"stuck":1}],
-              "trail":[{"x_mm":100,"y_mm":50}],
+              "trail":[{"x_mm":100,"y_mm":50},{"x_mm":220,"y_mm":90,"break_before":true}],
               "events":[{"at_ms":123,"x_mm":100,"y_mm":40,"kind":"stall","detail":"wheel slip"}],
               "stats":{"travel_mm":1200,"stuck":1,"dock_attempts":4,"dock_successes":2,"since_ms":123},
               "landmarks":[
                 {"id":"hall","label":"Hallway","at_s":26,"x":0.4,"y":0.2,"kind":"place","x_mm":null,"y_mm":null},
                 {"id":"dock","label":"Dock","at_s":0,"x":0.1,"y":0.9,"kind":"dock","x_mm":0,"y_mm":0}
               ],
-              "routes":[{"id":1,"name":"Window","points":[{"x_mm":300,"y_mm":100}],"return_home":true}],
+              "routes":[
+                {"id":1,"revision":4,"name":"Window","points":[{"x_mm":300,"y_mm":100}],"return_home":true},
+                {"id":2,"name":"LegacyNoRev","points":[{"x_mm":100,"y_mm":50}],"return_home":false}
+              ],
               "active":{"id":1,"name":"Window","index":0,"total":2,"phase":"following"}
             }
         """.trimIndent()
@@ -162,21 +165,28 @@ class VectorModelsTest {
         assertEquals(80f, journal.cellMm, 1e-3f)
         assertEquals(1, journal.cells.size)
         assertEquals(4, journal.cells[0].visits)
+        assertEquals(2, journal.trail.size)
+        assertFalse(journal.trail[0].breakBefore)
+        assertTrue(journal.trail[1].breakBefore)
         assertEquals(1, journal.events.size)
         assertEquals("stall", journal.events[0].kind)
         assertEquals(1200f, journal.stats.travelMm, 1e-3f)
         assertEquals(2, journal.landmarks.size)
         assertFalse(journal.landmarks[0].isMapped)
         assertTrue(journal.landmarks[1].isMapped)
-        assertEquals(1, journal.routes.size)
+        assertTrue(journal.landmarks[1].isDock)
+        assertEquals(2, journal.routes.size)
         assertEquals("Window", journal.routes[0].name)
+        assertEquals(4, journal.routes[0].revision)
+        assertEquals(1, journal.routes[1].revision) // default revision = 1
         assertEquals("following", journal.active?.phase)
 
         val saveResp = VectorJson.decodeFromString<RouteSaveResponse>(
-            """{"ok":true,"route":{"id":3,"name":"Patrol","points":[{"x_mm":250,"y_mm":50}],"return_home":false}}""",
+            """{"ok":true,"route":{"id":3,"revision":2,"name":"Patrol","points":[{"x_mm":250,"y_mm":50}],"return_home":false}}""",
         )
         assertTrue(saveResp.ok)
         assertEquals(3, saveResp.route?.id)
+        assertEquals(2, saveResp.route?.revision)
         assertFalse(saveResp.route?.returnHome ?: true)
 
         val prevResp = VectorJson.decodeFromString<RoutePreviewResponse>(

@@ -36,12 +36,14 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -74,9 +76,9 @@ private data class CompactTab(val label: String, val icon: ImageVector)
 @Composable
 fun CockpitScreen(viewModel: CockpitViewModel) {
     val state by viewModel.ui.collectAsState()
-    var compactTab by remember { mutableIntStateOf(0) }
-    var expandedRightTab by remember { mutableIntStateOf(0) }
-    var expandedShowMapRoutes by remember { mutableStateOf(false) }
+    var compactTab by rememberSaveable { mutableIntStateOf(0) }
+    var expandedRightTab by rememberSaveable { mutableIntStateOf(0) }
+    var expandedShowMapRoutes by rememberSaveable { mutableStateOf(false) }
 
     val compactTabs = remember {
         listOf(
@@ -86,6 +88,10 @@ fun CockpitScreen(viewModel: CockpitViewModel) {
             CompactTab("Voice", Icons.AutoMirrored.Rounded.Chat),
             CompactTab("Sensors", Icons.Rounded.Sensors),
         )
+    }
+
+    DisposableEffect(Unit) {
+        onDispose { viewModel.setMapRoutesVisible(false) }
     }
 
     BoxWithConstraints(
@@ -108,8 +114,14 @@ fun CockpitScreen(viewModel: CockpitViewModel) {
                     isExpanded = isExpanded,
                     showingMapRoutes = expandedShowMapRoutes,
                     onToggleMapRoutes = {
-                        if (!expandedShowMapRoutes) viewModel.stopDriveImmediate()
-                        expandedShowMapRoutes = !expandedShowMapRoutes
+                        val next = !expandedShowMapRoutes
+                        if (next) {
+                            viewModel.stopDriveImmediate()
+                            compactTab = 2
+                        } else if (compactTab == 2) {
+                            compactTab = 1
+                        }
+                        expandedShowMapRoutes = next
                     },
                     onCycleFlashlight = viewModel::cycleFlashlight,
                     onToggleQuiet = viewModel::toggleQuiet,
@@ -129,6 +141,7 @@ fun CockpitScreen(viewModel: CockpitViewModel) {
                                 onClick = {
                                     if (compactTab == 0 && idx != 0) viewModel.stopDriveImmediate()
                                     compactTab = idx
+                                    expandedShowMapRoutes = (idx == 2)
                                 },
                                 icon = { Icon(tab.icon, contentDescription = tab.label) },
                                 label = { Text(tab.label, fontSize = 11.sp) },

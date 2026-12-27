@@ -73,29 +73,38 @@ class VectorApiClient(
         points: List<WorldPoint>,
         returnHome: Boolean,
         id: Int? = null,
-    ): Result<RouteSaveResponse> = postJson(
-        baseUrl,
-        "/api/routes/save",
-        buildJsonObject {
-            put("epoch", JsonPrimitive(epoch))
-            id?.let { put("id", JsonPrimitive(it)) }
-            put("name", JsonPrimitive(name))
-            put(
-                "points",
-                buildJsonArray {
-                    for (pt in points) {
-                        add(
-                            buildJsonObject {
-                                put("x_mm", JsonPrimitive(pt.xMm))
-                                put("y_mm", JsonPrimitive(pt.yMm))
-                            },
-                        )
-                    }
-                },
-            )
-            put("return_home", JsonPrimitive(returnHome))
-        },
-    )
+        revision: Int? = null,
+    ): Result<RouteSaveResponse> {
+        if (id != null && revision == null) {
+            return Result.failure(IllegalArgumentException("revision is required when updating an existing route"))
+        }
+        return postJson(
+            baseUrl,
+            "/api/routes/save",
+            buildJsonObject {
+                put("epoch", JsonPrimitive(epoch))
+                if (id != null) {
+                    put("id", JsonPrimitive(id))
+                    put("revision", JsonPrimitive(revision!!))
+                }
+                put("name", JsonPrimitive(name))
+                put(
+                    "points",
+                    buildJsonArray {
+                        for (pt in points) {
+                            add(
+                                buildJsonObject {
+                                    put("x_mm", JsonPrimitive(pt.xMm))
+                                    put("y_mm", JsonPrimitive(pt.yMm))
+                                },
+                            )
+                        }
+                    },
+                )
+                put("return_home", JsonPrimitive(returnHome))
+            },
+        )
+    }
 
     suspend fun previewRoute(
         baseUrl: String,
@@ -130,6 +139,7 @@ class VectorApiClient(
         baseUrl: String,
         epoch: Int,
         id: Int,
+        revision: Int,
         confirm: Boolean = true,
     ): Result<OkResponse> = postJson(
         baseUrl,
@@ -137,6 +147,7 @@ class VectorApiClient(
         buildJsonObject {
             put("epoch", JsonPrimitive(epoch))
             put("id", JsonPrimitive(id))
+            put("revision", JsonPrimitive(revision))
             put("confirm", JsonPrimitive(confirm))
         },
     )
@@ -145,12 +156,14 @@ class VectorApiClient(
         baseUrl: String,
         epoch: Int,
         id: Int,
+        revision: Int,
     ): Result<OkResponse> = postJson(
         baseUrl,
         "/api/routes/delete",
         buildJsonObject {
             put("epoch", JsonPrimitive(epoch))
             put("id", JsonPrimitive(id))
+            put("revision", JsonPrimitive(revision))
         },
     )
 

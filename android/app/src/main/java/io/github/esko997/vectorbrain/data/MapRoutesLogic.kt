@@ -1,6 +1,7 @@
 package io.github.esko997.vectorbrain.data
 
 import io.github.esko997.vectorbrain.protocol.JournalCell
+import io.github.esko997.vectorbrain.protocol.JournalResponse
 import io.github.esko997.vectorbrain.protocol.SavedRoute
 import io.github.esko997.vectorbrain.protocol.StatusResponse
 import io.github.esko997.vectorbrain.protocol.WalkthroughLandmark
@@ -9,21 +10,37 @@ import java.util.Locale
 
 data class RouteDraftState(
     val editingRouteId: Int? = null,
+    val editingRouteRevision: Int? = null,
     val name: String = "",
     val points: List<WorldPoint> = emptyList(),
     val returnHome: Boolean = true,
     val dirty: Boolean = false,
     val previewPath: List<WorldPoint> = emptyList(),
     val previewLengthMm: Float? = null,
+    val previewedForRouteId: Int? = null,
+    val previewedForRevision: Int? = null,
 ) {
     val canSave: Boolean
-        get() = name.trim().isNotEmpty() && points.size in 1..MapRoutesLogic.MAX_ROUTE_POINTS
+        get() = name.trim().isNotEmpty() &&
+            points.size in 1..MapRoutesLogic.MAX_ROUTE_POINTS &&
+            (editingRouteId == null || editingRouteRevision != null)
 
     val canPreview: Boolean
         get() = points.size in 1..MapRoutesLogic.MAX_ROUTE_POINTS
 
     val hasSavedCleanRoute: Boolean
-        get() = editingRouteId != null && !dirty && points.isNotEmpty()
+        get() = editingRouteId != null && editingRouteRevision != null && !dirty && points.isNotEmpty()
+
+    val hasVisiblePreviewForCurrentSavedRoute: Boolean
+        get() = hasSavedCleanRoute &&
+            previewPath.isNotEmpty() &&
+            previewedForRouteId == editingRouteId &&
+            previewedForRevision == editingRouteRevision
+
+    fun hasVisiblePreviewFor(route: SavedRoute): Boolean =
+        hasVisiblePreviewForCurrentSavedRoute &&
+            editingRouteId == route.id &&
+            editingRouteRevision == route.revision
 
     fun addPoint(xMm: Float, yMm: Float): RouteDraftState {
         if (points.size >= MapRoutesLogic.MAX_ROUTE_POINTS) return this
@@ -32,6 +49,8 @@ data class RouteDraftState(
             dirty = true,
             previewPath = emptyList(),
             previewLengthMm = null,
+            previewedForRouteId = null,
+            previewedForRevision = null,
         )
     }
 
@@ -42,6 +61,8 @@ data class RouteDraftState(
             dirty = true,
             previewPath = emptyList(),
             previewLengthMm = null,
+            previewedForRouteId = null,
+            previewedForRevision = null,
         )
     }
 
@@ -57,31 +78,54 @@ data class RouteDraftState(
         dirty = true,
         previewPath = emptyList(),
         previewLengthMm = null,
+        previewedForRouteId = null,
+        previewedForRevision = null,
     )
 
     fun loadSaved(route: SavedRoute): RouteDraftState = RouteDraftState(
         editingRouteId = route.id,
+        editingRouteRevision = route.revision,
         name = route.name,
         points = route.points,
         returnHome = route.returnHome,
         dirty = false,
         previewPath = emptyList(),
         previewLengthMm = null,
+        previewedForRouteId = null,
+        previewedForRevision = null,
     )
 
-    fun onSaved(route: SavedRoute): RouteDraftState = copy(
-        editingRouteId = route.id,
-        name = route.name,
-        points = route.points,
-        returnHome = route.returnHome,
-        dirty = false,
-    )
+    fun onSaved(route: SavedRoute): RouteDraftState {
+        val sameGeometry = points == route.points && returnHome == route.returnHome && previewPath.isNotEmpty()
+        return copy(
+            editingRouteId = route.id,
+            editingRouteRevision = route.revision,
+            name = route.name,
+            points = route.points,
+            returnHome = route.returnHome,
+            dirty = false,
+            previewPath = if (sameGeometry) previewPath else emptyList(),
+            previewLengthMm = if (sameGeometry) previewLengthMm else null,
+            previewedForRouteId = if (sameGeometry) route.id else null,
+            previewedForRevision = if (sameGeometry) route.revision else null,
+        )
+    }
 
     fun withPreview(path: List<WorldPoint>, lengthMm: Float): RouteDraftState = copy(
         previewPath = path,
         previewLengthMm = lengthMm,
+        previewedForRouteId = if (hasSavedCleanRoute) editingRouteId else null,
+        previewedForRevision = if (hasSavedCleanRoute) editingRouteRevision else null,
     )
 }
+
+data class JournalReconcileResult(
+    val draft: RouteDraftState,
+    val pendingConfirmStart: SavedRoute?,
+    val pendingDelete: SavedRoute?,
+    val pinningLandmarkId: String?,
+    val staleNotice: String?,
+)
 
 object MapRoutesLogic {
     const val MAX_ROUTE_POINTS = 32
@@ -103,6 +147,116 @@ object MapRoutesLogic {
      */
     fun orderedWalkthroughLandmarks(landmarks: List<WalkthroughLandmark>): List<WalkthroughLandmark> =
         landmarks.sortedBy { it.atS }
+
+    /**
+     * Dock is always pre-pinned and cannot be unpinned.
+     */
+    fun canUnpinLandmark(landmark: WalkthroughLandmark): Boolean =
+        landmark.isMapped && !landmark.isDock
+
+    /**
+     * Splits a trail into contiguous polyline segments, skipping the connecting line into any
+     * point marked with `breakBefore = true`.
+     */
+    fun splitTrailSegments(trail: List<WorldPoint>): List<List<WorldPoint>> {
+        if (trail.isEmpty()) return emptyList()
+        val segments = mutableListOf<MutableList<WorldPoint>>()
+        var current = mutableListOf<WorldPoint>()
+        for (pt in trail) {
+            if (pt.breakBefore && current.isNotEmpty()) {
+                segments.add(current)
+                current = mutableListOf()
+            }
+            current.add(pt)
+        }
+        if (current.isNotEmpty()) {
+            segments.add(current)
+        }
+        return segments
+    }
+
+    /**
+     * Reconciles local route selection, preview, confirmation dialogs, and landmark pinning
+     * against a freshly fetched journal snapshot so stale epoch/revision state is cleared.
+     */
+    fun reconcileWithJournal(
+        draft: RouteDraftState,
+        prevEpoch: Int?,
+        journal: JournalResponse,
+        pendingConfirmStart: SavedRoute?,
+        pendingDelete: SavedRoute?,
+        pinningLandmarkId: String?,
+    ): JournalReconcileResult {
+        if (prevEpoch != null && prevEpoch != journal.epoch) {
+            val hadSelection = draft.editingRouteId != null ||
+                draft.points.isNotEmpty() ||
+                pendingConfirmStart != null ||
+                pendingDelete != null ||
+                pinningLandmarkId != null
+            return JournalReconcileResult(
+                draft = RouteDraftState(returnHome = draft.returnHome),
+                pendingConfirmStart = null,
+                pendingDelete = null,
+                pinningLandmarkId = null,
+                staleNotice = if (hadSelection) {
+                    "Map epoch changed ($prevEpoch → ${journal.epoch}); cleared stale selection."
+                } else {
+                    null
+                },
+            )
+        }
+
+        var nextDraft = draft
+        var nextConfirm = pendingConfirmStart
+        var nextDelete = pendingDelete
+        var notice: String? = null
+
+        val routesById = journal.routes.associateBy { it.id }
+
+        if (draft.editingRouteId != null) {
+            val serverRoute = routesById[draft.editingRouteId]
+            if (serverRoute == null) {
+                notice = "Saved route '${draft.name}' (#${draft.editingRouteId}) was deleted on the server; selection cleared."
+                nextDraft = RouteDraftState(returnHome = draft.returnHome)
+            } else if (draft.editingRouteRevision != null && serverRoute.revision != draft.editingRouteRevision) {
+                notice = "Route '${serverRoute.name}' (#${serverRoute.id}) changed on server (rev ${draft.editingRouteRevision} → ${serverRoute.revision}); reload and preview before running."
+                nextDraft = RouteDraftState(returnHome = draft.returnHome)
+            }
+        }
+
+        if (nextConfirm != null) {
+            val serverRoute = routesById[nextConfirm.id]
+            if (serverRoute == null || serverRoute.revision != nextConfirm.revision) {
+                if (notice == null) {
+                    notice = "Route '${nextConfirm.name}' changed before confirmation; please reload and preview."
+                }
+                nextConfirm = null
+            }
+        }
+
+        if (nextDelete != null) {
+            val serverRoute = routesById[nextDelete.id]
+            if (serverRoute == null || serverRoute.revision != nextDelete.revision) {
+                if (notice == null) {
+                    notice = "Route '${nextDelete.name}' changed on server; delete cancelled."
+                }
+                nextDelete = null
+            }
+        }
+
+        val nextPin = pinningLandmarkId?.takeIf { id ->
+            val lm = journal.landmarks.firstOrNull { it.id == id }
+            lm != null && !lm.isDock
+        }
+
+        return JournalReconcileResult(
+            draft = nextDraft,
+            pendingConfirmStart = nextConfirm,
+            pendingDelete = nextDelete,
+            pinningLandmarkId = nextPin,
+            staleNotice = notice,
+        )
+    }
 
     /**
      * Computes normalized heatmap overlay alpha in [0.16, 0.85] (0f when value <= 0).
@@ -143,6 +297,10 @@ object MapRoutesLogic {
         return null
     }
 
+    /**
+     * Requires the exact saved route (id + revision) to be loaded cleanly, visibly previewed on
+     * the map, and clear of link/safety blocks before confirmation can proceed.
+     */
     fun canStartSavedRoute(
         route: SavedRoute?,
         draft: RouteDraftState,
@@ -151,9 +309,7 @@ object MapRoutesLogic {
     ): Boolean {
         if (route == null || route.id <= 0 || route.points.isEmpty()) return false
         if (computeBlockedReason(serverReachable, status) != null) return false
-        // If starting the currently edited draft route, require clean saved state (no unsaved edits).
-        if (draft.editingRouteId == route.id && draft.dirty) return false
-        return true
+        return draft.hasVisiblePreviewFor(route)
     }
 
     fun formatDistance(mm: Float): String {

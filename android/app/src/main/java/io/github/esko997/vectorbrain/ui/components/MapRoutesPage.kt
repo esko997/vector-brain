@@ -31,11 +31,13 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -81,17 +83,16 @@ fun MapRoutesPage(
     viewModel: CockpitViewModel,
     modifier: Modifier = Modifier,
 ) {
-    var showTravelHeat by remember { mutableStateOf(true) }
-    var showStuckHeat by remember { mutableStateOf(true) }
-    var showTrail by remember { mutableStateOf(true) }
-    var showMappedLandmarks by remember { mutableStateOf(true) }
-    var rightTab by remember { mutableIntStateOf(0) } // 0=Routes, 1=Landmarks, 2=Activity
-    var confirmStartRoute by remember { mutableStateOf<SavedRoute?>(null) }
-    var confirmDeleteRoute by remember { mutableStateOf<SavedRoute?>(null) }
+    var showTravelHeat by rememberSaveable { mutableStateOf(true) }
+    var showStuckHeat by rememberSaveable { mutableStateOf(true) }
+    var showTrail by rememberSaveable { mutableStateOf(true) }
+    var showMappedLandmarks by rememberSaveable { mutableStateOf(true) }
+    var rightTab by rememberSaveable { mutableIntStateOf(0) } // 0=Routes, 1=Landmarks, 2=Activity
 
     val blockedReason = MapRoutesLogic.computeBlockedReason(state.serverReachable, state.status)
     val mapRoutesSupported = state.capabilities.features.mapRoutes && !state.journalUnsupported
     val journal = state.journal
+    val effectiveActive = journal?.active ?: state.lastKnownActiveRoute
 
     Column(
         modifier = modifier,
@@ -126,12 +127,22 @@ fun MapRoutesPage(
             )
         }
 
-        // Active running route banner with instant STOP
-        journal?.active?.let { active ->
+        // Always offer STOP for active routes even if journal refresh fails!
+        if (effectiveActive != null) {
             ActiveRouteBanner(
-                active = active,
+                active = effectiveActive,
+                refreshFailed = state.journalRefreshFailed,
                 inFlight = state.routeMutationInFlight,
                 onStop = viewModel::stopActiveRoute,
+            )
+        } else if (state.journalRefreshFailed && mapRoutesSupported) {
+            NoticeBanner(
+                title = "Journal refresh failed — active route status unavailable",
+                detail = "Stop remains available if Vector is currently running a route.",
+                tone = PillTone.Warn,
+                actionText = "STOP ROUTE",
+                actionDanger = true,
+                onAction = viewModel::stopActiveRoute,
             )
         }
 
@@ -151,6 +162,7 @@ fun MapRoutesPage(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     StoredMapRoutesCanvasCard(
+                        serverUrl = state.serverUrl,
                         map = state.map,
                         mapBitmap = state.mapBitmap,
                         journal = journal,
@@ -198,7 +210,8 @@ fun MapRoutesPage(
                         0 -> RoutesEditorAndListCard(
                             draft = state.routeDraft,
                             savedRoutes = journal?.routes.orEmpty(),
-                            activeRoute = journal?.active,
+                            activeRoute = effectiveActive,
+                            journalRefreshFailed = state.journalRefreshFailed,
                             mapRoutesSupported = mapRoutesSupported,
                             inFlight = state.routeMutationInFlight,
                             serverReachable = state.serverReachable,
@@ -210,8 +223,8 @@ fun MapRoutesPage(
                             onPreview = viewModel::previewRouteDraft,
                             onSave = viewModel::saveRouteDraft,
                             onLoadRoute = viewModel::loadSavedRoute,
-                            onRequestRunRoute = { confirmStartRoute = it },
-                            onRequestDeleteRoute = { confirmDeleteRoute = it },
+                            onRequestRunRoute = viewModel::requestConfirmStartRoute,
+                            onRequestDeleteRoute = viewModel::requestConfirmDeleteRoute,
                             onStopRoute = viewModel::stopActiveRoute,
                         )
                         1 -> WalkthroughLandmarksCard(
@@ -242,6 +255,7 @@ fun MapRoutesPage(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 StoredMapRoutesCanvasCard(
+                    serverUrl = state.serverUrl,
                     map = state.map,
                     mapBitmap = state.mapBitmap,
                     journal = journal,
@@ -282,7 +296,8 @@ fun MapRoutesPage(
                     0 -> RoutesEditorAndListCard(
                         draft = state.routeDraft,
                         savedRoutes = journal?.routes.orEmpty(),
-                        activeRoute = journal?.active,
+                        activeRoute = effectiveActive,
+                        journalRefreshFailed = state.journalRefreshFailed,
                         mapRoutesSupported = mapRoutesSupported,
                         inFlight = state.routeMutationInFlight,
                         serverReachable = state.serverReachable,
@@ -294,8 +309,8 @@ fun MapRoutesPage(
                         onPreview = viewModel::previewRouteDraft,
                         onSave = viewModel::saveRouteDraft,
                         onLoadRoute = viewModel::loadSavedRoute,
-                        onRequestRunRoute = { confirmStartRoute = it },
-                        onRequestDeleteRoute = { confirmDeleteRoute = it },
+                        onRequestRunRoute = viewModel::requestConfirmStartRoute,
+                        onRequestDeleteRoute = viewModel::requestConfirmDeleteRoute,
                         onStopRoute = viewModel::stopActiveRoute,
                     )
                     1 -> WalkthroughLandmarksCard(
@@ -318,15 +333,15 @@ fun MapRoutesPage(
         }
     }
 
-    // Explicit confirmation dialog before starting any SAVED route (no automatic starts!)
-    confirmStartRoute?.let { route ->
-        val previewLen = if (state.routeDraft.editingRouteId == route.id && !state.routeDraft.dirty) {
+    // Explicit confirmation dialog before starting any SAVED route (auto-clears on epoch/URL/revision change!)
+    state.pendingConfirmStartRoute?.let { route ->
+        val previewLen = if (state.routeDraft.hasVisiblePreviewFor(route)) {
             state.routeDraft.previewLengthMm
         } else {
             null
         }
         AlertDialog(
-            onDismissRequest = { confirmStartRoute = null },
+            onDismissRequest = viewModel::dismissConfirmStartRoute,
             containerColor = CockpitColors.Panel,
             title = {
                 Text(
@@ -338,7 +353,7 @@ fun MapRoutesPage(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(
-                        text = "Start saved route \"${route.name}\" (#${route.id})?",
+                        text = "Start saved route \"${route.name}\" (#${route.id} · rev ${route.revision})?",
                         color = CockpitColors.Text,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Medium,
@@ -352,14 +367,14 @@ fun MapRoutesPage(
                     )
                     if (previewLen != null) {
                         Text(
-                            text = "Preview distance: ${MapRoutesLogic.formatDistance(previewLen)}",
+                            text = "Previewed path distance: ${MapRoutesLogic.formatDistance(previewLen)}",
                             color = CockpitColors.Accent,
                             fontSize = 12.sp,
                             fontFamily = FontFamily.Monospace,
                         )
                     }
                     Text(
-                        text = "Vector will recheck path planning and local cliff/battery safety before moving.",
+                        text = "Server will verify rev ${route.revision} and recheck path planning & local safety before moving.",
                         color = CockpitColors.Muted,
                         fontSize = 11.sp,
                     )
@@ -369,23 +384,20 @@ fun MapRoutesPage(
                 CockpitActionButton(
                     text = "Confirm & Run",
                     primary = true,
-                    onClick = {
-                        confirmStartRoute = null
-                        viewModel.startConfirmedSavedRoute(route)
-                    },
+                    onClick = viewModel::confirmStartPendingRoute,
                 )
             },
             dismissButton = {
-                TextButton(onClick = { confirmStartRoute = null }) {
+                TextButton(onClick = viewModel::dismissConfirmStartRoute) {
                     Text("Cancel", color = CockpitColors.Muted)
                 }
             },
         )
     }
 
-    confirmDeleteRoute?.let { route ->
+    state.pendingDeleteRoute?.let { route ->
         AlertDialog(
-            onDismissRequest = { confirmDeleteRoute = null },
+            onDismissRequest = viewModel::dismissConfirmDeleteRoute,
             containerColor = CockpitColors.Panel,
             title = {
                 Text(
@@ -396,7 +408,7 @@ fun MapRoutesPage(
             },
             text = {
                 Text(
-                    text = "Delete saved route \"${route.name}\" (#${route.id})?",
+                    text = "Delete saved route \"${route.name}\" (#${route.id} · rev ${route.revision})?",
                     color = CockpitColors.Muted,
                     fontSize = 12.sp,
                 )
@@ -405,14 +417,11 @@ fun MapRoutesPage(
                 CockpitActionButton(
                     text = "Delete",
                     danger = true,
-                    onClick = {
-                        confirmDeleteRoute = null
-                        viewModel.deleteSavedRoute(route)
-                    },
+                    onClick = viewModel::confirmDeletePendingRoute,
                 )
             },
             dismissButton = {
-                TextButton(onClick = { confirmDeleteRoute = null }) {
+                TextButton(onClick = viewModel::dismissConfirmDeleteRoute) {
                     Text("Cancel", color = CockpitColors.Muted)
                 }
             },
@@ -426,6 +435,7 @@ private fun NoticeBanner(
     detail: String,
     tone: PillTone,
     actionText: String? = null,
+    actionDanger: Boolean = false,
     onAction: (() -> Unit)? = null,
 ) {
     val bg = when (tone) {
@@ -465,7 +475,7 @@ private fun NoticeBanner(
             }
             if (actionText != null && onAction != null) {
                 Spacer(modifier = Modifier.width(8.dp))
-                CockpitActionButton(text = actionText, onClick = onAction)
+                CockpitActionButton(text = actionText, danger = actionDanger, onClick = onAction)
             }
         }
     }
@@ -474,13 +484,14 @@ private fun NoticeBanner(
 @Composable
 private fun ActiveRouteBanner(
     active: ActiveRouteStatus,
+    refreshFailed: Boolean,
     inFlight: Boolean,
     onStop: () -> Unit,
 ) {
     Surface(
         shape = RoundedCornerShape(8.dp),
         color = CockpitColors.AccentContainer,
-        border = BorderStroke(1.dp, CockpitColors.AccentBorder),
+        border = BorderStroke(1.dp, if (refreshFailed) CockpitColors.Warn else CockpitColors.AccentBorder),
         modifier = Modifier.fillMaxWidth(),
     ) {
         Row(
@@ -499,9 +510,10 @@ private fun ActiveRouteBanner(
                     fontFamily = FontFamily.Monospace,
                 )
                 val step = if (active.total > 0) "${(active.index + 1).coerceAtMost(active.total)}/${active.total}" else "--"
+                val staleSuffix = if (refreshFailed) " · journal refresh failed" else ""
                 Text(
-                    text = "Step $step · phase: ${active.phase.ifBlank { "active" }}",
-                    color = CockpitColors.Text,
+                    text = "Step $step · phase: ${active.phase.ifBlank { "active" }}$staleSuffix",
+                    color = if (refreshFailed) CockpitColors.Warn else CockpitColors.Text,
                     fontSize = 11.sp,
                     fontFamily = FontFamily.Monospace,
                 )
@@ -553,6 +565,7 @@ private fun MapRoutesSubTabs(
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun StoredMapRoutesCanvasCard(
+    serverUrl: String,
     map: MapSummary?,
     mapBitmap: ImageBitmap?,
     journal: JournalResponse?,
@@ -576,6 +589,11 @@ private fun StoredMapRoutesCanvasCard(
 ) {
     var zoom by remember { mutableFloatStateOf(1f) }
     var pan by remember { mutableStateOf(Offset.Zero) }
+
+    LaunchedEffect(serverUrl, journal?.epoch) {
+        zoom = 1f
+        pan = Offset.Zero
+    }
 
     val heading = when {
         pinningLandmarkId != null -> "TAP MAP TO PIN LANDMARK '$pinningLandmarkId'"
@@ -760,18 +778,21 @@ private fun StoredMapRoutesCanvasCard(
                             }
                         }
 
-                        // Journal Trail polyline
-                        if (showTrail && journal != null && journal.trail.size >= 2) {
-                            val trailPath = Path()
-                            journal.trail.forEachIndexed { idx, pt ->
-                                val p = toScreen(pt.xMm, pt.yMm)
-                                if (idx == 0) trailPath.moveTo(p.x, p.y) else trailPath.lineTo(p.x, p.y)
+                        // Journal Trail polyline (skip connecting line into each break_before point)
+                        if (showTrail && journal != null && journal.trail.isNotEmpty()) {
+                            for (segment in MapRoutesLogic.splitTrailSegments(journal.trail)) {
+                                if (segment.size < 2) continue
+                                val trailPath = Path()
+                                segment.forEachIndexed { idx, pt ->
+                                    val p = toScreen(pt.xMm, pt.yMm)
+                                    if (idx == 0) trailPath.moveTo(p.x, p.y) else trailPath.lineTo(p.x, p.y)
+                                }
+                                drawPath(
+                                    path = trailPath,
+                                    color = CockpitColors.Blue.copy(alpha = 0.55f),
+                                    style = Stroke(width = 1.5.dp.toPx()),
+                                )
                             }
-                            drawPath(
-                                path = trailPath,
-                                color = CockpitColors.Blue.copy(alpha = 0.55f),
-                                style = Stroke(width = 1.5.dp.toPx()),
-                            )
                         }
 
                         // Existing keep-out lines
@@ -968,6 +989,7 @@ private fun RoutesEditorAndListCard(
     draft: RouteDraftState,
     savedRoutes: List<SavedRoute>,
     activeRoute: ActiveRouteStatus?,
+    journalRefreshFailed: Boolean,
     mapRoutesSupported: Boolean,
     inFlight: Boolean,
     serverReachable: Boolean,
@@ -983,7 +1005,9 @@ private fun RoutesEditorAndListCard(
     onRequestDeleteRoute: (SavedRoute) -> Unit,
     onStopRoute: () -> Unit,
 ) {
-    val loadedSavedRoute = savedRoutes.firstOrNull { it.id == draft.editingRouteId }
+    val loadedSavedRoute = savedRoutes.firstOrNull {
+        it.id == draft.editingRouteId && it.revision == draft.editingRouteRevision
+    }
     val canRunCurrent = mapRoutesSupported &&
         MapRoutesLogic.canStartSavedRoute(loadedSavedRoute, draft, serverReachable, status)
 
@@ -1003,7 +1027,11 @@ private fun RoutesEditorAndListCard(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = if (draft.editingRouteId != null) "ROUTE EDITOR (#${draft.editingRouteId})" else "NEW ROUTE BUILDER",
+                    text = if (draft.editingRouteId != null) {
+                        "ROUTE EDITOR (#${draft.editingRouteId} · rev ${draft.editingRouteRevision ?: "?"})"
+                    } else {
+                        "NEW ROUTE BUILDER"
+                    },
                     fontSize = 11.sp,
                     fontWeight = FontWeight.SemiBold,
                     letterSpacing = 0.8.sp,
@@ -1097,7 +1125,7 @@ private fun RoutesEditorAndListCard(
                     enabled = !inFlight && canRunCurrent,
                     onClick = { loadedSavedRoute?.let(onRequestRunRoute) },
                 )
-                if (activeRoute != null) {
+                if (activeRoute != null || journalRefreshFailed) {
                     CockpitActionButton(
                         text = "Stop",
                         danger = true,
@@ -1109,8 +1137,14 @@ private fun RoutesEditorAndListCard(
 
             if (draft.editingRouteId != null && draft.dirty) {
                 Text(
-                    text = "Save changes before running this route.",
+                    text = "Save changes and preview path before running this route.",
                     color = CockpitColors.Warn,
+                    fontSize = 11.sp,
+                )
+            } else if (draft.hasSavedCleanRoute && !draft.hasVisiblePreviewForCurrentSavedRoute) {
+                Text(
+                    text = "Tap Preview so the saved path is visible on the map before confirming Run.",
+                    color = CockpitColors.Muted,
                     fontSize = 11.sp,
                 )
             }
@@ -1133,7 +1167,8 @@ private fun RoutesEditorAndListCard(
             } else {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     for (route in savedRoutes) {
-                        val isLoaded = draft.editingRouteId == route.id
+                        val isLoaded = draft.editingRouteId == route.id && draft.editingRouteRevision == route.revision
+                        val isPreviewed = draft.hasVisiblePreviewFor(route)
                         val isRunning = activeRoute?.id == route.id
                         val canRunItem = mapRoutesSupported &&
                             MapRoutesLogic.canStartSavedRoute(route, draft, serverReachable, status)
@@ -1160,7 +1195,7 @@ private fun RoutesEditorAndListCard(
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
                                     Text(
-                                        text = "${route.name} (#${route.id})",
+                                        text = "${route.name} (#${route.id} · r${route.revision})",
                                         color = CockpitColors.Text,
                                         fontSize = 13.sp,
                                         fontWeight = FontWeight.SemiBold,
@@ -1176,7 +1211,7 @@ private fun RoutesEditorAndListCard(
                                     verticalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
                                     CockpitActionButton(
-                                        text = if (isLoaded) "Loaded" else "Load",
+                                        text = if (isPreviewed) "Previewed" else "Load & Preview",
                                         active = isLoaded,
                                         enabled = !inFlight,
                                         onClick = { onLoadRoute(route) },
@@ -1348,31 +1383,36 @@ private fun WalkthroughLandmarksCard(
                                             },
                                         )
                                     }
-                                    val coordText = if (lm.isMapped) {
-                                        "Pinned (${"%.2f".format(Locale.US, lm.xMm!! / 1000f)}m, ${"%.2f".format(Locale.US, lm.yMm!! / 1000f)}m) · @${lm.atS.toInt()}s"
-                                    } else {
-                                        "Unpinned schematic · @${lm.atS.toInt()}s"
+                                    val coordText = when {
+                                        lm.isDock && lm.isMapped -> "Pre-pinned (${"%.2f".format(Locale.US, lm.xMm!! / 1000f)}m, ${"%.2f".format(Locale.US, lm.yMm!! / 1000f)}m) · @${lm.atS.toInt()}s"
+                                        lm.isDock -> "Pre-pinned dock · @${lm.atS.toInt()}s"
+                                        lm.isMapped -> "Pinned (${"%.2f".format(Locale.US, lm.xMm!! / 1000f)}m, ${"%.2f".format(Locale.US, lm.yMm!! / 1000f)}m) · @${lm.atS.toInt()}s"
+                                        else -> "Unpinned schematic · @${lm.atS.toInt()}s"
                                     }
                                     Text(
                                         text = coordText,
-                                        color = if (lm.isMapped) CockpitColors.Accent else CockpitColors.Muted,
+                                        color = if (lm.isMapped || lm.isDock) CockpitColors.Accent else CockpitColors.Muted,
                                         fontSize = 11.sp,
                                         fontFamily = FontFamily.Monospace,
                                     )
                                 }
                                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    CockpitActionButton(
-                                        text = if (isPinning) "Tap Map..." else "Pin",
-                                        active = isPinning,
-                                        enabled = mapRoutesSupported && !inFlight,
-                                        onClick = { if (isPinning) onCancelPin() else onStartPin(lm.id) },
-                                    )
-                                    if (lm.isMapped) {
+                                    if (lm.isDock) {
+                                        StatusPill(text = "Pre-pinned", tone = PillTone.Ok)
+                                    } else {
                                         CockpitActionButton(
-                                            text = "Unpin",
+                                            text = if (isPinning) "Tap Map..." else "Pin",
+                                            active = isPinning,
                                             enabled = mapRoutesSupported && !inFlight,
-                                            onClick = { onUnpin(lm.id) },
+                                            onClick = { if (isPinning) onCancelPin() else onStartPin(lm.id) },
                                         )
+                                        if (MapRoutesLogic.canUnpinLandmark(lm)) {
+                                            CockpitActionButton(
+                                                text = "Unpin",
+                                                enabled = mapRoutesSupported && !inFlight,
+                                                onClick = { onUnpin(lm.id) },
+                                            )
+                                        }
                                     }
                                 }
                             }

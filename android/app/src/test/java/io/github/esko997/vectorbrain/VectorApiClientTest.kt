@@ -128,32 +128,57 @@ class VectorApiClientTest {
         assertEquals(2, prev.path.size)
         assertEquals("/api/routes/preview", server.takeRequest().path)
 
+        // New save (no id) must NOT send revision
         server.enqueue(
             MockResponse()
                 .setHeader("Content-Type", "application/json")
-                .setBody("""{"ok":true,"route":{"id":1,"name":"Window","points":[{"x_mm":300,"y_mm":100}],"return_home":true}}"""),
+                .setBody("""{"ok":true,"route":{"id":1,"revision":1,"name":"Window","points":[{"x_mm":300,"y_mm":100}],"return_home":true}}"""),
         )
         val saved = client.saveRoute(base, 3, "Window", listOf(WorldPoint(300f, 100f)), returnHome = true).getOrThrow()
         assertTrue(saved.ok)
         assertEquals(1, saved.route?.id)
-        assertEquals("/api/routes/save", server.takeRequest().path)
+        assertEquals(1, saved.route?.revision)
+        val newSaveReq = server.takeRequest()
+        assertEquals("/api/routes/save", newSaveReq.path)
+        val newSaveBody = newSaveReq.body.readUtf8()
+        assertFalse(newSaveBody.contains("\"revision\""))
+        assertFalse(newSaveBody.contains("\"id\""))
+
+        // Update save (with id) MUST require revision and send both id & revision
+        val missingRev = client.saveRoute(base, 3, "Window", listOf(WorldPoint(300f, 100f)), returnHome = true, id = 1, revision = null)
+        assertTrue(missingRev.isFailure)
+
+        server.enqueue(
+            MockResponse()
+                .setHeader("Content-Type", "application/json")
+                .setBody("""{"ok":true,"route":{"id":1,"revision":2,"name":"Window2","points":[{"x_mm":300,"y_mm":100}],"return_home":true}}"""),
+        )
+        val updated = client.saveRoute(base, 3, "Window2", listOf(WorldPoint(300f, 100f)), returnHome = true, id = 1, revision = 1).getOrThrow()
+        assertTrue(updated.ok)
+        assertEquals(2, updated.route?.revision)
+        val updReq = server.takeRequest()
+        val updBody = updReq.body.readUtf8()
+        assertTrue(updBody.contains("\"id\":1") && updBody.contains("\"revision\":1"))
 
         server.enqueue(
             MockResponse()
                 .setHeader("Content-Type", "application/json")
                 .setBody("""{"ok":false,"error":"robot blocked by cliff"}"""),
         )
-        val started = client.startSavedRoute(base, epoch = 3, id = 1, confirm = true).getOrThrow()
+        val started = client.startSavedRoute(base, epoch = 3, id = 1, revision = 2, confirm = true).getOrThrow()
         assertFalse(started.ok)
         assertEquals("robot blocked by cliff", started.error)
         val startReq = server.takeRequest()
         assertEquals("/api/routes/start", startReq.path)
         val startBody = startReq.body.readUtf8()
-        assertTrue(startBody.contains("\"confirm\":true") && startBody.contains("\"id\":1") && startBody.contains("\"epoch\":3"))
+        assertTrue(startBody.contains("\"confirm\":true") && startBody.contains("\"id\":1") && startBody.contains("\"revision\":2") && startBody.contains("\"epoch\":3"))
 
         server.enqueue(MockResponse().setHeader("Content-Type", "application/json").setBody("""{"ok":true}"""))
-        assertTrue(client.deleteRoute(base, epoch = 3, id = 1).getOrThrow().ok)
-        assertEquals("/api/routes/delete", server.takeRequest().path)
+        assertTrue(client.deleteRoute(base, epoch = 3, id = 1, revision = 2).getOrThrow().ok)
+        val delReq = server.takeRequest()
+        assertEquals("/api/routes/delete", delReq.path)
+        val delBody = delReq.body.readUtf8()
+        assertTrue(delBody.contains("\"id\":1") && delBody.contains("\"revision\":2") && delBody.contains("\"epoch\":3"))
 
         server.enqueue(MockResponse().setHeader("Content-Type", "application/json").setBody("""{"ok":true}"""))
         assertTrue(client.stopRoute(base).getOrThrow().ok)
