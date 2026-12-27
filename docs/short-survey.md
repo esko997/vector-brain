@@ -8,6 +8,12 @@ The charger supplies an origin for the map. Both the body and host clocks must a
 
 [Charging evidence](battery-status.md) determines whether the next scheduled launch can proceed. A first launch needs active charging. After a successful short survey, the same process can use a continuously observed recharge for a limited period after cutoff. A schedule edit clears this history. Disable the schedule to prevent future launches and use Stop to interrupt motion.
 
+## Storage before a scheduled run
+
+The controller reserves an interval while Vector is parked. It writes the schedule, map and a journal entry before it changes mode or commands the treads. It then checks the latest power reading, five seconds of quiet dock contact, the schedule window, settings and operator control again. A stop, a failed write or a check lasting over two seconds cancels this departure. A reservation still consumes its interval. The return counter advances only on verified docking.
+
+A map or journal error pauses automatic departures until storage recovers. If a schedule write fails, the controller switches automatic departures off in memory. Old settings can return on restart. Repair storage, then save with departures off before restarting. The cockpit shows the reason, `/api/status` and `/api/schedule` expose `mapping_storage_issue`, and the metrics endpoint includes `vector_schedule_save_failed`, `vector_map_save_failed` and `vector_journal_available`. Operator control and an ongoing return remain available during a storage failure.
+
 ## When the printed tag is mounted
 
 **Require charger tag 0** is an optional protection against familiar-looking furniture during a short survey. Its setting is `short_require_tag` on the same API. The default is off. Mount the printed ID 0 above the physical backplate and leave the backplate visible. Saving the option alone does not start a run. The controller takes the choice at launch and keeps it through that return, even if the next launch's settings change. It does not apply to manual returns or longer patrols.

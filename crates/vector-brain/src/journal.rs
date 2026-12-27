@@ -277,6 +277,11 @@ impl Journal {
                 "Journal could not be saved. Check disk space and permissions.".to_owned()
             })
     }
+    pub(crate) async fn storage_error(&self) -> Option<String> {
+        let live = self.live.read().await;
+        live.storage_error.clone().or_else(|| live.write_error.clone())
+    }
+
     pub(crate) async fn flush(&self) -> Result<(), String> {
         let _io = self.io.lock().await;
         self.flush_locked().await

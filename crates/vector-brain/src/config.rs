@@ -26,7 +26,7 @@ pub struct MappingSchedule {
     /// short launch. An unsuccessful scan stops without a blind relocation.
     #[serde(default)]
     pub short_require_tag: bool,
-    /// Epoch ms when the last scheduled run launched
+    /// Epoch ms when the last scheduled run was reserved, before motion
     #[serde(default)]
     pub last_run_ms: u64,
     /// Consecutive failed returns to dock; >= 2 auto-pauses schedule until robot docks again
@@ -130,16 +130,15 @@ impl MappingSchedule {
         Self::default()
     }
 
-    pub fn save_atomic(&self, path: &Path) {
+    pub fn save_atomic(&self, path: &Path) -> std::io::Result<()> {
         if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            std::fs::create_dir_all(parent)?;
         }
         let tmp = path.with_extension("json.tmp");
-        if let Ok(json) = serde_json::to_string_pretty(self) {
-            if std::fs::write(&tmp, json).is_ok() {
-                let _ = std::fs::rename(&tmp, path);
-            }
-        }
+        let mut out = std::fs::File::create(&tmp)?;
+        serde_json::to_writer_pretty(&mut out, self)?;
+        out.sync_all()?;
+        std::fs::rename(tmp, path)
     }
 
     pub fn is_in_window_hour(&self, hour: u8) -> bool {
@@ -160,17 +159,15 @@ impl MappingSchedule {
         on_charger: bool,
         battery_volts: f32,
     ) -> bool {
-        if !self.enabled || self.consecutive_dock_failures >= 2 {
-            return false;
-        }
-        if !on_charger || !battery_volts.is_finite() || battery_volts < self.min_launch_volts {
-            return false;
-        }
-        if !self.is_in_window_hour(local_hour) {
-            return false;
-        }
         let interval_ms = (self.interval_mins as u64) * 60_000;
-        self.last_run_ms == 0 || now_ms.saturating_sub(self.last_run_ms) >= interval_ms
+        self.eligible(local_hour, on_charger, battery_volts)
+            && (self.last_run_ms == 0 || now_ms.saturating_sub(self.last_run_ms) >= interval_ms)
+    }
+
+    pub(crate) fn eligible(&self, hour: u8, powered: bool, volts: f32) -> bool {
+        self.enabled && self.consecutive_dock_failures < 2
+            && powered && volts.is_finite() && volts >= self.min_launch_volts
+            && self.is_in_window_hour(hour)
     }
 }
 

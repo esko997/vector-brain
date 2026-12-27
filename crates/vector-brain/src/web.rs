@@ -96,6 +96,7 @@ async fn api_status(State(state): State<Arc<BrainState>>) -> Json<Value> {
         "telemetry": telemetry,
         "battery": battery,
         "charge_progress": charge_progress,
+        "mapping_storage_issue": state.mapping_storage_issue().await,
         "vision": vision,
         "flashlight_policy": fl_policy,
         "quiet_enabled": cfg.quiet_enabled,
@@ -449,7 +450,7 @@ async fn api_quiet(
 async fn api_get_schedule(State(state): State<Arc<BrainState>>) -> Json<Value> {
     let schedule = state.schedule.read().await.clone();
     let dock_stats = state.dock_stats.read().await.clone();
-    Json(json!({ "schedule": schedule, "dock_stats": dock_stats }))
+    Json(json!({ "schedule": schedule, "dock_stats": dock_stats, "mapping_storage_issue": state.mapping_storage_issue().await }))
 }
 
 async fn api_set_schedule(
@@ -459,7 +460,7 @@ async fn api_set_schedule(
     {
         state.schedule.write().await.update_settings(&body);
     }
-    state.save_schedule().await;
+    let saved = state.save_schedule().await;
     state.broadcast_schedule().await;
     let schedule = state.schedule.read().await.clone();
     let dock_stats = state.dock_stats.read().await.clone();
@@ -479,7 +480,9 @@ async fn api_set_schedule(
             ),
         )
         .await;
-    Json(json!({ "ok": true, "schedule": schedule, "dock_stats": dock_stats }))
+    let issue = state.mapping_storage_issue().await;
+    Json(json!({ "ok": saved, "schedule": schedule, "dock_stats": dock_stats,
+        "error": if saved { None } else { issue.as_deref() }, "mapping_storage_issue": issue }))
 }
 
 async fn api_mcp(State(state): State<Arc<BrainState>>, body: axum::body::Bytes) -> Response {

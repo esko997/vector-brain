@@ -1,4 +1,5 @@
 mod departure;
+mod launch;
 use crate::map::normalize_angle;
 use crate::nav_core::{DockingController, HomingController, NavAction};
 use crate::state::{now_ms, AutonomyMode, BrainState, FlashlightPolicy};
@@ -592,46 +593,18 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
         ) && !picked_up
             && scheduled_run_deadline.is_none()
         {
-            let local_hour = chrono::Local::now()
-                .format("%H")
-                .to_string()
-                .parse::<u8>()
-                .unwrap_or(12);
-            let launch = {
-                // Serialize the decision and mode transition with manual stop.
-                // A completed schedule write must never restart a canceled exit.
-                let guard = state.journal.mission.lock().await;
-                let mut sched = state.schedule.write().await;
-                let current_mode = *state.mode.read().await;
-                let now_epoch = now_ms();
-                let voltage = sched.launch_voltage(Instant::now(), mission_ticket, mode, &telem);
-                if guard.is_none()
-                    && current_mode == mode
-                    && state.journal.stop_count.load(std::sync::atomic::Ordering::SeqCst) == mission_ticket
-                    && voltage.is_some_and(|(v, _)| {
-                        sched.due_to_launch(now_epoch, local_hour, power_verified, v)
-                    }) {
-                    sched.last_run_ms = now_epoch;
-                    sched.cancel_recharge();
-                    let timing = (sched.max_run_mins, sched.silent_night_mode,
-                        sched.short_survey.then_some(sched.revision),
-                        sched.short_survey && sched.short_require_tag,
-                        voltage.is_some_and(|(_, measured)| measured));
-                    drop(sched);
-                    state.journal.stop_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    state.dock_stats.write().await.active_run_scheduled = true;
-                    state.set_mode_locked(AutonomyMode::CuriousRoam).await;
-                    Some(timing)
-                } else {
-                    None
-                }
-            };
-            if let Some((max_mins, silent, revision, marked, recharged)) = launch {
+            if let Some(request) = launch::Request::reserve(&state, mode, mission_ticket, &telem).await {
+                let Some(launch::Plan {
+                    first, duration_mins: max_mins, silent, short_revision: revision,
+                    require_tag: marked, recharged,
+                }) = request.prepare(&state).await else {
+                    continue;
+                };
                 let short = revision.is_some();
                 // Capture the starting packet here. A contact dropout between
                 // selecting the run and the next tick must never skip rollout.
                 exploring = true;
-                departure = Some((Instant::now(), departure::Departure::new(&telem)));
+                departure = Some((Instant::now(), departure::Departure::new(&first)));
                 roam_sub = RoamSubState::DockRollout;
                 short_revision = revision;
                 // Capture this policy with the launch. Settings changed in
@@ -639,8 +612,6 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                 short_require_tag = marked;
                 scheduled_run_deadline = Some(Instant::now() + Duration::from_secs(max_mins as u64 * 60));
                 scheduled_silent = silent;
-                state.save_schedule().await;
-                state.broadcast_schedule().await;
                 state
                     .log(
                         "schedule",

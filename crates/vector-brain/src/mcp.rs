@@ -515,18 +515,18 @@ async fn call_tool(state: Arc<BrainState>, name: &str, args: Value) -> Value {
         }
         "vector_schedule" => {
             let action = args["action"].as_str().unwrap_or("get");
+            let mut saved = true;
             if action == "set" {
-                {
-                    state.schedule.write().await.update_settings(&args);
-                }
-                state.save_schedule().await;
+                state.schedule.write().await.update_settings(&args);
+                saved = state.save_schedule().await;
                 state.broadcast_schedule().await;
             }
             let payload = json!({
                 "schedule": state.schedule.read().await.clone(),
-                "dock_stats": state.dock_stats.read().await.clone()
+                "dock_stats": state.dock_stats.read().await.clone(),
+                "mapping_storage_issue": state.mapping_storage_issue().await
             });
-            json!({ "content": [{ "type": "text", "text": serde_json::to_string_pretty(&payload).unwrap_or_default() }] })
+            json!({ "isError": !saved, "content": [{ "type": "text", "text": serde_json::to_string_pretty(&payload).unwrap_or_default() }] })
         }
         _ => json!({ "isError": true, "content": [{ "type": "text", "text": format!("Unknown tool: {}", name) }] }),
     }

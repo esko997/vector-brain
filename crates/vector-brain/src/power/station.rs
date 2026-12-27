@@ -10,6 +10,7 @@ use vector_proto::TelemetryFrame;
 pub(crate) struct Station {
     origin: Option<Instant>,
     contact: ContactDwell,
+    clear: ContactDwell,
     latest: Option<(u64, u32)>,
     watch: Option<Recharge>,
     measured: Option<f32>,
@@ -47,6 +48,13 @@ impl MappingSchedule {
         let origin = *self.station.origin.get_or_insert(received);
         let now = received.saturating_duration_since(origin).as_millis() as u64;
         self.station.contact.update(now, packet);
+        // Physical contact can survive a touch, but automatic departure
+        // needs a fresh quiet interval after an operator or safety event.
+        if super::clear_to_launch(packet) {
+            self.station.clear.update(now, packet);
+        } else {
+            self.station.clear = ContactDwell::default();
+        }
         self.station.latest = Some((packet.timestamp_ms, packet.seq));
         // Discard the watch on the first error, even between control
         // ticks. The failing check also supplies the diagnostic.
@@ -88,8 +96,9 @@ impl MappingSchedule {
         mode: AutonomyMode,
         packet: &TelemetryFrame,
     ) -> Option<(f32, bool)> {
+        let now = at.checked_duration_since(self.station.origin?)?.as_millis() as u64;
         if self.station.latest != Some((packet.timestamp_ms, packet.seq))
-            || !self.sustained_contact(at)
+            || !self.station.clear.verified_at(now)
         {
             return None;
         }

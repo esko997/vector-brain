@@ -166,6 +166,7 @@ input[type="range"] { flex: 1; accent-color: var(--accent); }
       <button onclick="saveSchedule()">Save</button>
     </div>
     <div id="tagHint" style="font-size:12px;color:var(--muted);margin-top:6px" hidden>Short surveys only. Mount ID 0 above the charger. If a scan misses the tag, Vector stops away from power. Changes apply at the next launch.</div>
+    <div role="alert" id="mappingStorage" style="font-size:13px;color:var(--warn);margin-top:6px" hidden></div>
     <div id="chargeProgress" style="font-size:12px;color:var(--muted);margin-top:6px" hidden></div>
 
     <h2><span>Event &amp; Conversation Log</span></h2>
@@ -314,6 +315,7 @@ function applyScheduleUi(sched, ds, forceInputs=false) {
 async function toggleSchedule() {
   const change = schedEnabled ? {enabled:false} : {...scheduleInputs(), enabled:true, reset_failures:true};
   const res = await postJson('/api/schedule', change);
+  showStorage(res);
   applyScheduleUi(res.schedule, res.dock_stats, true);
 }
 function syncTagRequirement() {
@@ -340,6 +342,7 @@ function scheduleInputs() {
 }
 async function saveSchedule() {
   const res = await postJson('/api/schedule', scheduleInputs());
+  showStorage(res);
   applyScheduleUi(res.schedule, res.dock_stats, true);
 }
 async function cycleFlashlight() {
@@ -738,7 +741,13 @@ function showBattery(b, t, connected) {
     : (charging && !warning ? 'Charging' : 'On dock') + ' · ' + t.charger_volts.toFixed(1) + ' V';
 }
 
+function showStorage(status) {
+  const el = document.getElementById('mappingStorage');
+  el.textContent = status.mapping_storage_issue || '';
+  el.hidden = !el.textContent;
+}
 function showRecharge(status) {
+  showStorage(status);
   const line = document.getElementById('chargeProgress');
   const p = status.charge_progress;
   let message = '';

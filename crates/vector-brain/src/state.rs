@@ -335,6 +335,7 @@ pub struct BrainState {
     pub flashlight_policy: RwLock<FlashlightPolicy>,
     pub schedule: RwLock<MappingSchedule>,
     schedule_save: Mutex<()>,
+    pub(crate) schedule_save_failed: AtomicBool,
     pub dock_stats: RwLock<DockStats>,
     pub nav_waypoints: RwLock<VecDeque<(f32, f32)>>,
     pub map: RwLock<SpatialMap>,
@@ -385,6 +386,7 @@ impl BrainState {
             flashlight_policy: RwLock::new(FlashlightPolicy::Auto),
             schedule: RwLock::new(schedule),
             schedule_save: Mutex::new(()),
+            schedule_save_failed: AtomicBool::new(false),
             dock_stats: RwLock::new(DockStats::default()),
             nav_waypoints: RwLock::new(VecDeque::new()),
             map: RwLock::new(map),
@@ -600,16 +602,31 @@ impl BrainState {
         rev
     }
 
-    pub async fn save_schedule(&self) {
+    pub(crate) async fn mapping_storage_issue(&self) -> Option<String> {
+        if self.schedule_save_failed.load(Ordering::Acquire) {
+            return Some("Schedule save failed. Automatic departures are off for now. The old schedule may return after a restart. Save again after fixing storage.".into());
+        }
+        if self.map_save_failed.load(Ordering::Acquire) {
+            return Some("Map save failed. Automatic departures are paused until a save succeeds.".into());
+        }
+        self.journal.storage_error().await.map(|e| format!("{e} Automatic departures are paused."))
+    }
+
+    pub async fn save_schedule(&self) -> bool {
         // Avoid racing an operator disable against the launch or completion
         // writer. Both use the same on-disk rename target. Snapshot in order.
         let _writer = self.schedule_save.lock().await;
         let path = self.cfg.read().await.data_dir.join("schedule.json");
         let sched = self.schedule.read().await.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            sched.save_atomic(&path);
-        })
-        .await;
+        let saved = matches!(tokio::task::spawn_blocking(move || sched.save_atomic(&path)).await, Ok(Ok(())));
+        self.schedule_save_failed.store(!saved, Ordering::Release);
+        if !saved {
+            // Keep a failed disable effective in this process. A failed
+            // enable must also never turn into an unsaved patrol.
+            self.schedule.write().await.update_settings(&serde_json::json!({"enabled": false}));
+            self.log("schedule", "Schedule save failed. Automatic departures disabled in memory. Previous settings may return on restart.").await;
+        }
+        saved
     }
 
     pub async fn broadcast_schedule(&self) {

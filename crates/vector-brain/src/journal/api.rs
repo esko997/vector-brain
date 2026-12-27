@@ -372,6 +372,8 @@ async fn metrics(State(state): State<Shared>) -> String {
         ("route_active", "gauge", u8::from(active) as f64),
         ("pose_anchored", "gauge", u8::from(anchored) as f64),
         ("journal_available", "gauge", u8::from(healthy) as f64),
+        ("schedule_save_failed", "gauge",
+            u8::from(state.schedule_save_failed.load(std::sync::atomic::Ordering::Acquire)) as f64),
         ("map_save_failed", "gauge",
             u8::from(state.map_save_failed.load(std::sync::atomic::Ordering::Relaxed)) as f64),
         ("telemetry_age_seconds", "gauge", age.unwrap_or(f64::NAN)),
