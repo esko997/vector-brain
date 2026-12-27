@@ -67,7 +67,14 @@ pub(super) fn refine(
     second: Option<f32>,
 ) -> Option<ChargerPose3D> {
     let (a, b) = (first?, second?);
-    if (a - b).abs() > 0.085 || p.reproj_err_px > 1.6 {
+    if !(-0.45..=0.45).contains(&a)
+        || !(-0.45..=0.45).contains(&b)
+        || (a - b).abs() > 0.085
+        || !p.normal_yaw_rad.is_finite()
+        || !p.tx_mm.is_finite()
+        || !(110.0..=265.).contains(&p.tz_mm)
+        || !(0.0..=1.6).contains(&p.reproj_err_px)
+    {
         return None;
     }
     rail_aim(p)?;
@@ -82,4 +89,145 @@ pub(super) fn refine(
     };
     rail_aim(corrected)?;
     Some(corrected)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dock_evidence::{Maneuver, StandoffViews};
+    use crate::state::DetectedTagUi;
+
+    // Project exact parallel edges. The upper square is both recessed
+    // and shifted sideways. Its absolute centre must not steer the turn.
+    fn view(phi: f32, pitch: f32) -> (VisionOverlay, ChargerPose3D) {
+        let (s, c) = pitch.sin_cos();
+        let square = |x0: f32, y0: f32, z0: f32, half: f32| {
+            [(-half, -half), (half, -half), (half, half), (-half, half)].map(|(u, v)| {
+                let x = x0 + u * phi.cos();
+                let z = z0 + u * phi.sin();
+                let y = y0 + v;
+                let depth = z * c - y * s;
+                (
+                    0.5 + 0.5 * x / depth / (0.5 * POSE_HFOV_RAD).tan(),
+                    0.5 + 0.5 * (y * c + z * s) / depth / (0.5 * POSE_VFOV_RAD).tan(),
+                )
+            })
+        };
+        let pose = ChargerPose3D {
+            forward_mm: 210.,
+            tz_mm: 210.,
+            dist_mm: 210.,
+            corners_px: square(0., -15., 210., 26.).map(|(u, v)| (320. * u, 240. * v)),
+            ..Default::default()
+        };
+        let tag = DetectedTagUi {
+            id: 0,
+            bit_errors: 1,
+            contrast_recovered: false,
+            exposures: 1,
+            paired: true,
+            quad: Some(square(7., -78., 225., 24.)),
+            cx_norm: 0.,
+            cy_norm: 0.,
+            dist_mm: 225.,
+        };
+        (
+            VisionOverlay {
+                frame_seq: 7,
+                frame_ms: 1200,
+                detected_tags: vec![tag],
+                charger_source: "apriltag".to_owned(),
+                charger_pose_3d: Some(pose),
+                ..Default::default()
+            },
+            pose,
+        )
+    }
+
+    #[test]
+    fn recovers_either_sign_at_different_head_angles() {
+        for phi in [-0.10, 0.0, 0.10] {
+            for pitch in [-0.12, 0.09, 0.24] {
+                let (v, p) = view(phi, pitch);
+                assert!((estimate(&v, p, pitch).unwrap() - phi).abs() < 1e-5);
+            }
+        }
+    }
+
+    #[test]
+    fn requires_associated_id_and_well_ordered_edges() {
+        let (mut v, p) = view(0.07, 0.12);
+        v.detected_tags[0].paired = false;
+        assert_eq!(estimate(&v, p, 0.12), None);
+        v.detected_tags[0].paired = true;
+        v.detected_tags[0].id = 1;
+        assert_eq!(estimate(&v, p, 0.12), None);
+        v.detected_tags[0].id = 0;
+        v.detected_tags[0].quad.as_mut().unwrap().swap(0, 1);
+        assert_eq!(estimate(&v, p, 0.12), None);
+        assert_eq!(estimate(&v, p, f32::NAN), None);
+    }
+
+    #[test]
+    fn retains_original_and_new_rail_vetoes_and_limits_displacement() {
+        let (_, p) = view(-0.12, 0.12);
+        let apply = |p| refine(p, Some(-0.12), Some(-0.1));
+        let fixed = apply(p).unwrap();
+        assert_eq!(fixed.normal_yaw_rad, -0.075);
+        assert_eq!((fixed.tx_mm, fixed.tz_mm), (p.tx_mm, p.tz_mm));
+        assert!(fixed.lateral_mm > 0.);
+        assert!(65. * fixed.normal_yaw_rad.sin().abs() < 5.);
+        assert!(apply(ChargerPose3D {
+            lateral_mm: 51.,
+            ..p
+        })
+        .is_none());
+        let blocked = ChargerPose3D {
+            lateral_mm: 35.,
+            tx_mm: -35.,
+            ..p
+        };
+        assert!(rail_aim(blocked).is_some() && apply(blocked).is_none());
+        assert!(refine(p, None, Some(0.)).is_none());
+        assert!(refine(p, Some(-0.1), Some(0.1)).is_none());
+        assert!(refine(p, Some(f32::NAN), Some(0.)).is_none());
+        assert!(apply(ChargerPose3D {
+            reproj_err_px: 1.7,
+            ..p
+        })
+        .is_none());
+    }
+
+    #[test]
+    fn changes_only_a_fresh_paired_turn() {
+        for motion in [
+            Maneuver::PairedTurn,
+            Maneuver::StripeTurn,
+            Maneuver::PlaqueTurn,
+            Maneuver::Recenter,
+            Maneuver::Setback,
+        ] {
+            let (mut v, p) = view(0.04, 0.1);
+            let mut history = StandoffViews::default();
+            for _ in 0..2 {
+                assert!(history
+                    .accept_with_pitch(&v, p, motion, Some(0.1))
+                    .is_none());
+            }
+            v.frame_seq += 1;
+            v.frame_ms += 200;
+            let fixed = history.accept_with_pitch(&v, p, motion, Some(0.1)).unwrap();
+            let target = if motion == Maneuver::PairedTurn {
+                0.04
+            } else {
+                0.
+            };
+            assert!((fixed.normal_yaw_rad - target).abs() < 1e-5);
+            v.frame_seq += 1;
+            v.frame_ms += 900;
+            assert!(history
+                .accept_with_pitch(&v, p, motion, Some(0.1))
+                .is_none());
+        }
+    }
 }

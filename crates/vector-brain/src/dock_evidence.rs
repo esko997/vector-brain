@@ -221,7 +221,8 @@ impl StandoffViews {
         if previous.is_some_and(|seen| v.frame_seq <= seen.id || v.frame_ms <= seen.time) {
             return None;
         }
-        let edge_yaw = pitch.filter(|_| motion == Maneuver::PairedTurn)
+        let edge_yaw = pitch
+            .filter(|_| motion == Maneuver::PairedTurn)
             .and_then(|pitch| edges::estimate(v, p, pitch));
         self.0 = Some(Observation {
             id: v.frame_seq,
