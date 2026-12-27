@@ -141,17 +141,18 @@ fn projector(q: Quad) -> Option<impl Fn(f32, f32) -> P> {
     })
 }
 
-pub(super) fn decode(gray: &[u8], w: usize, h: usize, q: Quad) -> Option<(u16, Quad, u32)> {
-    let img = Image { gray, w, h };
-    let q = img.refine(q, 1.)?;
+fn sampler<'a>(img: &'a Image<'a>, q: Quad) -> Option<impl Fn(f32, f32) -> Option<f32> + 'a> {
     let project = projector(q)?;
-    let sample = |x: f32, y: f32| -> Option<f32> {
+    Some(move |x: f32, y: f32| -> Option<f32> {
         let mut s = 0.;
         for (dx, dy) in [(-0.16, -0.16), (0.16, -0.16), (-0.16, 0.16), (0.16, 0.16)] {
             s += img.value(project((x + dx) / 8., (y + dy) / 8.))?;
         }
         Some(s * 0.25)
-    };
+    })
+}
+
+fn border(sample: &impl Fn(f32, f32) -> Option<f32>) -> Option<([f32; 24], [f32; 24])> {
     let mut dark = [0.; 24];
     let mut light = [0.; 24];
     for i in 0..6 {
@@ -169,6 +170,39 @@ pub(super) fn decode(gray: &[u8], w: usize, h: usize, q: Quad) -> Option<(u16, Q
             light[4 * i + j] = sample(x + dx, y + dy)?;
         }
     }
+    Some((dark, light))
+}
+
+/// Estimate exposure from the already decoded paper. Sample the black
+/// border and the outside white margin in the original unenhanced frame.
+/// This may restore a missing house. It can never introduce an ID.
+pub(super) fn paper_gain(gray: &[u8], w: usize, h: usize, q: Quad) -> Option<f32> {
+    let img = Image { gray, w, h };
+    let sample = sampler(&img, q)?;
+    let (mut dark, mut light) = border(&sample)?;
+    if dark
+        .iter()
+        .zip(light)
+        .filter(|(d, l)| *l - **d > 5.)
+        .count()
+        < 19
+    {
+        return None;
+    }
+    dark.sort_unstable_by(f32::total_cmp);
+    light.sort_unstable_by(f32::total_cmp);
+    let white = light[12];
+    if !(10.0..44.0).contains(&white) || white - dark[12] < 8.0 {
+        return None;
+    }
+    Some((62.0 / white).min(4.0))
+}
+
+pub(super) fn decode(gray: &[u8], w: usize, h: usize, q: Quad) -> Option<(u16, Quad, u32)> {
+    let img = Image { gray, w, h };
+    let q = img.refine(q, 1.)?;
+    let sample = sampler(&img, q)?;
+    let (mut dark, mut light) = border(&sample)?;
     let good = dark
         .iter()
         .zip(light)

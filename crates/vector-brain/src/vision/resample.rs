@@ -117,3 +117,54 @@ pub(super) fn print(
     t.paired = true;
     Some(t)
 }
+
+/// A contrast-enhanced decode of the print can leave the underlying
+/// factory symbol too dark for the ridge detector. Retry that symbol
+/// using the print as a local white reference. Discard these pixels.
+pub(super) fn dim_house(
+    gray: &[u8],
+    original: &DetectedTag,
+    pitch: f32,
+) -> Option<(DetectedTag, ChargerPose3D)> {
+    if original.id != 0
+        || original.paired
+        || original.bit_errors > 1
+        || !(16.0..=82.0).contains(&(original.width_norm * 320.0))
+    {
+        return None;
+    }
+    let gain = tag::paper_gain(gray, 320, 240, original.corners_px)?;
+    let raised = gray
+        .iter()
+        .map(|&v| (v as f32 * gain).round() as u8)
+        .collect::<Vec<_>>();
+    let mut exact = detect_apriltags(&raised, 320, 240)
+        .into_iter()
+        .find(|t| same_print(original, t))?;
+    let square = crate::charger_pose::solve_upright_square_pose(
+        exact.corners_px,
+        320,
+        240,
+        pitch,
+        super::TAG_PHYSICAL_MM,
+    )
+    .filter(|p| p.reproj_err_px <= 1.35 && p.normal_yaw_rad.abs() < 0.83)?;
+    exact.dist_mm = square.dist_mm;
+    exact.bearing_rad = -square.tx_mm.atan2(square.tz_mm);
+    let valid = |p: &ChargerPose3D| {
+        p.reproj_err_px <= 1.35
+            && (150.0..=330.0).contains(&p.dist_mm)
+            && tag::paired_house(exact.corners_px, exact.dist_mm, *p)
+            && tag::paired_house(original.corners_px, original.dist_mm, *p)
+            && (p.forward_mm > 246.
+                || crate::dock_evidence::paired_direction(exact.quad, *p, pitch).is_some())
+    };
+    let house = crate::charger_outline::localize(&raised, 320, 240, pitch)
+        .filter(valid)
+        .or_else(|| {
+            tag::guided_house(&raised, 320, 240, pitch, exact.corners_px, exact.dist_mm)
+                .filter(valid)
+        })?;
+    exact.contrast_recovered = true;
+    Some((exact, house))
+}
