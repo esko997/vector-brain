@@ -216,4 +216,83 @@ class VectorApiClientTest {
         val bodyNoEpoch = reqNoEpoch.body.readUtf8()
         assertFalse(bodyNoEpoch.contains("\"epoch\""))
     }
+
+    @Test
+    fun updateScheduleSupportsShortSurveyPreservesOtherSettingsAndOldServerCompat() = runBlocking {
+        val base = server.url("").toString().trimEnd('/')
+
+        // 1. Saving short_survey=true on a supported server without touching enabled/reset_failures
+        server.enqueue(
+            MockResponse()
+                .setHeader("Content-Type", "application/json")
+                .setBody("""{"ok":true,"schedule":{"enabled":false,"start_hour":23,"end_hour":6,"interval_mins":90,"max_run_mins":8,"min_launch_volts":4.0,"silent_night_mode":true,"short_survey":true,"consecutive_dock_failures":0,"completed_runs":1},"dock_stats":{"attempts":2,"successes":2}}"""),
+        )
+        val enabledShort = client.updateSchedule(
+            baseUrl = base,
+            enabled = null,
+            startHour = 23,
+            endHour = 6,
+            intervalMins = 90,
+            maxRunMins = 8,
+            silentNightMode = true,
+            shortSurvey = true,
+            resetFailures = false,
+        ).getOrThrow()
+        assertTrue(enabledShort.ok)
+        assertFalse(enabledShort.schedule.enabled)
+        assertEquals(true, enabledShort.schedule.shortSurvey)
+        assertTrue(enabledShort.schedule.supportsShortSurvey)
+        assertTrue(enabledShort.schedule.isShortSurveyEnabled)
+        val shortReq = server.takeRequest()
+        assertEquals("/api/schedule", shortReq.path)
+        val shortBody = shortReq.body.readUtf8()
+        assertTrue(shortBody.contains("\"short_survey\":true"))
+        assertFalse(shortBody.contains("\"enabled\""))
+        assertFalse(shortBody.contains("\"reset_failures\""))
+        assertFalse(shortBody.contains("\"min_launch_volts\""))
+
+        // 2. Saving on an older server (shortSurvey = null) omits short_survey and decodes null
+        server.enqueue(
+            MockResponse()
+                .setHeader("Content-Type", "application/json")
+                .setBody("""{"ok":true,"schedule":{"enabled":false,"start_hour":22,"end_hour":5,"interval_mins":60,"max_run_mins":10,"silent_night_mode":false},"dock_stats":{"attempts":0,"successes":0}}"""),
+        )
+        val legacyResp = client.updateSchedule(
+            baseUrl = base,
+            enabled = null,
+            startHour = 22,
+            endHour = 5,
+            intervalMins = 60,
+            maxRunMins = 10,
+            silentNightMode = false,
+            shortSurvey = null,
+            resetFailures = false,
+        ).getOrThrow()
+        assertTrue(legacyResp.ok)
+        assertEquals(null, legacyResp.schedule.shortSurvey)
+        assertFalse(legacyResp.schedule.supportsShortSurvey)
+        val legacyReq = server.takeRequest()
+        assertEquals("/api/schedule", legacyReq.path)
+        val legacyBody = legacyReq.body.readUtf8()
+        assertFalse(legacyBody.contains("\"short_survey\""))
+        assertFalse(legacyBody.contains("\"enabled\""))
+
+        // 3. Toggling enabled omits short_survey so the server preserves the user's short_survey value
+        server.enqueue(
+            MockResponse()
+                .setHeader("Content-Type", "application/json")
+                .setBody("""{"ok":true,"schedule":{"enabled":true,"start_hour":23,"end_hour":6,"interval_mins":90,"max_run_mins":8,"silent_night_mode":true,"short_survey":true},"dock_stats":{"attempts":2,"successes":2}}"""),
+        )
+        val toggled = client.updateSchedule(
+            baseUrl = base,
+            enabled = true,
+            resetFailures = true,
+        ).getOrThrow()
+        assertTrue(toggled.schedule.enabled)
+        assertTrue(toggled.schedule.isShortSurveyEnabled)
+        val toggleReq = server.takeRequest()
+        val toggleBody = toggleReq.body.readUtf8()
+        assertTrue(toggleBody.contains("\"enabled\":true"))
+        assertFalse(toggleBody.contains("\"short_survey\""))
+    }
 }

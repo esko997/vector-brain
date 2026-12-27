@@ -106,11 +106,14 @@ data class MappingSchedule(
     @SerialName("max_run_mins") val maxRunMins: Int = 8,
     @SerialName("min_launch_volts") val minLaunchVolts: Float = 4.0f,
     @SerialName("silent_night_mode") val silentNightMode: Boolean = true,
+    @SerialName("short_survey") val shortSurvey: Boolean? = null,
     @SerialName("last_run_ms") val lastRunMs: Long = 0,
     @SerialName("consecutive_dock_failures") val consecutiveDockFailures: Int = 0,
     @SerialName("completed_runs") val completedRuns: Int = 0,
 ) {
     val isPaused: Boolean get() = consecutiveDockFailures >= 2
+    val supportsShortSurvey: Boolean get() = shortSurvey != null
+    val isShortSurveyEnabled: Boolean get() = shortSurvey == true
 }
 
 @Serializable
