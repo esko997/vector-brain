@@ -1,0 +1,170 @@
+use super::*;
+fn drive(t: &mut TelemetryFrame, l: f32, r: f32) {
+    t.encoders[0].pos = -(l / 0.1269).round() as i32;
+    t.encoders[1].pos = (r / 0.1269).round() as i32;
+}
+fn tick(c: &mut DockingController, t: &mut TelemetryFrame, ms: u64, yaw: f32) -> NavAction {
+    t.seq += 1;
+    t.timestamp_ms = ms;
+    c.spin_target_yaw = -yaw;
+    step(c, ms, t, &VisionOverlay::default())
+}
+
+fn lower_lip() -> (DockingController, TelemetryFrame) {
+    let (mut c, mut t) = known_ramp(188., 79., [633, 629]);
+    c.confirmed_tray = false;
+    c.paired_turn = true;
+    t.imu.accel_g = [-0.98, 0., 0.08];
+    assert!(tick(&mut c, &mut t, 800, 0.).motors.is_some());
+    t.imu.accel_g[1] = 0.34;
+    assert_eq!(
+        tick(&mut c, &mut t, 900, 0.).dock_stage,
+        Some("checking_roll")
+    );
+    t.cliffs = [688, 833, 109, 103];
+    t.imu.accel_g[1] = -0.15;
+    drive(&mut t, 87., 87.);
+    let a = tick(&mut c, &mut t, 1000, -0.024);
+    assert_eq!(a.dock_stage, Some("checking_ramp"));
+    assert!(a.stop_motors && a.motors.is_none());
+    t.imu.accel_g = [-0.98, -0.02, 0.1];
+    (c, t)
+}
+
+#[test]
+fn measured_sequence_from_wood_across_bright_strip_to_contact() {
+    // Rounded encoder and IR observations at rest on a supervised return.
+    // Synthetic timing tests decisions at 10 Hz, not the effect of commands.
+    let steps = [
+        (0.0, -0.0, [709, 854, 110, 105], 0.000),
+        (4.8, 7.6, [770, 903, 155, 459], -0.026),
+        (11.0, 14.1, [755, 906, 101, 474], -0.014),
+        (17.8, 21.1, [720, 906, 130, 456], -0.021),
+        (23.5, 27.5, [699, 890, 134, 437], -0.020),
+        (29.2, 33.4, [683, 899, 129, 442], -0.017),
+        (35.5, 38.1, [637, 868, 113, 415], -0.004),
+        (41.5, 43.0, [632, 853, 99, 348], 0.007),
+        (47.2, 47.5, [589, 725, 92, 227], 0.030),
+        (53.4, 51.3, [353, 537, 133, 209], 0.078),
+        (58.6, 55.5, [112, 320, 199, 162], 0.109),
+        (62.8, 59.4, [146, 137, 234, 147], 0.104),
+        (66.6, 64.2, [221, 413, 219, 148], 0.094),
+        (71.4, 69.5, [126, 505, 219, 146], 0.084),
+        (76.4, 75.0, [150, 545, 227, 146], 0.079),
+    ];
+    let (mut c, mut t) = lower_lip();
+    let mut ms = 1000;
+    for (n, (l, r, ir, yaw)) in steps.into_iter().enumerate() {
+        drive(&mut t, 87. + l, 87. + r);
+        for k in 1..=5 {
+            ms += 100;
+            t.cliffs = ir;
+            t.cliff_gray_mask = if n == 8 && k == 1 { 4 } else { 0 };
+            let a = tick(&mut c, &mut t, ms, yaw - 0.024);
+            if k == 5 {
+                let (l, r, _, _, ttl) = a.motors.unwrap_or_else(|| panic!("step {n}: {a:?}"));
+                assert!(l < 0. && r < 0. && (l - r).abs() < 0.07 && ttl <= 102);
+            } else {
+                assert!(a.stop_motors && a.motors.is_none(), "{n} {k}: {a:?}");
+            }
+        }
+    }
+    t.on_charger = true;
+    t.charger_volts = 4.96;
+    for k in 0..=50 {
+        ms += 100;
+        let a = tick(&mut c, &mut t, ms, 0.);
+        assert!(a.stop_motors && a.motors.is_none());
+        assert_eq!(a.docked_success_ms.is_some(), k == 50);
+    }
+}
+
+#[test]
+fn asymmetric_rear_and_twist_demands_brakes_even_when_both_wheels_turn() {
+    let (mut c, mut t) = known_ramp(178., 112., [397, 102]);
+    c.paired_turn = true;
+    t.imu.accel_g[1] = 0.02;
+    let a = tick(&mut c, &mut t, 800, 0.16);
+    assert!(a.dock_snag && a.stop_motors && a.motors.is_none());
+    assert_eq!(c.stage, DockStage::RetryPullout);
+}
+#[test]
+fn require_recent_straight_travel_from_wood_to_both_rear_sensors() {
+    for case in 0..10 {
+        let (mut c, mut t) = known_ramp(188., 78., [619, 633]);
+        t.imu.accel_g[1] = 0.;
+        c.confirmed_tray = false;
+        c.paired_turn = true;
+        if case != 0 {
+            tick(&mut c, &mut t, 800, 0.);
+        }
+        drive(&mut t, 88., 88.);
+        t.cliffs = [682, 801, 111, 135];
+        t.imu.accel_g[1] = 0.24;
+        let mut ms = 900;
+        let mut yaw = 0.;
+        match case {
+            0 => (),
+            1 => t.cliffs[2] = 435,
+            2 => t.cliffs[0] = 285,
+            3 => t.cliff_gray_mask = 8,
+            4 => drive(&mut t, 98., 78.),
+            5 => c.paired_turn = false,
+            6 => c.turn_aim = None,
+            7 => ms = 1300,
+            8 => yaw = 0.11,
+            9 => c.last_seen_dist = 220.,
+            _ => unreachable!(),
+        }
+        let a = tick(&mut c, &mut t, ms, yaw);
+        assert!(
+            a.stop_motors && a.motors.is_none() && c.crossing.is_none(),
+            "{case} {a:?}"
+        );
+    }
+}
+#[test]
+fn a_stale_tilted_or_stalled_apron_cannot_issue_another_pulse() {
+    for case in 0..17 {
+        let (mut c, mut t) = lower_lip();
+        tick(&mut c, &mut t, 1200, 0.);
+        tick(&mut c, &mut t, 1300, 0.);
+        assert!(tick(&mut c, &mut t, 1500, 0.).motors.is_some());
+        drive(&mut t, 93., 93.);
+        let mut ms = 1700;
+        let mut yaw = 0.;
+        let mut v = VisionOverlay::default();
+        match case {
+            0 => t.cliff_mask = 1,
+            1 => t.cliff_gray_mask = 4,
+            2 => t.button_pressed = true,
+            3 => t.battery_flags = 8,
+            4 => t.imu.accel_g[1] = 0.16,
+            5 => t.charger_volts = 0.8,
+            6 => t.safety_trip = SafetyTrip::Stall,
+            7 => drive(&mut t, 87., 93.),
+            8 => drive(&mut t, 87., 87.),
+            9 => t.body_temp_c = 55,
+            10 => ms = 1900,
+            11 => yaw = 0.142,
+            12 => t.cliffs[3] = 610,
+            13 => t.cliffs[0] = 130,
+            14 => v.visual_slip = true,
+            15 => t.imu.gyro_dps[0] = 9.,
+            16 => drive(&mut t, 100., 100.),
+            _ => unreachable!(),
+        }
+        c.spin_target_yaw = -yaw;
+        loop {
+            t.seq += 1;
+            t.timestamp_ms = ms;
+            let a = step(&mut c, ms, &t, &v);
+            assert!(a.stop_motors && a.motors.is_none(), "{case} {a:?}");
+            if a.dock_failed_reason.is_some() {
+                break;
+            }
+            ms += 100;
+            assert!(ms < 3300);
+        }
+    }
+}

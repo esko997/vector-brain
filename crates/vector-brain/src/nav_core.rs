@@ -3,6 +3,7 @@
 //! physics simulator so every improvement tested in simulation runs identically on the real robot.
 
 mod lip;
+mod ramp;
 mod roll;
 mod seat;
 use roll::RollBrake;
@@ -404,6 +405,9 @@ pub struct DockingController {
     seating: Option<seat::Seating>,
     tagged: bool,
     confirmed_tray: bool,
+    paired_turn: bool,
+    ramp_entry: ramp::Entry,
+    crossing: Option<ramp::Crossing>,
     checked_ramp_at: Option<(u64, [i32; 2])>,
     rev_max_mm: f32,
     rev_trim: f32,
@@ -460,6 +464,9 @@ impl Default for DockingController {
             seating: None,
             tagged: false,
             confirmed_tray: false,
+            paired_turn: false,
+            ramp_entry: ramp::Entry::default(),
+            crossing: None,
             checked_ramp_at: None,
             rev_max_mm: 270.0,
             rev_trim: 0.0,
@@ -891,6 +898,8 @@ impl DockingController {
                 // An ID is useful for search even if a partly visible or
                 // distorted square cannot provide a safe reverse pose.
                 let is_tag = vis.charger_source == "apriltag";
+                let paired = is_tag && vis.detected_tags.iter()
+                    .any(|t| t.id == 0 && t.bit_errors <= 1 && t.paired);
                 if is_tag && fresh_pose_3d.is_none() && (est_dist < 255.
                     || range.is_some_and(|mm| mm < 185)) {
                     self.standoff = StandoffViews::default();
@@ -939,7 +948,8 @@ impl DockingController {
                 // with a feasible rail entry should retain visual control.
                 let viable_close_pose = fresh_pose_3d.is_some_and(|p| {
                     p.forward_mm <= 245.0 && p.lateral_mm.abs() <= 20.0
-                        && p.reproj_err_px <= 1.35 && rail_aim(p).is_some()
+                        && (p.reproj_err_px <= 1.35 || (paired && p.forward_mm <= 215.
+                            && p.reproj_err_px <= 1.60)) && rail_aim(p).is_some()
                 });
                 // Require agreement on the maneuver as well as the pose.
                 // Alternating stripe and plaque fits can place the robot on
@@ -1102,7 +1112,7 @@ impl DockingController {
                     let sight = if let Some(p) = fresh_pose_3d {
                         let motion = if stripe.is_some() {
                             Maneuver::StripeTurn
-                        } else if is_tag && vis.detected_tags.iter().any(|t| t.id == 0 && t.paired) {
+                        } else if paired {
                             Maneuver::PairedTurn
                         } else {
                             Maneuver::PlaqueTurn
@@ -1116,9 +1126,11 @@ impl DockingController {
                     } else {
                         None
                     };
-                    // Only a successful pair of stripe observations can
-                    // corroborate the ramp footprint during the reverse.
+                    // The paired marker identifies the backplate, not the
+                    // tray. Require a separate floor transition during this
+                    // reverse before attempting individual seating pulses.
                     self.confirmed_tray = sight.is_some() && stripe.is_some();
+                    self.paired_turn = sight.is_some() && stripe.is_none() && paired;
                     self.turn_aim = sight.and_then(|p| TurnAim::from_plaque(
                         (pose.x_mm, pose.y_mm), pose.yaw_rad, p, p.reproj_err_px <= 1.6,
                     ));
@@ -1339,6 +1351,8 @@ impl DockingController {
                     self.rev_trim_seq = None;
                     self.roll_brake = None;
                     self.checked_ramp_at = None;
+                    self.ramp_entry = ramp::Entry::default();
+                    self.crossing = None;
                     // Cap blind reverse travel tightly to standoff + 85mm (max 300mm) so a
                     // missed dock entry NEVER backs 20cm past the charger under nearby furniture!
                     self.rev_max_mm = (self.last_seen_dist + 85.0).clamp(215.0, 300.0);
@@ -1369,6 +1383,14 @@ impl DockingController {
                 }
             }
             DockStage::BackingOntoDock => {
+                let rev_yaw_deflect = self.reverse_heading_error(pose.yaw_rad);
+                if let Some(crossing) = &mut self.crossing {
+                    let out = crossing.step(now_ms, telem, rev_yaw_deflect, vis.visual_slip);
+                    if out.dock_failed_reason.is_some() {
+                        self.reset();
+                    }
+                    return out;
+                }
                 if let Some(ref mut seating) = self.seating {
                     let out = seating.step(now_ms, telem, pose.yaw_rad, vis.visual_slip);
                     if out.dock_failed_reason.is_some() {
@@ -1406,13 +1428,11 @@ impl DockingController {
                 let left_stalled = now_ms.saturating_sub(self.rev_l_progress_ms) >= 650;
                 let right_stalled = now_ms.saturating_sub(self.rev_r_progress_ms) >= 650;
                 // A moving lateral acceleration can be a brief impact. Brake even on wood.
-                let rev_yaw_deflect = self.reverse_heading_error(pose.yaw_rad);
                 let roll = telem.imu.accel_g[1].abs();
                 let rail_climb_roll = roll > 0.20;
-                // Both rear reflectance channels darken on the ramp. A yaw
-                // excursion here can pin the body while both treads keep
-                // spinning and odometry runs well past the wall.
-                let ramp_twist = telem.cliffs[2..].iter().all(|&r| (1..=210).contains(&r))
+                // A single tread climbing the rail can leave the other
+                // sensor over a bright strip while both encoders advance.
+                let ramp_twist = telem.cliffs[2..].iter().any(|&r| (1..=210).contains(&r))
                     && rev_yaw_deflect.abs() > 0.14;
                 let rail_snag = rail_climb_roll || ramp_twist || (now_ms.saturating_sub(self.stage_since_ms) > 650
                     && (left_stalled
@@ -1427,6 +1447,18 @@ impl DockingController {
                 }) {
                     self.reset();
                     return failed_stop("partial_contact_limit");
+                }
+                if self.paired_turn && self.turn_aim.is_some() && !timed_out
+                    && !left_stalled && !right_stalled && !vis.visual_slip
+                    && self.partial_since.is_none() {
+                    if let Some(origin) = self.rev_start_enc {
+                        if let Some(crossing) = self.ramp_entry.observe(now_ms, telem, origin,
+                            self.last_seen_dist, rev_yaw_deflect) {
+                            self.roll_brake = None;
+                            self.crossing = Some(crossing);
+                            return crossing.brake();
+                        }
+                    }
                 }
                 // On wood the lateral accelerometer can spike in either direction with
                 // both treads still advancing. Brake immediately and sample at rest

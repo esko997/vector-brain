@@ -1593,3 +1593,5 @@ fn hard_floor_shock_needs_clear_ir_and_two_independent_stationary_packets() {
         assert_eq!(c.stage == DockStage::BackingOntoDock, case == 0);
     }
 }
+
+mod paired;
