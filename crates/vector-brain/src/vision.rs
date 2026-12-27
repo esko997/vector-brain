@@ -3,6 +3,7 @@ use image::DynamicImage;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
+mod contrast;
 mod tag;
 
 /// Row-major white cells, top left first, from the published 10×10
@@ -593,6 +594,15 @@ pub fn analyze_rgb_gray(
     let flow_thumb = OpticalFlowTracker::extract_thumb(gray, w, h);
     let obstacle_rays_mm = scan_floor_obstacles_rgb(rgb, gray, w, h, head_pitch_rad);
     let mut tags = detect_apriltags(gray, w, h);
+    if !tags.iter().any(|t| t.id == 0) {
+        if let Some(boosted) = contrast::dim_retry(gray, w, h) {
+            // Do not create room landmarks from contrast-amplified noise.
+            if let Some(t) = detect_apriltags(&boosted, w, h).into_iter()
+                .find(|t| t.id == 0 && t.bit_errors <= 1) {
+                tags.push(t);
+            }
+        }
+    }
     let tray_at = |p: crate::charger_pose::ChargerPose3D| {
         crate::tray_stripe::estimate(gray, w, h, p.corners_px)
     };
@@ -1838,6 +1848,23 @@ mod tests {
         assert_eq!(result.charger_source, "apriltag");
         assert!(result.charger_pose_3d.is_some());
         assert!(result.tray.is_none());
+    }
+
+    #[test]
+    fn low_contrast_recovery_is_limited_to_the_dock_and_preserves_raw_pixels() {
+        for id in [0, 3] {
+            let mut gray = synthesize_tag_gray(320, 240, TAG36H11_CODES[id], 140, 76, 5, 0);
+            for (i, v) in gray.iter_mut().enumerate() {
+                let dither = ((17 * i + 5 * (i / 320)) % 5) as u8;
+                *v = if *v < 100 { 6 } else { 20 } + dither;
+            }
+            assert!(detect_apriltags(&gray, 320, 240).is_empty());
+            let rgb = gray.iter().flat_map(|v| [*v;3]).collect::<Vec<_>>();
+            let v = analyze_rgb_gray(&rgb, &gray, 320, 240, 0.2, &[]);
+            assert_eq!(v.charger_source == "apriltag", id == 0);
+            assert_eq!(v.tags.len(), usize::from(id == 0));
+            assert_eq!(v.flow_thumb, OpticalFlowTracker::extract_thumb(&gray, 320, 240));
+        }
     }
 
     #[test]
