@@ -1581,6 +1581,17 @@ fn survey_approach_suite() -> Vec<(World, SimConfig)> {
             }
         }
     }
+    // Repeat the same poses with different noise seeds with a recessed tray,
+    // lower traction and an oscillating lip. The long stripe is the
+    // deliberately conservative alternate model, not another success.
+    for i in 0..trials.len() {
+        let (world, mut cfg) = trials[i].clone();
+        cfg.seed += 100;
+        let hw = cfg.hardware.as_mut().unwrap();
+        hw.label = "survey_recessed";
+        hw.ramp_model.as_mut().unwrap().seat_model = Some(SeatProfile::default());
+        trials.push((world, cfg));
+    }
     trials
 }
 
@@ -2442,6 +2453,28 @@ mod tests {
                     assert_eq!(ld.probe_bursts, 0, "1504 flat-floor obstacle must not probe");
                 }
                 other => panic!("unexpected lip_alcove seed {}", other),
+            }
+        }
+    }
+
+    #[test]
+    fn unstriped_survey_has_the_same_pose_grid_for_both_tray_models() {
+        let suite = survey_approach_suite();
+        assert_eq!(suite.len(), 40);
+        for (a, b) in suite[..20].iter().zip(&suite[20..]) {
+            let (a, b) = (&a.1, &b.1);
+            assert_eq!(a.seed + 100, b.seed);
+            assert_eq!(a.start_x_mm, b.start_x_mm);
+            assert_eq!(a.start_y_mm, b.start_y_mm);
+            assert_eq!(a.start_yaw_rad, b.start_yaw_rad);
+            assert_eq!(a.left_wheel_scale, b.left_wheel_scale);
+            assert_eq!(a.right_wheel_scale, b.right_wheel_scale);
+            for cfg in [a, b] {
+                let hw = cfg.hardware.as_ref().unwrap();
+                assert!(hw.paired_tag.is_some() && hw.tray_contrast_scale < 0.05);
+                let ramp = hw.ramp_model.as_ref().unwrap();
+                assert!(ramp.centered_pad_contact);
+                assert_eq!(ramp.seat_model.is_some(), cfg.seed >= 1800);
             }
         }
     }

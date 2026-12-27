@@ -32,7 +32,7 @@ fn snap(world: &World, sample: Sample) -> Result<Vec<u8>, Box<dyn std::error::Er
     // the camera at the axle adds 34 mm of phantom rail clearance.
     let (sin, cos) = sample.yaw.sin_cos();
     // In stationary close-ups, the house center falls about 0.056 rad
-    // below the pitch prediction in pixel coordinates (smaller image y).
+    // above the pitch prediction in pixel coordinates (smaller image y).
     // The renderer already places the house 2 mm below the camera.
     let (rgb, _, _) = render_camera_with_options(
         world,
