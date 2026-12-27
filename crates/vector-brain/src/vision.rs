@@ -624,9 +624,17 @@ fn retry_house(view: &mut VisionResult, img: &DynamicImage, gray: &[u8], pitch: 
     };
     let src = img.to_luma8();
     let tag = t.corners_px.map(|(x, y)| (1.25 * x, 1.25 * y));
-    let Some(mut p) = tag::guided_house(&src, 400, 300, pitch, tag, t.dist_mm) else {
-        return;
-    };
+    let raw = tag::guided_house(&src, 400, 300, pitch, tag, t.dist_mm);
+    let Some(mut p) = raw.or_else(|| {
+        // A clean code and a mostly dark frame allow one bounded lift.
+        // Never amplify a frame that needed a boosted decode of the paper.
+        if t.contrast_recovered || gray.iter().step_by(16).filter(|&&x| x < 46).count() < 2400 {
+            return None;
+        }
+        let lifted: Vec<u8> = src.as_raw().iter().map(|&v| v.saturating_add(v / 2)).collect();
+        tag::guided_house(&lifted, 400, 300, pitch, tag, t.dist_mm)
+            .filter(|p| p.reproj_err_px <= 1.5)
+    }) else { return; };
     p.corners_px = p.corners_px.map(|(x, y)| (0.8 * x, 0.8 * y));
     p.reproj_err_px *= 0.8;
     if !tag::paired_house(t.corners_px, t.dist_mm, p) {
