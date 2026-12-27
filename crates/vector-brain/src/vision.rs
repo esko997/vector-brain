@@ -648,7 +648,7 @@ fn retry_house(view: &mut VisionResult, img: &DynamicImage, gray: &[u8], pitch: 
     let p = if let Some(p) = native() {
         p
     } else if let Some((exact, p)) = resample::house(img, t, pitch)
-        .or_else(|| resample::dim_house(gray, t, pitch)) {
+        .or_else(|| resample::dim_house(img, gray, t, pitch)) {
         *t = exact;
         view.charger_size_norm = t.width_norm;
         p

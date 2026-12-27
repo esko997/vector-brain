@@ -122,6 +122,7 @@ pub(super) fn print(
 /// factory symbol too dark for the ridge detector. Retry that symbol
 /// using the print as a local white reference. Discard these pixels.
 pub(super) fn dim_house(
+    img: &DynamicImage,
     gray: &[u8],
     original: &DetectedTag,
     pitch: f32,
@@ -169,6 +170,20 @@ pub(super) fn dim_house(
         .or_else(|| {
             tag::guided_house(&raised, 320, 240, pitch, exact.corners_px, exact.dist_mm)
                 .filter(valid)
+        })
+        .or_else(|| {
+            if (img.width(), img.height()) != (400, 300) {
+                return None;
+            }
+            let mut raw = img.to_luma8();
+            for v in raw.as_mut() {
+                *v = (*v as f32 * gain).round() as u8;
+            }
+            let q = exact.corners_px.map(|(x,y)| (1.25*x,1.25*y));
+            let mut p = tag::guided_house(&raw, 400, 300, pitch, q, exact.dist_mm)?;
+            p.corners_px = p.corners_px.map(|(x,y)| (0.8*x,0.8*y));
+            p.reproj_err_px *= 0.8;
+            valid(&p).then_some(p)
         })?;
     exact.contrast_recovered = true;
     Some((exact, house))
