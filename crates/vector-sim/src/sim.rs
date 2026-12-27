@@ -1386,12 +1386,16 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
                 }
                 if before != DockStage::BackingOntoDock && docking.stage == DockStage::BackingOntoDock {
                     rev_start_true_yaw = Some(true_yaw);
-                } else if docking.stage == DockStage::BackingOntoDock {
+                } else if before == DockStage::BackingOntoDock {
+                    // The just-integrated interval was still in reverse. Include
+                    // its terminal sample even when that very twist makes the
+                    // controller stop or transition to RetryPullout this tick.
                     if let (Some(y0), Some(d)) = (rev_start_true_yaw, hw_diag.as_mut()) {
                         let defl = normalize_angle(true_yaw - y0).abs().to_degrees();
                         d.max_rev_yaw_deflect_deg = d.max_rev_yaw_deflect_deg.max(defl);
                     }
-                } else {
+                }
+                if docking.stage != DockStage::BackingOntoDock {
                     rev_start_true_yaw = None;
                 }
                 max_retries = max_retries.max(docking.retries);
