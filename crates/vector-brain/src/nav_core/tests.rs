@@ -1485,3 +1485,29 @@ fn loss_of_return_is_not_clearance_after_a_close_reading() {
     assert!(a.stop_motors && a.motors.is_none());
     assert_eq!(a.dock_failed_reason, Some("pullout_blocked"));
 }
+
+#[test]
+fn a_decoded_id_without_a_close_pose_never_authorizes_a_pivot() {
+    let mut c = DockingController {
+        active: true,
+        stage: DockStage::Approaching,
+        ..Default::default()
+    };
+    let mut m = SpatialMap::default();
+    m.pose.yaw_rad = std::f32::consts::PI;
+    let mut v = image(1, 100, 0.);
+    v.charger_source = "apriltag".into();
+    v.charger_pose_3d = None;
+    for ms in (100..=1500).step_by(100) {
+        v.frame_ms = ms;
+        v.frame_seq += 1;
+        let a = c.step(ms, &TelemetryFrame::default(), &v, true, 0.2, None, &mut m);
+        assert!(a.stop_motors && a.motors.is_none());
+        assert_ne!(c.stage, DockStage::Spinning180);
+        if let Some(why) = a.dock_failed_reason {
+            assert_eq!(why, "tag_pose_missing");
+            return;
+        }
+    }
+    panic!("missing pose must time out");
+}

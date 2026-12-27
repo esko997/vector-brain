@@ -1028,6 +1028,21 @@ impl DockingController {
                 }
 
                 let is_cnn = vis.charger_source == "charger_cnn";
+                // An ID is useful for search even if a partly visible or
+                // distorted square cannot provide a safe reverse pose.
+                let is_tag = vis.charger_source == "apriltag";
+                if is_tag && fresh_pose_3d.is_none() && (est_dist < 255.
+                    || range.is_some_and(|mm| mm < 185)) {
+                    self.standoff = StandoffViews::default();
+                    act.stop_motors = true;
+                    act.dock_stage = Some("checking_axis");
+                    let start = *self.rejected_since.get_or_insert(now_ms);
+                    if now_ms.saturating_sub(start) > 1200 {
+                        self.reset();
+                        return failed_stop("tag_pose_missing");
+                    }
+                    return act;
+                }
                 let prox_close = telem.prox.filtered_range_mm().map_or(false, |d| d < 185)
                     && fresh_pose_3d.map_or(!is_cnn || vis.charger_dist_mm < 210.0, |p| p.forward_mm < 240.0);
                 let vision_close = if let Some(p3) = fresh_pose_3d {
@@ -1082,7 +1097,7 @@ impl DockingController {
                     self.turn_aim = sight.and_then(|p| TurnAim::from_plaque(
                         (pose.x_mm, pose.y_mm), pose.yaw_rad, p, p.reproj_err_px <= 1.6,
                     ));
-                    if is_cnn && self.turn_aim.is_none() {
+                    if (is_cnn || is_tag) && self.turn_aim.is_none() {
                         act.stop_motors = true;
                         return act;
                     }

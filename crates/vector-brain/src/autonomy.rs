@@ -206,7 +206,12 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                         // Optional AprilTag relocalization if any tags happen to be visible
                         if !picked_up {
                             for t in &vres.tags {
-                                map.observe_apriltag(t.id, t.dist_mm, t.bearing_rad, ts);
+                                // ID 0 is attached to the charger. Correcting
+                                // the pose from its own previous estimate would
+                                // move the pivot while the wheels are stopped.
+                                if t.id != 0 && survey {
+                                    map.observe_apriltag(t.id, t.dist_mm, t.bearing_rad, ts);
+                                }
                             }
                         }
                         // Dark-room vision guard: below cam_luma < 14 (pitch dark without flashlight),

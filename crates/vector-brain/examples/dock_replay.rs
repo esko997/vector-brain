@@ -36,6 +36,7 @@ fn main() -> Result<()> {
             "{}",
             json!({"index":count, "file":Path::new(&path).file_name().and_then(|s| s.to_str()),
             "frame_id":stamp.map(|s|s.frame_id), "acquired_ms":stamp.map(|s|s.acquired_ms),
+            "tags":v.tags.iter().map(|t|json!({"id":t.id,"errors":t.bit_errors,"quad":t.corners_px})).collect::<Vec<_>>(),
             "vision_us":us, "hit":v.charger_detected,"source":v.charger_source,
             "cx":v.charger_cx_norm,"range":v.charger_dist_mm,"pose":v.charger_pose_3d,
             "tray":v.tray.map(|t|json!({"lat":t.lateral_mm,"normal":t.normal_yaw_rad,

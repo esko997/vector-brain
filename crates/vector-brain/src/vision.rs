@@ -3,8 +3,20 @@ use image::DynamicImage;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
-/// Official AprilTag `tag36h11` 36-bit codes for IDs 0..=15 (optional bonus relocalization).
+mod tag;
+
+/// Row-major white cells, top left first, from the published 10×10
+/// tag36h11 images with both borders removed (IDs 0..=15).
+/// https://github.com/AprilRobotics/apriltag-imgs/tree/master/tag36h11
+/// AprilTag 3 family words use bit coordinates, not row-major order.
 pub const TAG36H11_CODES: [u64; 16] = [
+    0xd5d628584, 0xd97f18b49, 0xdd280910e, 0xe479e9c98,
+    0xebcbca822, 0xf31dab3ac, 0x056a5d085, 0x10652e1d4,
+    0x22b1dfead, 0x265ad0472, 0x34fe91b86, 0x3ff962cd5,
+    0x43a25329a, 0x474b4385f, 0x4e9d243e9, 0x5246149ae,
+];
+
+const LEGACY_CODES: [u64; 16] = [
     0x0000_000d_7e00_984b, // 0
     0x0000_000d_da66_4ca7, // 1
     0x0000_000d_c4a1_c821, // 2
@@ -395,6 +407,8 @@ pub fn center_floor_blocked_mm(rays: &[Option<f32>; 16], max_mm: f32) -> Option<
 #[derive(Debug, Clone)]
 pub struct DetectedTag {
     pub id: u16,
+    pub corners_px: [(f32, f32); 4],
+    pub bit_errors: u32,
     pub cx_norm: f32,
     pub cy_norm: f32,
     pub width_norm: f32,
@@ -592,21 +606,38 @@ pub fn analyze_rgb_gray(
     let fingerprint = VisualFingerprint::extract(rgb, w, h, gray);
     let flow_thumb = OpticalFlowTracker::extract_thumb(gray, w, h);
     let obstacle_rays_mm = scan_floor_obstacles_rgb(rgb, gray, w, h, head_pitch_rad);
-    let tags = detect_apriltags(gray, w, h);
+    let mut tags = detect_apriltags(gray, w, h);
     let tray_at = |p: crate::charger_pose::ChargerPose3D| {
         crate::tray_stripe::estimate(gray, w, h, p.corners_px)
     };
 
-    // Priority 1: Optional Tag 0 if user placed one by the charger
-    if let Some(t0) = tags.iter().find(|t| t.id == 0) {
+    // The square sits directly above the factory symbol, centred on the
+    // same vertical plane. Fit its metric pose using the actual head pitch.
+    // Never interpret a tag edge or its white margin as the charger stripe.
+    if let Some(t0) = tags.iter_mut().find(|t| t.id == 0) {
+        let pose = crate::charger_pose::solve_upright_square_pose(
+            t0.corners_px, w, h, head_pitch_rad, TAG_PHYSICAL_MM,
+        ).filter(|p| p.reproj_err_px <= 1.60 && p.normal_yaw_rad.abs() < 0.93);
+        if let Some(p) = pose {
+            t0.dist_mm = p.dist_mm;
+            t0.bearing_rad = -p.tx_mm.atan2(p.tz_mm);
+        }
+        // Use the factory symbol for the stripe footprint only when the
+        // independently fitted backplate is consistent with the tag.
+        let tray = pose.and_then(|p| {
+            let house = crate::charger_outline::localize(gray, w, h, head_pitch_rad)?;
+            let below = house.corners_px[0].1 > p.corners_px[3].1 - 3.;
+            (below && (house.tx_mm - p.tx_mm).abs() < 22.
+                && (house.tz_mm - p.tz_mm).abs() < 45.).then_some(house).and_then(tray_at)
+        });
         return VisionResult {
             charger_detected: true,
             charger_cx_norm: t0.cx_norm,
             charger_size_norm: t0.width_norm,
             charger_dist_mm: t0.dist_mm,
             charger_source: "apriltag",
-            charger_pose_3d: None,
-            tray: None,
+            charger_pose_3d: pose,
+            tray,
             tags,
             fingerprint,
             obstacle_rays_mm,
@@ -947,6 +978,7 @@ pub fn scan_floor_obstacles_rgb(
 
 /// Integral-image adaptive thresholding + connected dark-square candidate finder + 8x8 `tag36h11` decoder.
 fn detect_apriltags(gray: &[u8], w: usize, h: usize) -> Vec<DetectedTag> {
+    if w < 20 || h < 20 || w.checked_mul(h) != Some(gray.len()) { return Vec::new(); }
     let mut integ = vec![0u32; (w + 1) * (h + 1)];
     for y in 0..h {
         let mut row_sum = 0u32;
@@ -969,14 +1001,14 @@ fn detect_apriltags(gray: &[u8], w: usize, h: usize) -> Vec<DetectedTag> {
                 - integ[y0 * (w + 1) + x1]
                 - integ[y1 * (w + 1) + x0];
             let mean = sum / area.max(1);
-            dark[y * w + x] = (gray[y * w + x] as u32) + 12 < mean;
+            dark[y * w + x] = (gray[y * w + x] as u32) + (mean / 12).clamp(5, 12) < mean;
         }
     }
 
     let mut visited = vec![false; w * h];
     let mut stack = Vec::with_capacity(512);
     let mut found = Vec::new();
-    let focal_px = (w as f32 * 0.5) / (CAM_HFOV_RAD * 0.5).tan();
+    let focal_px = (w as f32 * 0.5) / (crate::charger_pose::POSE_HFOV_RAD * 0.5).tan();
 
     for sy in 4..(h - 4) {
         for sx in 4..(w - 4) {
@@ -989,6 +1021,8 @@ fn detect_apriltags(gray: &[u8], w: usize, h: usize) -> Vec<DetectedTag> {
             stack.push((sx, sy));
             let (mut min_x, mut max_x, mut min_y, mut max_y) = (sx, sx, sy, sy);
             let mut count = 0usize;
+            let mut corners = [(sx as f32, sy as f32); 4];
+            let mut scores = [i32::MIN; 4];
 
             while let Some((x, y)) = stack.pop() {
                 count += 1;
@@ -996,6 +1030,13 @@ fn detect_apriltags(gray: &[u8], w: usize, h: usize) -> Vec<DetectedTag> {
                 max_x = max_x.max(x);
                 min_y = min_y.min(y);
                 max_y = max_y.max(y);
+                let (u, v) = (x as i32, y as i32);
+                for (i, score) in [-u - v, u - v, u + v, v - u].into_iter().enumerate() {
+                    if score > scores[i] {
+                        scores[i] = score;
+                        corners[i] = (u as f32, v as f32);
+                    }
+                }
                 if count > 24000 {
                     continue;
                 }
@@ -1029,22 +1070,25 @@ fn detect_apriltags(gray: &[u8], w: usize, h: usize) -> Vec<DetectedTag> {
                 continue;
             }
 
-            if let Some(tag_id) = decode_tag36h11_box(gray, w, min_x, min_y, bw, bh) {
+            if let Some((tag_id, q, errors)) = tag::decode(gray, w, h, corners) {
                 if found.iter().any(|t: &DetectedTag| t.id == tag_id) {
                     continue;
                 }
-                let cx = (min_x + max_x) as f32 * 0.5;
-                let cy = (min_y + max_y) as f32 * 0.5;
+                let cx = q.iter().map(|p| p.0).sum::<f32>() * 0.25;
+                let cy = q.iter().map(|p| p.1).sum::<f32>() * 0.25;
                 let cx_norm = (cx / w as f32) * 2.0 - 1.0;
                 let cy_norm = (cy / h as f32) * 2.0 - 1.0;
-                let size_px = (bw as f32 + bh as f32) * 0.5;
+                let width_px = 0.5 * (q[1].0 - q[0].0 + q[2].0 - q[3].0);
+                let size_px = 0.5 * width_px + 0.25 * (q[2].1 - q[1].1 + q[3].1 - q[0].1);
                 let dist_mm = (TAG_PHYSICAL_MM * focal_px / size_px.max(8.0)).clamp(60.0, 4500.0);
-                let bearing_rad = -(cx_norm * CAM_HFOV_RAD * 0.5);
+                let bearing_rad = -(cx - w as f32 * 0.5).atan2(focal_px);
                 found.push(DetectedTag {
                     id: tag_id,
+                    corners_px: q,
+                    bit_errors: errors,
                     cx_norm,
                     cy_norm,
-                    width_norm: bw as f32 / w as f32,
+                    width_norm: width_px / w as f32,
                     dist_mm,
                     bearing_rad,
                 });
@@ -1053,77 +1097,6 @@ fn detect_apriltags(gray: &[u8], w: usize, h: usize) -> Vec<DetectedTag> {
     }
 
     found
-}
-
-fn decode_tag36h11_box(
-    gray: &[u8],
-    w: usize,
-    x0: usize,
-    y0: usize,
-    bw: usize,
-    bh: usize,
-) -> Option<u16> {
-    let mut cells = [0u16; 64];
-    let mut min_v = 255u16;
-    let mut max_v = 0u16;
-
-    for cy in 0..8 {
-        let py = y0 + ((cy * 2 + 1) * bh) / 16;
-        for cx in 0..8 {
-            let px = x0 + ((cx * 2 + 1) * bw) / 16;
-            let mut sum = 0u32;
-            let mut cnt = 0u32;
-            for dy in -1isize..=1 {
-                let yy = (py as isize + dy).max(0) as usize;
-                for dx in -1isize..=1 {
-                    let xx = (px as isize + dx).clamp(0, (w - 1) as isize) as usize;
-                    if yy * w + xx < gray.len() {
-                        sum += gray[yy * w + xx] as u32;
-                        cnt += 1;
-                    }
-                }
-            }
-            let v = (sum / cnt.max(1)) as u16;
-            cells[cy * 8 + cx] = v;
-            min_v = min_v.min(v);
-            max_v = max_v.max(v);
-        }
-    }
-
-    if max_v.saturating_sub(min_v) < 38 {
-        return None;
-    }
-    let thresh = (min_v + max_v) / 2;
-
-    let mut border_dark = 0usize;
-    for i in 0..8 {
-        if cells[i] < thresh { border_dark += 1; }
-        if cells[56 + i] < thresh { border_dark += 1; }
-    }
-    for j in 1..7 {
-        if cells[j * 8] < thresh { border_dark += 1; }
-        if cells[j * 8 + 7] < thresh { border_dark += 1; }
-    }
-    if border_dark < 24 {
-        return None;
-    }
-
-    let mut bits = [false; 36];
-    for r in 0..6 {
-        for c in 0..6 {
-            bits[r * 6 + c] = cells[(r + 1) * 8 + (c + 1)] >= thresh;
-        }
-    }
-
-    for rot in 0..4 {
-        let code = pack_6x6_rotated(&bits, rot);
-        for (id, &expected) in TAG36H11_CODES.iter().enumerate() {
-            if (code ^ expected).count_ones() <= 2 {
-                return Some(id as u16);
-            }
-        }
-    }
-    None
 }
 
 fn pack_6x6_rotated(bits: &[bool; 36], rot: usize) -> u64 {
@@ -1786,7 +1759,7 @@ p {{ font-size: 12px; color: #444; margin: 0 0 12px; }}
 </style></head>
 <body>
 <h1>Vector Brain — Optional Baseboard AprilTags (tag36h11, 48mm)</h1>
-<p>Note: Vector uses <b>tag-free visual keyframe memory</b> automatically! These tags are completely optional for temporary high-precision calibration or charger pinning.</p>
+<p>Print at actual size (100%). Each black square must measure 48 mm across. Keep the full 6 mm white margin. For docking, center ID 0 directly above the factory symbol and keep the ramp clear.</p>
 <button class="no-print" onclick="window.print()">Print Sheet</button>
 <div class="grid">{cards}</div>
 </body></html>"#
@@ -1832,13 +1805,39 @@ mod tests {
 
     #[test]
     fn detects_tag36h11_across_ids_and_all_four_rotations() {
-        for tag_id in [0usize, 1, 5, 12] {
+        for tag_id in 0..16 {
             for rot in 0..4 {
                 let gray = synthesize_tag_gray(320, 240, tag_id, 110, 70, 8, rot);
                 let tags = detect_apriltags(&gray, 320, 240);
                 assert!(tags.iter().any(|t| t.id == tag_id as u16));
             }
         }
+    }
+
+    #[test]
+    fn reference_dock_artwork_has_the_published_rows_and_calibrated_scale() {
+        // Independent rows from AprilRobotics/apriltag-imgs tag36_11_00000.
+        // Do not generate this fixture with the sheet renderer's table.
+        let mut gray = vec![87; 320 * 240];
+        let rows = [0x00u8, 0x6a, 0x3a, 0x30, 0x50, 0x2c, 0x08, 0x00];
+        for (r, bits) in rows.into_iter().enumerate() {
+            for c in 0..8 {
+                let value = if bits & (128 >> c) != 0 { 87 } else { 9 };
+                for y in 64+r*4..68+r*4 {
+                    gray[y*320+144+c*4..y*320+148+c*4].fill(value);
+                }
+            }
+        }
+        let tags = detect_apriltags(&gray, 320, 240);
+        assert_eq!(tags.len(), 1);
+        assert_eq!((tags[0].id, tags[0].bit_errors), (0, 0));
+        assert!((tags[0].dist_mm - 240.).abs() < 4.);
+        assert!(tags[0].bearing_rad.abs() < 0.01);
+        let result = analyze_rgb_gray(&gray.iter().flat_map(|v| [*v;3]).collect::<Vec<_>>(),
+            &gray, 320, 240, 0., &[]);
+        assert_eq!(result.charger_source, "apriltag");
+        assert!(result.charger_pose_3d.is_some());
+        assert!(result.tray.is_none());
     }
 
     #[test]
