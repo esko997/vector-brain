@@ -3,15 +3,21 @@ package io.github.esko997.vectorbrain.data
 import io.github.esko997.vectorbrain.protocol.AskResponse
 import io.github.esko997.vectorbrain.protocol.CapabilitiesResponse
 import io.github.esko997.vectorbrain.protocol.CockpitWsEvent
+import io.github.esko997.vectorbrain.protocol.JournalResponse
 import io.github.esko997.vectorbrain.protocol.MapSummary
 import io.github.esko997.vectorbrain.protocol.OkResponse
+import io.github.esko997.vectorbrain.protocol.RoutePreviewResponse
+import io.github.esko997.vectorbrain.protocol.RouteSaveResponse
 import io.github.esko997.vectorbrain.protocol.ScheduleResponse
 import io.github.esko997.vectorbrain.protocol.StatusResponse
 import io.github.esko997.vectorbrain.protocol.VectorJson
+import io.github.esko997.vectorbrain.protocol.WorldPoint
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -34,6 +40,135 @@ class VectorApiClient(
         getJson(baseUrl, "/api/capabilities")
 
     suspend fun fetchMap(baseUrl: String): Result<MapSummary> = getJson(baseUrl, "/api/map")
+
+    suspend fun fetchJournal(baseUrl: String, window: String = "all"): Result<JournalResponse> {
+        val safeWindow = when (window) {
+            "24h", "7d", "all" -> window
+            else -> "all"
+        }
+        return getJson(baseUrl, "/api/journal?window=$safeWindow")
+    }
+
+    suspend fun anchorLandmark(
+        baseUrl: String,
+        epoch: Int,
+        id: String,
+        xMm: Float?,
+        yMm: Float?,
+    ): Result<OkResponse> = postJson(
+        baseUrl,
+        "/api/journal/anchor",
+        buildJsonObject {
+            put("epoch", JsonPrimitive(epoch))
+            put("id", JsonPrimitive(id))
+            put("x_mm", if (xMm != null && yMm != null) JsonPrimitive(xMm) else JsonNull)
+            put("y_mm", if (xMm != null && yMm != null) JsonPrimitive(yMm) else JsonNull)
+        },
+    )
+
+    suspend fun saveRoute(
+        baseUrl: String,
+        epoch: Int,
+        name: String,
+        points: List<WorldPoint>,
+        returnHome: Boolean,
+        id: Int? = null,
+        revision: Int? = null,
+    ): Result<RouteSaveResponse> {
+        if (id != null && revision == null) {
+            return Result.failure(IllegalArgumentException("revision is required when updating an existing route"))
+        }
+        return postJson(
+            baseUrl,
+            "/api/routes/save",
+            buildJsonObject {
+                put("epoch", JsonPrimitive(epoch))
+                if (id != null) {
+                    put("id", JsonPrimitive(id))
+                    put("revision", JsonPrimitive(revision!!))
+                }
+                put("name", JsonPrimitive(name))
+                put(
+                    "points",
+                    buildJsonArray {
+                        for (pt in points) {
+                            add(
+                                buildJsonObject {
+                                    put("x_mm", JsonPrimitive(pt.xMm))
+                                    put("y_mm", JsonPrimitive(pt.yMm))
+                                },
+                            )
+                        }
+                    },
+                )
+                put("return_home", JsonPrimitive(returnHome))
+            },
+        )
+    }
+
+    suspend fun previewRoute(
+        baseUrl: String,
+        epoch: Int,
+        points: List<WorldPoint>,
+        returnHome: Boolean,
+        name: String? = null,
+    ): Result<RoutePreviewResponse> = postJson(
+        baseUrl,
+        "/api/routes/preview",
+        buildJsonObject {
+            put("epoch", JsonPrimitive(epoch))
+            name?.trim()?.takeIf { it.isNotEmpty() }?.let { put("name", JsonPrimitive(it)) }
+            put(
+                "points",
+                buildJsonArray {
+                    for (pt in points) {
+                        add(
+                            buildJsonObject {
+                                put("x_mm", JsonPrimitive(pt.xMm))
+                                put("y_mm", JsonPrimitive(pt.yMm))
+                            },
+                        )
+                    }
+                },
+            )
+            put("return_home", JsonPrimitive(returnHome))
+        },
+    )
+
+    suspend fun startSavedRoute(
+        baseUrl: String,
+        epoch: Int,
+        id: Int,
+        revision: Int,
+        confirm: Boolean = true,
+    ): Result<OkResponse> = postJson(
+        baseUrl,
+        "/api/routes/start",
+        buildJsonObject {
+            put("epoch", JsonPrimitive(epoch))
+            put("id", JsonPrimitive(id))
+            put("revision", JsonPrimitive(revision))
+            put("confirm", JsonPrimitive(confirm))
+        },
+    )
+
+    suspend fun deleteRoute(
+        baseUrl: String,
+        epoch: Int,
+        id: Int,
+        revision: Int,
+    ): Result<OkResponse> = postJson(
+        baseUrl,
+        "/api/routes/delete",
+        buildJsonObject {
+            put("epoch", JsonPrimitive(epoch))
+            put("id", JsonPrimitive(id))
+            put("revision", JsonPrimitive(revision))
+        },
+    )
+
+    suspend fun stopRoute(baseUrl: String): Result<OkResponse> =
+        postJson(baseUrl, "/api/routes/stop", buildJsonObject {})
 
     suspend fun fetchSnapshotJpeg(baseUrl: String): Result<ByteArray> = withContext(Dispatchers.IO) {
         val url = "${DriveMath.normalizeServerUrl(baseUrl)}/api/snapshot.jpg?t=${System.currentTimeMillis()}"

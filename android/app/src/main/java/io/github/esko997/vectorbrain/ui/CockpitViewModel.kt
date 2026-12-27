@@ -8,12 +8,17 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import io.github.esko997.vectorbrain.data.DriveMath
+import io.github.esko997.vectorbrain.data.MapRoutesLogic
+import io.github.esko997.vectorbrain.data.RouteDraftState
 import io.github.esko997.vectorbrain.data.ServerPrefs
 import io.github.esko997.vectorbrain.data.VectorApiClient
+import io.github.esko997.vectorbrain.protocol.ActiveRouteStatus
 import io.github.esko997.vectorbrain.protocol.CapabilitiesResponse
 import io.github.esko997.vectorbrain.protocol.CockpitWsEvent
+import io.github.esko997.vectorbrain.protocol.JournalResponse
 import io.github.esko997.vectorbrain.protocol.LogEntry
 import io.github.esko997.vectorbrain.protocol.MapSummary
+import io.github.esko997.vectorbrain.protocol.SavedRoute
 import io.github.esko997.vectorbrain.protocol.StatusResponse
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -48,6 +53,18 @@ data class CockpitUiState(
     val drivingActive: Boolean = false,
     val driveLeft: Float = 0f,
     val driveRight: Float = 0f,
+    // Map & Routes page state
+    val journal: JournalResponse? = null,
+    val journalWindow: String = "all",
+    val journalUnsupported: Boolean = false,
+    val journalRefreshFailed: Boolean = false,
+    val lastKnownActiveRoute: ActiveRouteStatus? = null,
+    val journalError: String? = null,
+    val routeDraft: RouteDraftState = RouteDraftState(),
+    val pinningLandmarkId: String? = null,
+    val pendingConfirmStartRoute: SavedRoute? = null,
+    val pendingDeleteRoute: SavedRoute? = null,
+    val routeMutationInFlight: Boolean = false,
 )
 
 class CockpitViewModel(application: Application) : AndroidViewModel(application) {
@@ -64,14 +81,18 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
     val ui: StateFlow<CockpitUiState> = _ui.asStateFlow()
 
     private var foreground = false
+    private var mapRoutesVisible = false
     private var statusJob: Job? = null
     private var camJob: Job? = null
     private var mapJob: Job? = null
+    private var journalJob: Job? = null
     private var wsReconnectJob: Job? = null
     private var driveJob: Job? = null
     private var cockpitWs: WebSocket? = null
 
     private var lastKnownMapRevision: Long = -1L
+    private var lastKnownJournalEpoch: Int? = null
+    private var capabilitiesLoadedForUrl: String? = null
     private val logsBootstrapped = AtomicBoolean(false)
 
     @Volatile private var curLeft: Float = 0f
@@ -91,6 +112,13 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
         foreground = false
         stopDriveImmediate(emergency = _ui.value.drivingActive)
         stopLoops()
+        _ui.update {
+            it.copy(
+                pinningLandmarkId = null,
+                pendingConfirmStartRoute = null,
+                pendingDeleteRoute = null,
+            )
+        }
     }
 
     fun openServerDialog() {
@@ -105,6 +133,8 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
         val normalized = prefs.setServerUrl(rawUrl)
         logsBootstrapped.set(false)
         lastKnownMapRevision = -1L
+        lastKnownJournalEpoch = null
+        capabilitiesLoadedForUrl = null
         _ui.update {
             it.copy(
                 serverUrl = normalized,
@@ -117,6 +147,15 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
                 cameraFrame = null,
                 map = null,
                 mapBitmap = null,
+                journal = null,
+                journalUnsupported = false,
+                journalRefreshFailed = false,
+                lastKnownActiveRoute = null,
+                journalError = null,
+                routeDraft = RouteDraftState(),
+                pinningLandmarkId = null,
+                pendingConfirmStartRoute = null,
+                pendingDeleteRoute = null,
             )
         }
         stopLoops()
@@ -135,16 +174,13 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
         stopLoops()
         connectWebSocket(url)
 
-        viewModelScope.launch {
-            api.fetchCapabilities(url).onSuccess { caps ->
-                _ui.update { it.copy(capabilities = caps) }
-            }
-        }
+        fetchCapabilitiesFor(url)
 
         statusJob = viewModelScope.launch {
             while (isActive && foreground) {
                 val res = api.fetchStatus(url)
                 res.onSuccess { st ->
+                    if (_ui.value.serverUrl != url) return@onSuccess
                     val firstLoad = logsBootstrapped.compareAndSet(false, true)
                     val revChanged = st.mapRevision > 0 && st.mapRevision != lastKnownMapRevision
                     if (revChanged) lastKnownMapRevision = st.mapRevision
@@ -162,10 +198,14 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
                             logs = nextLogs,
                         )
                     }
+                    if (capabilitiesLoadedForUrl != url) {
+                        fetchCapabilitiesFor(url)
+                    }
                     if (revChanged) {
                         refreshMapOnce(url)
                     }
                 }.onFailure { err ->
+                    if (_ui.value.serverUrl != url) return@onFailure
                     _ui.update {
                         it.copy(
                             serverReachable = false,
@@ -198,16 +238,34 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
                 delay(1500)
             }
         }
+
+        if (mapRoutesVisible && _ui.value.capabilities.features.mapRoutes) {
+            startJournalLoop(url)
+        }
+    }
+
+    private fun startJournalLoop(url: String) {
+        journalJob?.cancel()
+        journalJob = viewModelScope.launch {
+            while (isActive && foreground && mapRoutesVisible) {
+                if (_ui.value.capabilities.features.mapRoutes && !_ui.value.journalUnsupported) {
+                    refreshJournalOnce(url, _ui.value.journalWindow)
+                }
+                delay(4000)
+            }
+        }
     }
 
     private fun stopLoops() {
         statusJob?.cancel()
         camJob?.cancel()
         mapJob?.cancel()
+        journalJob?.cancel()
         wsReconnectJob?.cancel()
         statusJob = null
         camJob = null
         mapJob = null
+        journalJob = null
         wsReconnectJob = null
         cockpitWs?.close(1000, "paused")
         cockpitWs = null
@@ -264,7 +322,12 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
             }
             "map_updated" -> {
                 ev.revision?.let { lastKnownMapRevision = it }
-                viewModelScope.launch { refreshMapOnce(url) }
+                viewModelScope.launch {
+                    refreshMapOnce(url)
+                    if (mapRoutesVisible && _ui.value.capabilities.features.mapRoutes) {
+                        refreshJournalOnce(url, _ui.value.journalWindow)
+                    }
+                }
             }
             "schedule" -> {
                 _ui.update { cur ->
@@ -281,8 +344,15 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
 
     private suspend fun refreshMapOnce(url: String) {
         api.fetchMap(url).onSuccess { summary ->
+            if (_ui.value.serverUrl != url) return@onSuccess
             val bmp = withContext(Dispatchers.Default) { buildOccupancyBitmap(summary) }
             _ui.update { it.copy(map = summary, mapBitmap = bmp) }
+            if (mapRoutesVisible &&
+                _ui.value.capabilities.features.mapRoutes &&
+                MapRoutesLogic.isMapJournalEpochMismatch(summary, _ui.value.journal)
+            ) {
+                refreshJournalOnce(url, _ui.value.journalWindow)
+            }
         }
     }
 
@@ -531,10 +601,22 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
         val url = _ui.value.serverUrl.ifBlank { return }
         viewModelScope.launch {
             api.resetMap(url, scope).onSuccess {
+                if (_ui.value.serverUrl != url) return@onSuccess
                 if (scope == "full") {
-                    _ui.update { it.copy(lastGotoTargetMm = null) }
+                    _ui.update {
+                        it.copy(
+                            lastGotoTargetMm = null,
+                            routeDraft = RouteDraftState(returnHome = it.routeDraft.returnHome),
+                            pinningLandmarkId = null,
+                            pendingConfirmStartRoute = null,
+                            pendingDeleteRoute = null,
+                        )
+                    }
                 }
                 refreshMapOnce(url)
+                if (mapRoutesVisible && _ui.value.capabilities.features.mapRoutes) {
+                    refreshJournalOnce(url, _ui.value.journalWindow)
+                }
                 val msg = if (scope == "dock_templates") {
                     "Cleared dock templates (will re-learn)"
                 } else {
@@ -592,6 +674,566 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
 
     fun clearToast() {
         _ui.update { it.copy(statusToast = null) }
+    }
+
+    // --- Map & Routes Page ---
+
+    fun setMapRoutesVisible(visible: Boolean) {
+        if (mapRoutesVisible == visible) return
+        mapRoutesVisible = visible
+        val url = _ui.value.serverUrl
+        if (visible && foreground && url.isNotBlank() && _ui.value.capabilities.features.mapRoutes) {
+            startJournalLoop(url)
+        } else if (!visible) {
+            journalJob?.cancel()
+            journalJob = null
+            _ui.update {
+                it.copy(
+                    pinningLandmarkId = null,
+                    pendingConfirmStartRoute = null,
+                    pendingDeleteRoute = null,
+                )
+            }
+        }
+    }
+
+    fun setJournalWindow(window: String) {
+        if (window !in listOf("24h", "7d", "all")) return
+        _ui.update { it.copy(journalWindow = window) }
+        val url = _ui.value.serverUrl.ifBlank { return }
+        if (_ui.value.capabilities.features.mapRoutes && !_ui.value.journalUnsupported) {
+            viewModelScope.launch { refreshJournalOnce(url, window) }
+        }
+    }
+
+    fun refreshJournalNow() {
+        val url = _ui.value.serverUrl.ifBlank { return }
+        viewModelScope.launch {
+            refreshMapOnce(url)
+            if (_ui.value.capabilities.features.mapRoutes) {
+                refreshJournalOnce(url, _ui.value.journalWindow)
+            }
+        }
+    }
+
+    fun dismissJournalError() {
+        _ui.update { it.copy(journalError = null) }
+    }
+
+    fun addRoutePoint(xMm: Float, yMm: Float) {
+        if (MapRoutesLogic.isMapJournalEpochMismatch(_ui.value.map, _ui.value.journal)) {
+            _ui.update {
+                it.copy(journalError = "Map and journal epochs differ — syncing before adding waypoints")
+            }
+            refreshJournalNow()
+            return
+        }
+        if (_ui.value.routeDraft.points.size >= MapRoutesLogic.MAX_ROUTE_POINTS) {
+            showToast("Max ${MapRoutesLogic.MAX_ROUTE_POINTS} waypoints reached")
+            return
+        }
+        _ui.update {
+            it.copy(
+                routeDraft = it.routeDraft.addPoint(xMm, yMm),
+                pendingConfirmStartRoute = null,
+                journalError = null,
+            )
+        }
+    }
+
+    fun undoRoutePoint() {
+        _ui.update {
+            it.copy(
+                routeDraft = it.routeDraft.undoLastPoint(),
+                pendingConfirmStartRoute = null,
+            )
+        }
+    }
+
+    fun clearRouteDraft() {
+        _ui.update {
+            it.copy(
+                routeDraft = it.routeDraft.clearAll(),
+                pendingConfirmStartRoute = null,
+                journalError = null,
+            )
+        }
+    }
+
+    fun setRouteName(name: String) {
+        _ui.update {
+            it.copy(
+                routeDraft = it.routeDraft.withName(name),
+                pendingConfirmStartRoute = null,
+            )
+        }
+    }
+
+    fun setRouteReturnHome(returnHome: Boolean) {
+        _ui.update {
+            it.copy(
+                routeDraft = it.routeDraft.withReturnHome(returnHome),
+                pendingConfirmStartRoute = null,
+            )
+        }
+    }
+
+    /**
+     * Loads a saved route onto the map and triggers a read-only preview so the planned path is
+     * visible before the user can confirm running it.
+     */
+    fun loadSavedRoute(route: SavedRoute) {
+        _ui.update {
+            it.copy(
+                routeDraft = it.routeDraft.loadSaved(route),
+                pendingConfirmStartRoute = null,
+                journalError = null,
+            )
+        }
+        showToast("Loaded '${route.name}' (rev ${route.revision}) — previewing...")
+        previewRouteDraft()
+    }
+
+    fun previewRouteDraft() {
+        val url = _ui.value.serverUrl.ifBlank { return }
+        val draft = _ui.value.routeDraft
+        if (!draft.canPreview) {
+            _ui.update { it.copy(journalError = "Tap 1–${MapRoutesLogic.MAX_ROUTE_POINTS} points on the map first") }
+            return
+        }
+        val epoch = currentJournalEpoch()
+        val expectedId = draft.editingRouteId
+        val expectedRev = draft.editingRouteRevision
+        val expectedPts = draft.points
+        val expectedReturnHome = draft.returnHome
+        _ui.update { it.copy(routeMutationInFlight = true, journalError = null) }
+        viewModelScope.launch {
+            api.previewRoute(
+                baseUrl = url,
+                epoch = epoch,
+                points = expectedPts,
+                returnHome = expectedReturnHome,
+                name = draft.name,
+            ).onSuccess { resp ->
+                if (_ui.value.serverUrl != url) return@onSuccess
+                val curDraft = _ui.value.routeDraft
+                val stillMatches = curDraft.editingRouteId == expectedId &&
+                    curDraft.editingRouteRevision == expectedRev &&
+                    curDraft.points == expectedPts &&
+                    curDraft.returnHome == expectedReturnHome &&
+                    currentJournalEpoch() == epoch
+                if (resp.ok && stillMatches) {
+                    _ui.update {
+                        it.copy(
+                            routeMutationInFlight = false,
+                            routeDraft = it.routeDraft.withPreview(resp.path, resp.lengthMm),
+                        )
+                    }
+                    showToast("Preview ready (${MapRoutesLogic.formatDistance(resp.lengthMm)})")
+                } else if (!resp.ok) {
+                    _ui.update {
+                        it.copy(
+                            routeMutationInFlight = false,
+                            journalError = resp.error ?: "Preview failed",
+                        )
+                    }
+                } else {
+                    _ui.update { it.copy(routeMutationInFlight = false) }
+                }
+            }.onFailure { err ->
+                if (_ui.value.serverUrl != url) return@onFailure
+                _ui.update {
+                    it.copy(
+                        routeMutationInFlight = false,
+                        journalError = err.message ?: "Preview request failed",
+                    )
+                }
+            }
+        }
+    }
+
+    fun saveRouteDraft() {
+        val url = _ui.value.serverUrl.ifBlank { return }
+        val draft = _ui.value.routeDraft
+        val trimmedName = draft.name.trim()
+        if (trimmedName.isEmpty()) {
+            _ui.update { it.copy(journalError = "Enter a route name before saving") }
+            return
+        }
+        if (draft.points.isEmpty() || draft.points.size > MapRoutesLogic.MAX_ROUTE_POINTS) {
+            _ui.update { it.copy(journalError = "Route requires 1–${MapRoutesLogic.MAX_ROUTE_POINTS} points") }
+            return
+        }
+        val updatingId = draft.editingRouteId
+        val updatingRev = if (updatingId != null) draft.editingRouteRevision else null
+        if (updatingId != null && updatingRev == null) {
+            _ui.update { it.copy(journalError = "Missing saved route revision; reload route before updating") }
+            return
+        }
+        val epoch = currentJournalEpoch()
+        _ui.update { it.copy(routeMutationInFlight = true, journalError = null) }
+        viewModelScope.launch {
+            api.saveRoute(
+                baseUrl = url,
+                epoch = epoch,
+                name = trimmedName,
+                points = draft.points,
+                returnHome = draft.returnHome,
+                id = updatingId,
+                revision = updatingRev,
+            ).onSuccess { resp ->
+                if (_ui.value.serverUrl != url) return@onSuccess
+                if (resp.ok && resp.route != null) {
+                    val savedRoute = resp.route
+                    _ui.update {
+                        it.copy(
+                            routeMutationInFlight = false,
+                            routeDraft = it.routeDraft.onSaved(savedRoute),
+                            pendingConfirmStartRoute = null,
+                        )
+                    }
+                    refreshJournalOnce(url, _ui.value.journalWindow)
+                    showToast("Saved '${savedRoute.name}' (rev ${savedRoute.revision})")
+                    if (!_ui.value.routeDraft.hasVisiblePreviewFor(savedRoute)) {
+                        previewRouteDraft()
+                    }
+                } else {
+                    _ui.update {
+                        it.copy(
+                            routeMutationInFlight = false,
+                            journalError = resp.error ?: "Save failed",
+                        )
+                    }
+                }
+            }.onFailure { err ->
+                if (_ui.value.serverUrl != url) return@onFailure
+                _ui.update {
+                    it.copy(
+                        routeMutationInFlight = false,
+                        journalError = err.message ?: "Save request failed",
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * Opens explicit confirmation ONLY when the exact saved route (id + revision) is loaded cleanly
+     * and visibly previewed on the map. Otherwise loads & previews it first (never auto-starts).
+     */
+    fun requestConfirmStartRoute(route: SavedRoute) {
+        val blocker = MapRoutesLogic.computeBlockedReason(
+            serverReachable = _ui.value.serverReachable,
+            status = _ui.value.status,
+            journal = _ui.value.journal,
+            map = _ui.value.map,
+        )
+        if (blocker != null) {
+            _ui.update { it.copy(journalError = blocker) }
+            return
+        }
+        if (!_ui.value.routeDraft.hasVisiblePreviewFor(route)) {
+            loadSavedRoute(route)
+            _ui.update {
+                it.copy(
+                    journalError = "Previewing '${route.name}' (rev ${route.revision}) on map — review the path, then tap Run to confirm.",
+                )
+            }
+            return
+        }
+        _ui.update { it.copy(pendingConfirmStartRoute = route, journalError = null) }
+    }
+
+    fun dismissConfirmStartRoute() {
+        _ui.update { it.copy(pendingConfirmStartRoute = null) }
+    }
+
+    /**
+     * Starts an explicitly user-confirmed SAVED route with its displayed revision. Never auto-starts.
+     */
+    fun confirmStartPendingRoute() {
+        val route = _ui.value.pendingConfirmStartRoute ?: return
+        _ui.update { it.copy(pendingConfirmStartRoute = null) }
+        startConfirmedSavedRoute(route)
+    }
+
+    fun startConfirmedSavedRoute(route: SavedRoute) {
+        val url = _ui.value.serverUrl.ifBlank { return }
+        val blocker = MapRoutesLogic.computeBlockedReason(
+            serverReachable = _ui.value.serverReachable,
+            status = _ui.value.status,
+            journal = _ui.value.journal,
+            map = _ui.value.map,
+        )
+        if (blocker != null) {
+            _ui.update { it.copy(journalError = blocker) }
+            return
+        }
+        if (!_ui.value.routeDraft.hasVisiblePreviewFor(route)) {
+            _ui.update { it.copy(journalError = "Route path must be loaded and previewed before starting") }
+            return
+        }
+        val epoch = currentJournalEpoch()
+        _ui.update { it.copy(routeMutationInFlight = true, journalError = null) }
+        viewModelScope.launch {
+            api.startSavedRoute(
+                baseUrl = url,
+                epoch = epoch,
+                id = route.id,
+                revision = route.revision,
+                confirm = true,
+            ).onSuccess { resp ->
+                if (_ui.value.serverUrl != url) return@onSuccess
+                _ui.update { it.copy(routeMutationInFlight = false) }
+                if (resp.ok) {
+                    _ui.update {
+                        it.copy(
+                            lastKnownActiveRoute = ActiveRouteStatus(
+                                id = route.id,
+                                name = route.name,
+                                index = 0,
+                                total = route.points.size,
+                                phase = "starting",
+                            ),
+                        )
+                    }
+                    refreshJournalOnce(url, _ui.value.journalWindow)
+                    showToast("Started route '${route.name}' (rev ${route.revision})")
+                } else {
+                    _ui.update { it.copy(journalError = resp.error ?: "Route start rejected") }
+                }
+            }.onFailure { err ->
+                if (_ui.value.serverUrl != url) return@onFailure
+                _ui.update {
+                    it.copy(
+                        routeMutationInFlight = false,
+                        journalError = err.message ?: "Failed to start route",
+                    )
+                }
+            }
+        }
+    }
+
+    fun stopActiveRoute() {
+        val url = _ui.value.serverUrl.ifBlank { return }
+        _ui.update { it.copy(routeMutationInFlight = true, journalError = null) }
+        viewModelScope.launch {
+            api.stopRoute(url).onSuccess { resp ->
+                if (_ui.value.serverUrl != url) return@onSuccess
+                _ui.update { it.copy(routeMutationInFlight = false) }
+                if (resp.ok) {
+                    _ui.update { it.copy(lastKnownActiveRoute = null) }
+                    refreshJournalOnce(url, _ui.value.journalWindow)
+                    showToast("Stopped active route")
+                } else {
+                    _ui.update { it.copy(journalError = resp.error ?: "Failed to stop route") }
+                }
+            }.onFailure { err ->
+                if (_ui.value.serverUrl != url) return@onFailure
+                _ui.update {
+                    it.copy(
+                        routeMutationInFlight = false,
+                        journalError = err.message ?: "Stop route request failed",
+                    )
+                }
+            }
+        }
+    }
+
+    fun requestConfirmDeleteRoute(route: SavedRoute) {
+        _ui.update { it.copy(pendingDeleteRoute = route, journalError = null) }
+    }
+
+    fun dismissConfirmDeleteRoute() {
+        _ui.update { it.copy(pendingDeleteRoute = null) }
+    }
+
+    fun confirmDeletePendingRoute() {
+        val route = _ui.value.pendingDeleteRoute ?: return
+        _ui.update { it.copy(pendingDeleteRoute = null) }
+        deleteSavedRoute(route)
+    }
+
+    fun deleteSavedRoute(route: SavedRoute) {
+        val url = _ui.value.serverUrl.ifBlank { return }
+        val epoch = currentJournalEpoch()
+        _ui.update { it.copy(routeMutationInFlight = true, journalError = null) }
+        viewModelScope.launch {
+            api.deleteRoute(url, epoch = epoch, id = route.id, revision = route.revision).onSuccess { resp ->
+                if (_ui.value.serverUrl != url) return@onSuccess
+                if (resp.ok) {
+                    _ui.update { cur ->
+                        val nextDraft = if (cur.routeDraft.editingRouteId == route.id) {
+                            RouteDraftState(returnHome = cur.routeDraft.returnHome)
+                        } else {
+                            cur.routeDraft
+                        }
+                        val nextConfirm = cur.pendingConfirmStartRoute?.takeIf { it.id != route.id }
+                        cur.copy(
+                            routeMutationInFlight = false,
+                            routeDraft = nextDraft,
+                            pendingConfirmStartRoute = nextConfirm,
+                        )
+                    }
+                    refreshJournalOnce(url, _ui.value.journalWindow)
+                    showToast("Deleted route '${route.name}'")
+                } else {
+                    _ui.update {
+                        it.copy(
+                            routeMutationInFlight = false,
+                            journalError = resp.error ?: "Delete failed",
+                        )
+                    }
+                }
+            }.onFailure { err ->
+                if (_ui.value.serverUrl != url) return@onFailure
+                _ui.update {
+                    it.copy(
+                        routeMutationInFlight = false,
+                        journalError = err.message ?: "Delete request failed",
+                    )
+                }
+            }
+        }
+    }
+
+    fun startPinLandmark(landmarkId: String) {
+        val lm = _ui.value.journal?.landmarks?.firstOrNull { it.id == landmarkId }
+        if (lm?.isDock == true) {
+            showToast("Dock is always pre-pinned")
+            return
+        }
+        _ui.update { it.copy(pinningLandmarkId = landmarkId, journalError = null) }
+    }
+
+    fun cancelPinLandmark() {
+        _ui.update { it.copy(pinningLandmarkId = null) }
+    }
+
+    fun pinLandmarkAt(xMm: Float, yMm: Float) {
+        val id = _ui.value.pinningLandmarkId ?: return
+        if (MapRoutesLogic.isMapJournalEpochMismatch(_ui.value.map, _ui.value.journal)) {
+            _ui.update {
+                it.copy(
+                    pinningLandmarkId = null,
+                    journalError = "Map and journal epochs differ — syncing before pinning landmark",
+                )
+            }
+            refreshJournalNow()
+            return
+        }
+        val url = _ui.value.serverUrl.ifBlank { return }
+        val epoch = currentJournalEpoch()
+        _ui.update { it.copy(pinningLandmarkId = null, routeMutationInFlight = true, journalError = null) }
+        viewModelScope.launch {
+            api.anchorLandmark(url, epoch = epoch, id = id, xMm = xMm, yMm = yMm).onSuccess { resp ->
+                if (_ui.value.serverUrl != url) return@onSuccess
+                _ui.update { it.copy(routeMutationInFlight = false) }
+                if (resp.ok) {
+                    refreshJournalOnce(url, _ui.value.journalWindow)
+                    showToast("Pinned landmark '$id'")
+                } else {
+                    _ui.update { it.copy(journalError = resp.error ?: "Failed to pin landmark") }
+                }
+            }.onFailure { err ->
+                if (_ui.value.serverUrl != url) return@onFailure
+                _ui.update {
+                    it.copy(
+                        routeMutationInFlight = false,
+                        journalError = err.message ?: "Anchor request failed",
+                    )
+                }
+            }
+        }
+    }
+
+    fun unpinLandmark(landmarkId: String) {
+        val lm = _ui.value.journal?.landmarks?.firstOrNull { it.id == landmarkId }
+        if (lm != null && !MapRoutesLogic.canUnpinLandmark(lm)) {
+            showToast("Dock is always pre-pinned and cannot be unpinned")
+            return
+        }
+        val url = _ui.value.serverUrl.ifBlank { return }
+        val epoch = currentJournalEpoch()
+        _ui.update { it.copy(routeMutationInFlight = true, journalError = null) }
+        viewModelScope.launch {
+            api.anchorLandmark(url, epoch = epoch, id = landmarkId, xMm = null, yMm = null).onSuccess { resp ->
+                if (_ui.value.serverUrl != url) return@onSuccess
+                _ui.update { it.copy(routeMutationInFlight = false) }
+                if (resp.ok) {
+                    refreshJournalOnce(url, _ui.value.journalWindow)
+                    showToast("Unpinned landmark '$landmarkId'")
+                } else {
+                    _ui.update { it.copy(journalError = resp.error ?: "Failed to unpin landmark") }
+                }
+            }.onFailure { err ->
+                if (_ui.value.serverUrl != url) return@onFailure
+                _ui.update {
+                    it.copy(
+                        routeMutationInFlight = false,
+                        journalError = err.message ?: "Unpin request failed",
+                    )
+                }
+            }
+        }
+    }
+
+    private fun fetchCapabilitiesFor(url: String) {
+        viewModelScope.launch {
+            api.fetchCapabilities(url).onSuccess { caps ->
+                if (_ui.value.serverUrl != url) return@onSuccess
+                capabilitiesLoadedForUrl = url
+                _ui.update {
+                    it.copy(
+                        capabilities = caps,
+                        journalUnsupported = !caps.features.mapRoutes,
+                    )
+                }
+                if (caps.features.mapRoutes && mapRoutesVisible && foreground && journalJob?.isActive != true) {
+                    startJournalLoop(url)
+                }
+            }
+        }
+    }
+
+    private fun currentJournalEpoch(): Int = _ui.value.journal?.epoch ?: 1
+
+    private suspend fun refreshJournalOnce(url: String, window: String) {
+        api.fetchJournal(url, window).onSuccess { resp ->
+            if (_ui.value.serverUrl != url) return@onSuccess
+            val prevEpoch = lastKnownJournalEpoch
+            lastKnownJournalEpoch = resp.epoch
+            _ui.update { cur ->
+                val reconciled = MapRoutesLogic.reconcileWithJournal(
+                    draft = cur.routeDraft,
+                    prevEpoch = prevEpoch,
+                    journal = resp,
+                    pendingConfirmStart = cur.pendingConfirmStartRoute,
+                    pendingDelete = cur.pendingDeleteRoute,
+                    pinningLandmarkId = cur.pinningLandmarkId,
+                )
+                cur.copy(
+                    journal = resp,
+                    journalUnsupported = false,
+                    journalRefreshFailed = false,
+                    lastKnownActiveRoute = resp.active,
+                    routeDraft = reconciled.draft,
+                    pendingConfirmStartRoute = reconciled.pendingConfirmStart,
+                    pendingDeleteRoute = reconciled.pendingDelete,
+                    pinningLandmarkId = reconciled.pinningLandmarkId,
+                    journalError = reconciled.staleNotice ?: cur.journalError,
+                )
+            }
+        }.onFailure { err ->
+            if (_ui.value.serverUrl != url) return@onFailure
+            val msg = err.message.orEmpty()
+            if (msg.contains("HTTP 404") || msg.contains("HTTP 405")) {
+                _ui.update { it.copy(journalUnsupported = true, journalRefreshFailed = false) }
+            } else {
+                // Preserve existing journal & lastKnownActiveRoute so STOP remains available on failure
+                _ui.update { it.copy(journalRefreshFailed = true) }
+            }
+        }
     }
 
     private fun showToast(msg: String) {

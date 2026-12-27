@@ -22,6 +22,8 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import io.github.esko997.vectorbrain.data.BatteryDisplayFormatter
+import io.github.esko997.vectorbrain.data.BatterySeverity
 import io.github.esko997.vectorbrain.protocol.BatteryStatus
 import io.github.esko997.vectorbrain.protocol.CapabilitiesResponse
 import io.github.esko997.vectorbrain.protocol.StatusResponse
@@ -175,33 +177,25 @@ private fun BatteryStatTile(
     fallbackVolts: Float,
     modifier: Modifier = Modifier,
 ) {
-    val etaLabel = when {
-        battery == null -> "--"
-        battery.onCharger -> if (battery.state == "full") "FULL" else "CHG"
-        else -> "~${battery.estRuntimeMins}m"
+    val display = BatteryDisplayFormatter.format(battery, fallbackVolts)
+    val accentColor = when (display.severity) {
+        BatterySeverity.Danger -> CockpitColors.Danger
+        BatterySeverity.Warn -> CockpitColors.Warn
+        BatterySeverity.Charging -> CockpitColors.Blue
+        BatterySeverity.Healthy -> CockpitColors.Accent
+        BatterySeverity.Muted -> CockpitColors.Muted
     }
-    val valueText = if (battery != null) {
-        "${battery.percent}% (${"%.2f".format(battery.volts)}V)"
-    } else {
-        "${"%.2f".format(fallbackVolts)} V"
+    val borderColor = when (display.severity) {
+        BatterySeverity.Danger -> CockpitColors.DangerBorder
+        BatterySeverity.Warn -> CockpitColors.Warn
+        else -> CockpitColors.BorderSubtle
     }
-    val barColor = when {
-        battery == null -> CockpitColors.Accent
-        battery.state == "critical" -> CockpitColors.Danger
-        battery.state == "low" -> CockpitColors.Warn
-        battery.onCharger -> CockpitColors.Blue
-        else -> CockpitColors.Accent
-    }
-    val fillFraction = ((battery?.percent ?: 0) / 100f).coerceIn(0f, 1f)
 
     Surface(
         modifier = modifier,
         shape = RoundedCornerShape(7.dp),
         color = CockpitColors.PanelInner,
-        border = BorderStroke(
-            1.dp,
-            if (battery?.state == "critical") CockpitColors.DangerBorder else CockpitColors.BorderSubtle,
-        ),
+        border = BorderStroke(1.dp, borderColor),
     ) {
         Column(modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)) {
             Row(
@@ -211,15 +205,15 @@ private fun BatteryStatTile(
             ) {
                 Text(text = "Battery", fontSize = 10.sp, color = CockpitColors.Muted)
                 Text(
-                    text = etaLabel,
+                    text = display.badgeText,
                     fontSize = 10.sp,
                     fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Medium,
-                    color = barColor,
+                    fontWeight = if (display.hasWarning) FontWeight.Bold else FontWeight.Medium,
+                    color = accentColor,
                 )
             }
             Text(
-                text = valueText,
+                text = display.valueText,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.SemiBold,
                 fontFamily = FontFamily.Monospace,
@@ -234,13 +228,13 @@ private fun BatteryStatTile(
                     .clip(RoundedCornerShape(3.dp))
                     .background(CockpitColors.BorderSubtle),
             ) {
-                if (fillFraction > 0f) {
+                if (display.fillFraction > 0f) {
                     Box(
                         modifier = Modifier
-                            .fillMaxWidth(fillFraction)
+                            .fillMaxWidth(display.fillFraction)
                             .height(6.dp)
                             .clip(RoundedCornerShape(3.dp))
-                            .background(barColor),
+                            .background(accentColor),
                     )
                 }
             }

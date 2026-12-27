@@ -1,11 +1,17 @@
 package io.github.esko997.vectorbrain
 
+import io.github.esko997.vectorbrain.protocol.BatteryStatus
 import io.github.esko997.vectorbrain.protocol.CapabilitiesResponse
 import io.github.esko997.vectorbrain.protocol.CockpitWsEvent
+import io.github.esko997.vectorbrain.protocol.JournalResponse
 import io.github.esko997.vectorbrain.protocol.MapSummary
+import io.github.esko997.vectorbrain.protocol.RoutePreviewResponse
+import io.github.esko997.vectorbrain.protocol.RouteSaveResponse
 import io.github.esko997.vectorbrain.protocol.StatusResponse
 import io.github.esko997.vectorbrain.protocol.VectorJson
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -47,6 +53,8 @@ class VectorModelsTest {
         assertEquals("charging", parsed.battery?.state)
         assertEquals(20, parsed.battery?.estRuntimeMins)
         assertTrue(parsed.battery?.onCharger == true)
+        assertNull(parsed.battery?.reading)
+        assertNull(parsed.battery?.warning)
         assertTrue(parsed.schedule.enabled)
         assertTrue(parsed.schedule.isPaused)
         assertEquals(5, parsed.schedule.completedRuns)
@@ -72,10 +80,14 @@ class VectorModelsTest {
             }
         """.trimIndent()
         val map = VectorJson.decodeFromString<MapSummary>(raw)
+        assertNull(map.epoch)
         assertEquals(1, map.keepoutLines.size)
         assertEquals("Stairs", map.keepoutLines[0].label)
         assertEquals(320f to -160f, map.activeFrontierPoint())
         assertEquals(4, map.cells.size)
+
+        val mapWithEpoch = VectorJson.decodeFromString<MapSummary>("""{"epoch":5,"width_cells":2,"height_cells":2,"cell_mm":40.0}""")
+        assertEquals(5, mapWithEpoch.epoch)
     }
 
     @Test
@@ -94,5 +106,110 @@ class VectorModelsTest {
         assertEquals("schedule", schedEv.type)
         assertEquals(60, schedEv.schedule?.intervalMins)
         assertEquals(3, schedEv.dockStats?.successes)
+    }
+
+    @Test
+    fun decodesBatteryReadingAndWarningVariants() {
+        val heldWarn = VectorJson.decodeFromString<BatteryStatus>(
+            """{"volts":4.07,"percent":null,"state":"low","est_runtime_mins":null,"on_charger":false,"return_volts":3.65,"reading":"held","warning":"low"}""",
+        )
+        assertEquals(4.07f, heldWarn.volts, 1e-3f)
+        assertNull(heldWarn.percent)
+        assertNull(heldWarn.estRuntimeMins)
+        assertEquals("held", heldWarn.reading)
+        assertEquals("low", heldWarn.warning)
+
+        val fullFloat = VectorJson.decodeFromString<BatteryStatus>(
+            """{"volts":3.56,"percent":100,"state":"full","on_charger":true,"reading":"full_float","warning":null}""",
+        )
+        assertEquals("full_float", fullFloat.reading)
+        assertNull(fullFloat.warning)
+
+        val chargerHot = VectorJson.decodeFromString<BatteryStatus>(
+            """{"volts":3.88,"on_charger":true,"reading":"external","warning":"charger_overheat"}""",
+        )
+        assertEquals("external", chargerHot.reading)
+        assertEquals("charger_overheat", chargerHot.warning)
+        assertNull(chargerHot.percent)
+        assertNull(chargerHot.estRuntimeMins)
+    }
+
+    @Test
+    fun decodesJournalRoutesAndCapabilitiesCompatibility() {
+        val legacyCaps = VectorJson.decodeFromString<CapabilitiesResponse>(
+            """{"api_version":1,"features":{"keepout_lines":true}}""",
+        )
+        assertFalse(legacyCaps.features.mapRoutes)
+
+        val newCaps = VectorJson.decodeFromString<CapabilitiesResponse>(
+            """{"api_version":1,"features":{"keepout_lines":true,"map_routes":true}}""",
+        )
+        assertTrue(newCaps.features.mapRoutes)
+
+        val journalJson = """
+            {
+              "version":1,"epoch":2,"window":"all","cell_mm":80,
+              "cells":[{"x_mm":40,"y_mm":40,"travel_mm":100,"visits":4,"stuck":1}],
+              "trail":[{"x_mm":100,"y_mm":50},{"x_mm":220,"y_mm":90,"break_before":true}],
+              "events":[{"at_ms":123,"x_mm":100,"y_mm":40,"kind":"stall","detail":"wheel slip"}],
+              "stats":{"travel_mm":1200,"stuck":1,"dock_attempts":4,"dock_successes":2,"since_ms":123},
+              "landmarks":[
+                {"id":"hall","label":"Hallway","at_s":26,"x":0.4,"y":0.2,"kind":"place","x_mm":null,"y_mm":null,"note":"Narrow turn","links":["dock"]},
+                {"id":"dock","label":"Dock","at_s":0,"x":0.1,"y":0.9,"kind":"dock","x_mm":0,"y_mm":0,"links":["hall"]},
+                {"id":"drop","label":"Steps","at_s":35,"x":0.8,"y":0.4,"kind":"hazard","note":"Watch stair lip","links":["hall"]}
+              ],
+              "routes":[
+                {"id":1,"revision":4,"name":"Window","points":[{"x_mm":300,"y_mm":100}],"return_home":true},
+                {"id":2,"name":"LegacyNoRev","points":[{"x_mm":100,"y_mm":50}],"return_home":false}
+              ],
+              "active":{"id":1,"name":"Window","index":0,"total":2,"phase":"following"},
+              "storage_error":"journal disk read-only",
+              "live":{"connected":true,"anchored":true,"age_ms":120,"quiet":false,"mode":"idle","on_charger":true,"blocked":"quiet_hours"}
+            }
+        """.trimIndent()
+        val journal = VectorJson.decodeFromString<JournalResponse>(journalJson)
+        assertEquals(2, journal.epoch)
+        assertEquals(80f, journal.cellMm, 1e-3f)
+        assertEquals(1, journal.cells.size)
+        assertEquals(4, journal.cells[0].visits)
+        assertEquals(2, journal.trail.size)
+        assertFalse(journal.trail[0].breakBefore)
+        assertTrue(journal.trail[1].breakBefore)
+        assertEquals(1, journal.events.size)
+        assertEquals("stall", journal.events[0].kind)
+        assertEquals(1200f, journal.stats.travelMm, 1e-3f)
+        assertEquals(3, journal.landmarks.size)
+        assertFalse(journal.landmarks[0].isMapped)
+        assertEquals("Narrow turn", journal.landmarks[0].note)
+        assertEquals(listOf("dock"), journal.landmarks[0].links)
+        assertTrue(journal.landmarks[1].isMapped)
+        assertTrue(journal.landmarks[1].isDock)
+        assertTrue(journal.landmarks[2].isHazard)
+        assertEquals("Watch stair lip", journal.landmarks[2].note)
+        assertEquals("journal disk read-only", journal.storageError)
+        assertTrue(journal.live?.connected == true)
+        assertTrue(journal.live?.anchored == true)
+        assertEquals(120L, journal.live?.ageMs)
+        assertEquals("quiet_hours", journal.live?.blocked)
+        assertEquals(2, journal.routes.size)
+        assertEquals("Window", journal.routes[0].name)
+        assertEquals(4, journal.routes[0].revision)
+        assertEquals(1, journal.routes[1].revision) // default revision = 1
+        assertEquals("following", journal.active?.phase)
+
+        val saveResp = VectorJson.decodeFromString<RouteSaveResponse>(
+            """{"ok":true,"route":{"id":3,"revision":2,"name":"Patrol","points":[{"x_mm":250,"y_mm":50}],"return_home":false}}""",
+        )
+        assertTrue(saveResp.ok)
+        assertEquals(3, saveResp.route?.id)
+        assertEquals(2, saveResp.route?.revision)
+        assertFalse(saveResp.route?.returnHome ?: true)
+
+        val prevResp = VectorJson.decodeFromString<RoutePreviewResponse>(
+            """{"ok":true,"path":[{"x_mm":0,"y_mm":0},{"x_mm":300,"y_mm":100}],"length_mm":1234}""",
+        )
+        assertTrue(prevResp.ok)
+        assertEquals(2, prevResp.path.size)
+        assertEquals(1234f, prevResp.lengthMm, 1e-3f)
     }
 }
