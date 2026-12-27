@@ -437,7 +437,10 @@ pub struct TrialResult {
     pub retries: u8,
     #[allow(dead_code)]
     pub cliff_trips: u32,
+    /// Legacy field counting collision ticks, not distinct stall events.
     pub stall_trips: u32,
+    /// Controller ticks receiving a Stall report from the selected model.
+    pub stall_report_ticks: u32,
     /// 100 ms simulation ticks in collision before visual handoff.
     pub homing_collision_ticks: u32,
     pub homing_ticks: u32,
@@ -1241,6 +1244,15 @@ fn command_ms(now: u64, substep: u64, deadline: u64) -> u64 {
 /// Run one full headless Return-Home -> Visual-Docking trial against the real `vector-brain`
 /// `SpatialMap`, `vision::analyze_rgb_gray`, `HomingController`, and `DockingController`.
 pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
+    run_trial(world, cfg, false)
+}
+
+/// Sensitivity check without the legacy periodic collision signal.
+pub fn run_wheel_trial(world: &World, cfg: &SimConfig) -> TrialResult {
+    run_trial(world, cfg, true)
+}
+
+fn run_trial(world: &World, cfg: &SimConfig, wheel_stalls: bool) -> TrialResult {
     let field = cfg.hardware.as_ref()
         .and_then(|h| h.ramp_model.as_ref())
         .and_then(|rp| rp.seat_model.as_ref())
@@ -1300,6 +1312,8 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
     let mut homing_collision_ticks = 0;
     let mut homing_ticks = 0;
     let mut stall_trips = 0u32;
+    let mut stall_report_ticks = 0;
+    let mut wheel_guard = crate::wheel_guard::WheelGuard::default();
     let mut max_retries = 0u8;
     let mut final_stage = "homing".to_string();
     let mut last_log = String::new();
@@ -1355,6 +1369,7 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
         // 1. Sub-step physics @ 50 Hz (5 x 20 ms per 100 ms brain tick)
         let mut last_yaw_dps = 0.0f32;
         let mut collided_this_tick = false;
+        let mut encoder_timeout = false;
         let mut cliff_this_tick = false;
         let mut wheels_moving_this_tick = false;
 
@@ -1386,6 +1401,16 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
                 ml = 0.0;
                 mr = 0.0;
                 cliff_this_tick = true;
+            }
+
+            if wheel_stalls && wheel_guard.stalled(
+                now_ms.saturating_sub(100) + substep * 20,
+                [ml, mr],
+                [enc_l.round() as i32, -(enc_r.round() as i32)],
+            ) {
+                ml = 0.;
+                mr = 0.;
+                encoder_timeout = true;
             }
 
             // Differential-drive motion with realistic tread static-friction deadband (~0.27 dual-wheel,
@@ -2373,7 +2398,9 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
             imu,
             safety_trip: if cliff_this_tick {
                 SafetyTrip::Cliff
-            } else if collided_this_tick && snagged_rail.is_none() && stall_trips % 6 == 0 {
+            } else if encoder_timeout
+                || (!wheel_stalls && collided_this_tick && snagged_rail.is_none() && stall_trips % 6 == 0)
+            {
                 SafetyTrip::Stall
             } else {
                 SafetyTrip::None
@@ -2391,6 +2418,7 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
             anchored = false;
         }
         map.integrate_telemetry(&telem, anchored);
+        stall_report_ticks += u32::from(telem.safety_trip == SafetyTrip::Stall);
         trips.observe(&mut map, &telem, now_ms, now_ms);
 
         let ctrl_head_pitch = if hw.is_some_and(|h| h.imu_follows_head_pitch) {
@@ -2520,6 +2548,7 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
                     retries: max_retries,
                     cliff_trips,
                     stall_trips,
+                    stall_report_ticks,
                     homing_collision_ticks,
                     homing_ticks,
                     final_stage: "docked".to_string(),
@@ -2705,6 +2734,7 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
                 retries: max_retries,
                 cliff_trips,
                 stall_trips,
+                stall_report_ticks,
                 homing_collision_ticks,
                 homing_ticks,
                 final_stage: "docked".to_string(),
@@ -2741,6 +2771,7 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
         retries: max_retries,
         cliff_trips,
         stall_trips,
+        stall_report_ticks,
         homing_collision_ticks,
         homing_ticks,
         final_stage,

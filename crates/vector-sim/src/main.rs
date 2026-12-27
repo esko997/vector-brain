@@ -10,6 +10,7 @@ mod sim;
 mod stream;
 mod table_return;
 mod train_cnn;
+mod wheel_guard;
 mod world;
 
 use render::{PairedTagRender, OBSOLETE_TAG_WORD};
@@ -1899,6 +1900,21 @@ fn main() {
         }
         eprintln!("Require printed ID 0 from first search");
     }
+    let wheel_stalls = args.iter().any(|s| s == "--wheel-stalls");
+    let locked = args.iter().any(|s| s == "--fixed-treads");
+    if locked {
+        assert!(wheel_stalls && suite.iter().all(|(_, c)| c.hardware.is_none()),
+            "--fixed-treads requires --wheel-stalls with a non-hardware suite");
+        for (_, cfg) in &mut suite {
+            cfg.tread_slip_on_collision = false;
+        }
+    }
+    let run = if wheel_stalls {
+        eprintln!("Use encoder-based stall sensing, fixed treads on collision = {locked}");
+        sim::run_wheel_trial as fn(&World, &SimConfig) -> TrialResult
+    } else {
+        run_homing_dock_trial
+    };
     let image_dir = args.iter().position(|a| a == "--trace-images").map(|i| {
         assert!(args.windows(2).any(|w| w[0] == "--trace-seed"),
             "--trace-images requires --trace-seed");
@@ -1917,7 +1933,7 @@ fn main() {
                     std::fs::create_dir(path).expect("create a new trace directory");
                     hw.image_dir = Some(path.clone());
                 }
-                let r = run_homing_dock_trial(&world, &cfg);
+                let r = run(&world, &cfg);
                 println!("RESULT: docked={} t={:.1}s stage={} pos=({:.0},{:.0}) yaw={:.0}deg retries={} stalls={}",
                     r.docked, r.sim_secs, r.final_stage, r.final_x_mm, r.final_y_mm, r.final_yaw_deg, r.retries, r.stall_trips);
                 if let Some(line) = format_hardware_diag(&r) {
@@ -1943,7 +1959,7 @@ fn main() {
                 if i >= suite.len() {
                     break;
                 }
-                let r = run_homing_dock_trial(&suite[i].0, &suite[i].1);
+                let r = run(&suite[i].0, &suite[i].1);
                 results_mu.lock().unwrap()[i] = Some(r);
             });
         }
@@ -1961,6 +1977,8 @@ fn main() {
             "schema": 1,
             "detector": if args.iter().any(|a| a == "--cnn") { "cnn" } else { "native" },
             "contact_dwell_ms": vector_brain::dock_evidence::DWELL_MS,
+            "wheel_stalls": wheel_stalls,
+            "fixed_treads": locked,
             "trials": results,
         });
         std::fs::write(&w[1], serde_json::to_vec_pretty(&report).unwrap()).expect("write trial report");
