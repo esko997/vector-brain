@@ -1900,6 +1900,46 @@ mod tests {
     }
 
     #[test]
+    fn pixel_centre_retry_requires_exact_id_and_the_current_distant_house() {
+        // Supply a measured house and deliberately omit the first code lookup.
+        // Exercise the retry in isolation, including its denoised decoder.
+        let sample = |code, x| {
+            let mut data = synthesize_tag_gray(400, 300, code, x, 85, 4, 0);
+            data[124 * 400..].fill(20);
+            for y in 0usize..38 {
+                for x in 0usize..38 {
+                    let outline = !(4..34).contains(&x) || !(4..34).contains(&y);
+                    let roof = (9..20).contains(&y) && x.abs_diff(19) <= y - 7;
+                    let posts = (18..27).contains(&y)
+                        && ((12..17).contains(&x) || (22..27).contains(&x));
+                    if outline || roof || posts {
+                        data[(131 + y) * 400 + 181 + x] = 195;
+                    }
+                }
+            }
+            let img = DynamicImage::ImageLuma8(image::GrayImage::from_raw(400, 300, data).unwrap());
+            let (_, gray) = downscale_rgb_gray(&img, 320, 240);
+            let house = crate::charger_outline::localize(&gray, 320, 240, 0.).expect("house");
+            (img, gray, house)
+        };
+        let zero = TAG36H11_CODES[0];
+        let (img, gray, house) = sample(zero, 184);
+        let t = resample::print(&img, &gray, 0., house).expect("valid distant pair");
+        assert_eq!((t.id, t.bit_errors, t.exposures, t.paired), (0, 0, 1, true));
+        let mut close = house;
+        close.forward_mm = 246.;
+        assert!(resample::print(&img, &gray, 0., close).is_none());
+        assert!(resample::print(&img, &vec![20; 320 * 240], 0., house).is_none());
+        let mut shifted = house;
+        shifted.corners_px[0].0 += 1.;
+        assert!(resample::print(&img, &gray, 0., shifted).is_none());
+        for (code, x) in [(TAG36H11_CODES[1], 184), (zero ^ 1, 184), (zero, 120)] {
+            let (img, gray, house) = sample(code, x);
+            assert!(resample::print(&img, &gray, 0., house).is_none());
+        }
+    }
+
+    #[test]
     fn detects_tag36h11_across_ids_and_all_four_rotations() {
         for tag_id in 0..16 {
             for rot in 0..4 {
