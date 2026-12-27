@@ -13,7 +13,7 @@ struct Candidate {
 }
 
 impl Candidate {
-    fn score(self, gray: &[u8], w: usize) -> Option<f32> {
+    fn metrics(self, gray: &[u8], w: usize) -> (f32, f32, bool, usize, usize) {
         let sample = |u: f32, v: f32| {
             let x = (self.x as f32 + self.width as f32 * u) as usize;
             let y = (self.y as f32 + self.height as f32 * v) as usize;
@@ -40,58 +40,120 @@ impl Candidate {
         let (d, ds) = stats(&dark);
         let contrast = e - d;
         let score = contrast / (es + ds + 5.0);
-        if contrast < 32.0 || score < 1.15 {
-            return None;
-        }
         let bright = |x, y| sample(x, y) > d + 0.43 * contrast;
-        if !bright(0.50, 0.32) && !bright(0.50, 0.37) {
-            return None;
-        }
-        for x in [0.365, 0.635] {
-            if [0.51, 0.58, 0.64].iter().filter(|&&y| bright(x, y)).count() < 2 {
-                return None;
-            }
-        }
-        Some(score)
+        let roof = bright(0.50, 0.32) || bright(0.50, 0.37);
+        let left_posts = [0.51, 0.58, 0.64]
+            .iter()
+            .filter(|&&y| bright(0.365, y))
+            .count();
+        let right_posts = [0.51, 0.58, 0.64]
+            .iter()
+            .filter(|&&y| bright(0.635, y))
+            .count();
+        (contrast, score, roof, left_posts, right_posts)
     }
+
+    fn score(self, gray: &[u8], w: usize) -> Option<f32> {
+        let (contrast, score, roof, left_posts, right_posts) = self.metrics(gray, w);
+        (contrast >= 32.0 && score >= 1.15 && roof && left_posts >= 2 && right_posts >= 2)
+            .then_some(score)
+    }
+
+    fn corroborates_raw(self, raw: &[u8], w: usize) -> bool {
+        let (contrast, _, roof, left_posts, right_posts) = self.metrics(raw, w);
+        contrast >= 28.0 && roof && left_posts >= 1 && right_posts >= 1
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pass {
+    Raw,
+    LocalClose,
+    DimDenoised,
+}
+
+fn median_3x3(gray: &[u8], w: usize, h: usize) -> Vec<u8> {
+    let mut out = vec![0u8; w * h];
+    for y in 0..h {
+        let ym = y.saturating_sub(1);
+        let yp = (y + 1).min(h - 1);
+        let rm = ym * w;
+        let r0 = y * w;
+        let rp = yp * w;
+        for x in 0..w {
+            let xm = x.saturating_sub(1);
+            let xp = (x + 1).min(w - 1);
+            let mut k = [
+                gray[rm + xm],
+                gray[rm + x],
+                gray[rm + xp],
+                gray[r0 + xm],
+                gray[r0 + x],
+                gray[r0 + xp],
+                gray[rp + xm],
+                gray[rp + x],
+                gray[rp + xp],
+            ];
+            k.select_nth_unstable(4);
+            out[r0 + x] = k[4];
+        }
+    }
+    out
 }
 
 pub(crate) fn localize(gray: &[u8], w: usize, h: usize, pitch: f32) -> Option<ChargerPose3D> {
     if w < 64 || h < 48 || gray.len() != w.checked_mul(h)? {
         return None;
     }
-    // Glare can wash out just one corner. Recover local contrast against
-    // a box twice the width of a close stroke, keeping edges in place.
-    detect(gray, w, h, pitch, false).or_else(|| {
-        let integral = crate::charger_cnn::build_integral(gray, w, h);
-        let mut local = Vec::with_capacity(gray.len());
-        let stride = w + 1;
-        for y in 0..h {
-            let y0 = y.saturating_sub(12);
-            let y1 = (y + 13).min(h);
-            for x in 0..w {
-                let x0 = x.saturating_sub(12);
-                let x1 = (x + 13).min(w);
-                let right = integral[y1 * stride + x1] - integral[y0 * stride + x1];
-                let left = integral[y1 * stride + x0] - integral[y0 * stride + x0];
-                let mean = ((right - left) as usize / ((x1 - x0) * (y1 - y0))) as i32;
-                let delta = gray[y * w + x] as i32 - mean;
-                local.push((128 + 3 * delta / 2).clamp(0, 255) as u8);
+    // 1. Primary raw outline pass.
+    // 2. Glare-recovery close-up local contrast pass.
+    // 3. Narrow dim-view 3x3 median fallback: suppresses 1px high-ISO sensor
+    //    speckle that shifts component bboxes or drops single-pixel post samples,
+    //    while corroborating contrast/structure on raw `gray` and fitting the
+    //    final 4-corner pose directly on unfiltered `gray` with tighter guards.
+    detect(gray, None, w, h, pitch, Pass::Raw)
+        .or_else(|| {
+            let integral = crate::charger_cnn::build_integral(gray, w, h);
+            let mut local = Vec::with_capacity(gray.len());
+            let stride = w + 1;
+            for y in 0..h {
+                let y0 = y.saturating_sub(12);
+                let y1 = (y + 13).min(h);
+                for x in 0..w {
+                    let x0 = x.saturating_sub(12);
+                    let x1 = (x + 13).min(w);
+                    let right = integral[y1 * stride + x1] - integral[y0 * stride + x1];
+                    let left = integral[y1 * stride + x0] - integral[y0 * stride + x0];
+                    let mean = ((right - left) as usize / ((x1 - x0) * (y1 - y0))) as i32;
+                    let delta = gray[y * w + x] as i32 - mean;
+                    local.push((128 + 3 * delta / 2).clamp(0, 255) as u8);
+                }
             }
-        }
-        detect(&local, w, h, pitch, true)
-    })
+            detect(&local, None, w, h, pitch, Pass::LocalClose)
+        })
+        .or_else(|| {
+            let denoised = median_3x3(gray, w, h);
+            detect(&denoised, Some(gray), w, h, pitch, Pass::DimDenoised)
+        })
 }
 
-fn detect(gray: &[u8], w: usize, h: usize, pitch: f32, corrected: bool) -> Option<ChargerPose3D> {
+fn detect(
+    gray: &[u8],
+    raw_corrob: Option<&[u8]>,
+    w: usize,
+    h: usize,
+    pitch: f32,
+    pass: Pass,
+) -> Option<ChargerPose3D> {
     let mut visited = vec![false; gray.len()];
     let mut pending = Vec::with_capacity(1000);
     let mut best: Option<Candidate> = None;
-    let levels: &[u8] = if corrected {
-        &[145, 160, 175, 190]
-    } else {
-        &[50, 70, 90, 110, 130, 150, 170, 190]
+    let levels: &[u8] = match pass {
+        Pass::Raw => &[50, 70, 90, 110, 130, 150, 170, 190],
+        Pass::LocalClose => &[145, 160, 175, 190],
+        Pass::DimDenoised => &[35, 45, 55, 65],
     };
+    let min_side = if pass == Pass::LocalClose { 42 } else { 22 };
     for &threshold in levels {
         visited.fill(false);
         for (index, &g) in gray.iter().enumerate() {
@@ -132,7 +194,7 @@ fn detect(gray: &[u8], w: usize, h: usize, pitch: f32, corrected: bool) -> Optio
             let height = y1 - y0 + 1;
             let size = width.max(height);
             let pad = size / 10 + 2;
-            if width.min(height) < (if corrected { 42 } else { 22 })
+            if width.min(height) < min_side
                 || size > 110
                 || x0 < pad
                 || y0 < pad
@@ -151,6 +213,9 @@ fn detect(gray: &[u8], w: usize, h: usize, pitch: f32, corrected: bool) -> Optio
                 score: 0.,
             };
             if let Some(score) = c.score(gray, w) {
+                if raw_corrob.is_some_and(|raw| !c.corroborates_raw(raw, w)) {
+                    continue;
+                }
                 if best.is_none_or(|b| b.score < score) {
                     c.score = score;
                     best = Some(c);
@@ -163,11 +228,27 @@ fn detect(gray: &[u8], w: usize, h: usize, pitch: f32, corrected: bool) -> Optio
     let s = (size + size / 4).min(w).min(h);
     let x = (c.x + c.width / 2).saturating_sub(s / 2).min(w - s);
     let y = (c.y + c.height / 2).saturating_sub(s / 2).min(h - s);
-    let pose = estimate_charger_pose_3d(gray, w, h, x, y, s, pitch)?;
+    let pose_src = raw_corrob.unwrap_or(gray);
+    let pose = estimate_charger_pose_3d(pose_src, w, h, x, y, s, pitch)?;
     let center_x = pose.corners_px.iter().map(|p| p.0).sum::<f32>() / 4.;
     let center_y = pose.corners_px.iter().map(|p| p.1).sum::<f32>() / 4.;
     let center_err =
         (center_x - (c.x + c.width / 2) as f32).hypot(center_y - (c.y + c.height / 2) as f32);
+    if pass == Pass::DimDenoised {
+        let quad_w = 0.5
+            * ((pose.corners_px[1].0 - pose.corners_px[0].0)
+                + (pose.corners_px[2].0 - pose.corners_px[3].0));
+        let quad_h = 0.5
+            * ((pose.corners_px[3].1 - pose.corners_px[0].1)
+                + (pose.corners_px[2].1 - pose.corners_px[1].1));
+        let size_match = (0.80..=1.20).contains(&(quad_w / c.width as f32))
+            && (0.80..=1.20).contains(&(quad_h / c.height as f32));
+        return (size_match
+            && center_err < 0.08 * size as f32
+            && pose.reproj_err_px <= 2.0
+            && (90.0..=360.0).contains(&pose.dist_mm))
+        .then_some(pose);
+    }
     (center_err < 0.10 * size as f32
         && pose.reproj_err_px <= 2.5
         && (90.0..=360.0).contains(&pose.dist_mm))
@@ -208,5 +289,118 @@ mod tests {
     fn clipped_components_and_bad_buffers_fail_closed() {
         assert!(localize(&[200; 100], 320, 240, 0.).is_none());
         assert!(localize(&vec![230; 320 * 240], 320, 240, 0.).is_none());
+    }
+
+    fn synth_dim_icon(
+        house: bool,
+        roof: bool,
+        left_post: bool,
+        right_post: bool,
+        solid: bool,
+        fg: u8,
+        bg: u8,
+    ) -> Vec<u8> {
+        let (w, h) = (320usize, 240usize);
+        let mut gray = vec![bg; w * h];
+        let (x0, y0, sz) = (143usize, 103usize, 34usize);
+        for y in 0..sz {
+            for x in 0..sz {
+                if solid || x < 3 || x >= sz - 3 || y < 3 || y >= sz - 3 {
+                    gray[(y0 + y) * w + x0 + x] = fg;
+                }
+            }
+        }
+        if house && !solid {
+            if left_post {
+                for y in 16..24 {
+                    for x in 11..14 {
+                        gray[(y0 + y) * w + x0 + x] = fg;
+                    }
+                }
+            }
+            if right_post {
+                for y in 16..24 {
+                    for x in 20..23 {
+                        gray[(y0 + y) * w + x0 + x] = fg;
+                    }
+                }
+            }
+            if roof {
+                for y in 9..17 {
+                    let span = (y - 9) + 2;
+                    let cx = sz / 2;
+                    for x in (cx - span)..=(cx + span) {
+                        gray[(y0 + y) * w + x0 + x] = fg;
+                    }
+                }
+            }
+        }
+        // Inject 2px bright noise spur off top border + isolated 1px hot specks & post dropouts
+        // so raw connected-component detection misses, exercising the narrow median fallback.
+        gray[(y0 - 1) * w + x0 + 4] = fg;
+        gray[(y0 - 2) * w + x0 + 4] = fg;
+        gray[(y0 + 17) * w + x0 + 21] = bg;
+        gray[(y0 + 19) * w + x0 + 21] = bg;
+        gray[(y0 + 6) * w + x0 + 17] = 140;
+        gray[(y0 + 27) * w + x0 + 17] = 140;
+        gray
+    }
+
+    #[test]
+    fn dim_speckled_icon_recovers_via_denoised_fallback() {
+        let (w, h) = (320, 240);
+        let gray = synth_dim_icon(true, true, true, true, false, 82, 24);
+        assert!(
+            detect(&gray, None, w, h, 0.0, Pass::Raw).is_none(),
+            "raw pass should miss speckled dim icon"
+        );
+        let pose = localize(&gray, w, h, 0.0).expect("denoised fallback recovers dim icon");
+        assert!(pose.reproj_err_px <= 2.0, "reproj_err={}", pose.reproj_err_px);
+        assert!(pose.tx_mm.abs() < 4.0, "tx={}", pose.tx_mm);
+        assert!(
+            (220.0..=290.0).contains(&pose.dist_mm),
+            "dist={}",
+            pose.dist_mm
+        );
+    }
+
+    #[test]
+    fn denoised_fallback_rejects_noisy_decoys_and_low_contrast() {
+        let (w, h) = (320, 240);
+        assert!(localize(&synth_dim_icon(false, false, false, false, false, 82, 24), w, h, 0.0).is_none());
+        assert!(localize(&synth_dim_icon(true, false, true, true, false, 82, 24), w, h, 0.0).is_none());
+        assert!(localize(&synth_dim_icon(true, true, false, true, false, 82, 24), w, h, 0.0).is_none());
+        assert!(localize(&synth_dim_icon(true, true, true, false, false, 82, 24), w, h, 0.0).is_none());
+        assert!(localize(&synth_dim_icon(false, false, false, false, true, 82, 24), w, h, 0.0).is_none());
+        assert!(localize(&synth_dim_icon(true, true, true, true, false, 50, 30), w, h, 0.0).is_none());
+
+        // Deterministic salt-and-pepper noise field must never trigger
+        let mut s = 0x5EED_1234_u64;
+        let mut noise = vec![0u8; w * h];
+        for px in &mut noise {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            *px = ((s >> 32) % 90) as u8;
+        }
+        assert!(localize(&noise, w, h, 0.0).is_none());
+    }
+
+    #[test]
+    fn median_3x3_removes_isolated_impulses_and_preserves_step_edge() {
+        let (w, h) = (16, 16);
+        let mut img = vec![24u8; w * h];
+        for y in 0..h {
+            for x in 8..w {
+                img[y * w + x] = 82;
+            }
+        }
+        img[4 * w + 3] = 220; // hot pixel in dark region
+        img[4 * w + 12] = 0;  // dead pixel in bright region
+        let med = median_3x3(&img, w, h);
+        assert_eq!(med[4 * w + 3], 24);
+        assert_eq!(med[4 * w + 12], 82);
+        assert_eq!(med[8 * w + 7], 24);
+        assert_eq!(med[8 * w + 8], 82);
     }
 }
