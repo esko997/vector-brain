@@ -267,7 +267,7 @@ async fn send_required(state: &Arc<BrainState>, cmd: BodyCommand) -> Result<(), 
     if !state.body_connected().await {
         return Err(format!("{}; command not sent", NO_BODY_MSG));
     }
-    if state.send_body_cmd(cmd).await {
+    if state.manual_command(cmd).await {
         Ok(())
     } else {
         Err("Command could not be queued for the Vector body".to_string())

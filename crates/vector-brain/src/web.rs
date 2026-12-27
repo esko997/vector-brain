@@ -1,5 +1,4 @@
 use crate::mcp;
-use crate::map::SpatialMap;
 use crate::state::{
     estimate_battery_status, now_ms, sanitize_body_command, AutonomyMode, BodyLink, BrainState,
     ControlQueue, FlashlightPolicy,
@@ -58,6 +57,7 @@ pub fn router(state: Arc<BrainState>) -> Router {
         .route("/api/schedule", get(api_get_schedule).post(api_set_schedule))
         .route("/api/apriltags.html", get(api_apriltags_html))
         .route("/mcp", post(api_mcp))
+        .merge(crate::journal::router())
         .with_state(state)
 }
 
@@ -139,6 +139,7 @@ pub fn capabilities_payload() -> Value {
             "dock_stats": true,
             "battery_gauge": true,
             "map_reset": true,
+            "map_routes": true,
             "ask": true,
             "say": true
         }
@@ -190,9 +191,9 @@ async fn api_map_reset(
     }
     // Full charger relocation reset: clear map/keyframes/hazards/barriers and anchor (0,0,0) here,
     // preserving cliff calibration and mapping schedule.
-    state.nav_waypoints.write().await.clear();
-    *state.map.write().await = SpatialMap::default();
-    state.save_map().await;
+    if let Err(error) = state.reset_map_and_journal().await {
+        return Json(json!({"ok":false,"error":error}));
+    }
     state
         .log(
             "map",
@@ -212,7 +213,7 @@ async fn api_command(
     Json(cmd): Json<BodyCommand>,
 ) -> Json<Value> {
     // Never forward raw client values: clamp to the ranges the body accepts
-    let ok = state.send_body_cmd(sanitize_body_command(cmd)).await;
+    let ok = state.manual_command(sanitize_body_command(cmd)).await;
     Json(json!({ "ok": ok }))
 }
 
@@ -569,6 +570,8 @@ async fn handle_body_socket(socket: WebSocket, state: Arc<BrainState>) {
         });
         state.robot.write().await.connected = true;
     }
+    state.reset_route_link().await;
+    state.map.write().await.reset_odometry_baseline();
     state.log("body", "Vector body WebSocket connected!").await;
 
     let writer_state = Arc::clone(&state);
@@ -616,6 +619,11 @@ async fn handle_body_socket(socket: WebSocket, state: Arc<BrainState>) {
                 break;
             }
         };
+        // Replaced sockets must never feed old poses, images or button
+        // events into a newer session.
+        if state.body_tx.read().await.as_ref().map(|l| l.generation) != Some(generation) {
+            break;
+        }
         match msg {
             Message::Binary(data) => {
                 if data.is_empty() {
@@ -670,6 +678,7 @@ async fn handle_body_socket(socket: WebSocket, state: Arc<BrainState>) {
         }
     };
     if was_current {
+        state.reset_route_link().await;
         state.log("body", "Vector body disconnected").await;
     } else {
         state
@@ -714,8 +723,22 @@ async fn handle_body_event(state: &Arc<BrainState>, ev: BodyEvent) {
                 .await;
         }
         BodyEvent::Telemetry(t) => {
-            state.map.write().await.update_from_telemetry(&t);
+            if t.button_pressed {
+                state.route_button(false).await;
+            }
+            let (epoch, pose) = {
+                let mut map = state.map.write().await;
+                map.update_from_telemetry(&t);
+                (map.epoch, map.pose)
+            };
+            state.journal.observe(epoch, pose, &t).await;
+            let unsafe_packet = t.safety_trip != vector_proto::SafetyTrip::None || t.button_pressed
+                || t.cliff_mask != 0 || t.cliff_gray_mask != 0 || crate::power::motion_inhibited(&t)
+                || crate::power::low_warning(&t);
             *state.telemetry.write().await = t;
+            if unsafe_packet {
+                state.stop_active_route("Safety sensor interrupted route").await;
+            }
         }
         BodyEvent::TouchTap { .. } => {
             let _ = state.touch_listen_tx.try_send(());
@@ -724,6 +747,9 @@ async fn handle_body_event(state: &Arc<BrainState>, ev: BodyEvent) {
             state
                 .log("body", format!("Back button pressed (long={})", long_press))
                 .await;
+            if state.route_button(true).await {
+                return;
+            }
             if !long_press {
                 let mode = *state.mode.read().await;
                 if mode == AutonomyMode::Idle {
@@ -753,6 +779,9 @@ async fn handle_body_event(state: &Arc<BrainState>, ev: BodyEvent) {
                 .await;
         }
         BodyEvent::SafetyEvent { trip, detail } => {
+            if trip != vector_proto::SafetyTrip::None {
+                state.stop_active_route("Safety event interrupted route").await;
+            }
             state
                 .log("safety", format!("Safety trip {:?}: {} ({})", trip, detail, now_ms()))
                 .await;

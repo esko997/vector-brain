@@ -22,6 +22,7 @@ pub enum AutonomyMode {
     ReturningHome,
     VisualDocking,
     Navigating,
+    FollowingRoute,
     Listening,
     Thinking,
     Speaking,
@@ -277,6 +278,7 @@ pub struct BrainState {
     pub dock_stats: RwLock<DockStats>,
     pub nav_waypoints: RwLock<VecDeque<(f32, f32)>>,
     pub map: RwLock<SpatialMap>,
+    pub(crate) journal: crate::journal::Journal,
     pub map_revision: AtomicU64,
     pub vision: RwLock<VisionOverlay>,
     pub logs: RwLock<VecDeque<LogEntry>>,
@@ -308,6 +310,7 @@ impl BrainState {
     ) -> Arc<Self> {
         let map_path = cfg.data_dir.join("spatial_map.json");
         let map = SpatialMap::load(&map_path);
+        let journal = crate::journal::Journal::open(&cfg.data_dir, map.epoch);
         let sched_path = cfg.data_dir.join("schedule.json");
         let schedule = MappingSchedule::load(&sched_path);
         let (cockpit_tx, _) = broadcast::channel(64);
@@ -323,6 +326,7 @@ impl BrainState {
             dock_stats: RwLock::new(DockStats::default()),
             nav_waypoints: RwLock::new(VecDeque::new()),
             map: RwLock::new(map),
+            journal,
             map_revision: AtomicU64::new(1),
             vision: RwLock::new(VisionOverlay::default()),
             logs: RwLock::new(VecDeque::with_capacity(120)),
@@ -445,6 +449,13 @@ impl BrainState {
     }
 
     pub async fn set_mode(&self, new_mode: AutonomyMode) {
+        self.journal.stop_count.fetch_add(1, Ordering::SeqCst);
+        let mut guard = self.journal.mission.lock().await;
+        self.cancel_route_locked(&mut guard, new_mode).await;
+        self.set_mode_locked(new_mode).await;
+    }
+
+    pub(crate) async fn set_mode_locked(&self, new_mode: AutonomyMode) {
         if !is_transient_mode(new_mode) {
             // An explicit autonomy mode supersedes whatever a conversational turn interrupted
             *self.resume_mode.write().await = None;
@@ -526,6 +537,11 @@ impl BrainState {
     /// Enter a conversational mode (Listening/Thinking), remembering the autonomy mode it
     /// interrupts so `restore_mode` can resume roam/navigation/docking afterwards.
     pub async fn enter_transient_mode(&self, transient: AutonomyMode) {
+        let mut guard = self.journal.mission.lock().await;
+        if guard.is_some() {
+            self.cancel_route_locked(&mut guard, transient).await;
+            self.set_mode_locked(AutonomyMode::Idle).await;
+        }
         let cur = *self.mode.read().await;
         if !is_transient_mode(cur) {
             *self.resume_mode.write().await = Some(cur);

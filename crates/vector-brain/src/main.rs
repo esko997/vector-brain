@@ -50,6 +50,7 @@ async fn main() -> Result<()> {
     // Spawn LAN voice (VAD + wake word + tap-to-talk) and autonomy (roam + docking + VLM + AprilTag + SIDE2) tasks
     tokio::spawn(voice::run_voice_loop(state.clone(), mic_rx, touch_rx));
     tokio::spawn(autonomy::run_autonomy_loop(state.clone()));
+    tokio::spawn(state.clone().run_journal());
 
     let app = web::router(state.clone());
     let listener = tokio::net::TcpListener::bind(&bind).await?;
@@ -94,7 +95,7 @@ async fn shutdown_signal(state: Arc<BrainState>) {
         tokio::time::sleep(Duration::from_millis(150)).await;
     })
     .await;
-    if tokio::time::timeout(Duration::from_millis(800), state.save_map())
+    if tokio::time::timeout(Duration::from_millis(800), async { tokio::join!(state.save_map(), state.flush_journal()); })
         .await
         .is_err()
     {

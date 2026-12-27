@@ -20,6 +20,10 @@ Keeps stock WireOS intact as a one-command fallback (`systemctl start anki-robot
 | **`crates/vector-sim`** | Simulation and spatial/navigation testing crate. |
 | **`android/`** | Native Kotlin + Jetpack Compose Android Cockpit client (adaptive dual-pane layout for foldables and compact 4-tab layout for phones) syncing live over `/api/*` and `/ws/cockpit`. |
 
+## Map and routes
+
+Open `/map` on the brain to inspect stored occupancy, edit routes, pin walkthrough landmarks and compare travel with stuck incidents. The [map and route guide](docs/map-routes.md) covers coordinate frames, safety checks, private storage, the API and the aggregate metrics endpoint.
+
 ## Quickstart
 
 ### 1. Build
