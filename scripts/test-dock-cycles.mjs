@@ -633,7 +633,7 @@ async function test() {
   if (cutoff) assert.deepEqual([...phases],['charging','high','settling','observed']);
   log('Passed',completed,'simulated cycle(s) with verified power.');
 }
-async function verifyTrace(){
+async function readTrace(){
   const first=await api('dock-trace');
   const {oldest,newest,start_ms}=first;
   assert.equal(first.version,1);
@@ -658,6 +658,9 @@ async function verifyTrace(){
     }
   }
   assert.equal(rows.length,newest);
+  return {version:1,start_ms,oldest,newest,rows};
+}
+function verifyTrace({rows}){
   const writes=rows.filter(r=>r.kind==='sent').map(r=>r.command);
   const motors=writes.filter(c=>c.left||c.right);
   assert.ok(motors.length>0);
@@ -710,14 +713,30 @@ async function verifyTrace(){
       }
     }
   }
-  if(traceFile){
-    writeFileSync(traceFile,JSON.stringify({version:1,start_ms,oldest,newest,rows}),{flag:'wx',mode:0o600});
-  }
   log('Compared',motors.length,'wheel commands,',samples.size,'packets and',decisions.length,'decisions');
 }
+function saveTrace(trace){
+  writeFileSync(traceFile,JSON.stringify(trace),{flag:'wx',mode:0o600});
+}
 try {
-  await test();
-  if(checkTrace)await verifyTrace();
+  try {
+    await test();
+  } catch(err) {
+    // A failure during the drive is the case we most need to inspect.
+    // A second failure exporting diagnostics must not hide the first.
+    if(traceFile){
+      try {
+        const trace=await readTrace();
+        if(trace)saveTrace(trace);
+      } catch(exportError){log('Trace export failed',exportError.message)}
+    }
+    throw err;
+  }
+  if(checkTrace){
+    const trace=await readTrace();
+    if(traceFile && trace)saveTrace(trace);
+    if(!block)verifyTrace(trace);
+  }
 } finally {
   clearInterval(tick);ws?.close();camera.stdin.end();
   for (const p of [camera,brain]) {

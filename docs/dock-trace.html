@@ -145,7 +145,7 @@ function analyze(g){
   longest=Math.max(longest,s.hold);
   for(const a of s.actions){
    if(a.marker && a.fresh)frames.add(a.frame);
-   if(a.failure){mark(i,clean(a.failure));seeking=null}
+   if(a.failure){mark(i,clean(a.failure)+(a.ramp_guard?' · '+clean(a.ramp_guard):''));seeking=null}
    else if(a.next!==status){
     status=a.next;
     if(a.next==='backing_in' && a.stage==='spinning_180'){
@@ -209,7 +209,7 @@ function display(i){
  const target=a?.aim;
  const aimNote=target?clean(target.source)+' · '+(target.rail_midpoint?'rail midpoint':'backplate')+' · '+unit(target.turn_remaining_rad*180/Math.PI,'°',2)+' remaining':'Only shown during the pivot and reverse.';
  el('details').replaceChildren(
-  item('Action',a?clean(a.failure||a.next):clean(s.mode||s.d.safety_trip),a?'Packet age '+fmt(age,0)+' ms · frame '+a.frame+(a.fresh?'':' · stale'):'No recent docking decision'),
+  item('Action',a?clean(a.failure||a.next):clean(s.mode||s.d.safety_trip),a?(a.ramp_guard?clean(a.ramp_guard)+' · ':'')+'Packet age '+fmt(age,0)+' ms · frame '+a.frame+(a.fresh?'':' · stale')+(a.visual_slip?' · optical slip warning':''):'No recent docking decision'),
   item('External power',unit(d.charger_volts,'V',3)+(powered(d)?' · on':' · unconfirmed'),(s.hold>0?seconds(s.hold)+' on power · ':'')+'flags '+(safe(d.battery_flags)?'0x'+d.battery_flags.toString(16):'—')+' · '+clean(d.safety_trip)),
   item('Observation',detail,'Camera luma '+fmt(d.cam_luma)+' · '+clean(d.flashlight)),
   item('Target relative to Vector',target?fmt(target.forward_mm)+' mm forward · '+fmt(target.left_mm)+' mm left':'Unavailable',aimNote),

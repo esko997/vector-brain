@@ -174,24 +174,41 @@ impl Crossing {
         if t.charger_volts >= 0.6 && !t.on_charger {
             return reject("ramp_partial_contact");
         }
-        if !healthy(t)
-            || slip
-            || !heading.is_finite()
-            || heading.abs() >= 0.14
-            || normalize_angle(heading - self.heading).abs() >= 0.128
-            || dt > 1500
-            || now.saturating_sub(self.start) > 16_000
-            || depth > self.budget
-            || l.min(r) < -1.
-            || (l - r).abs() > 6.5
-            || !(-0.55..0.55).contains(&y)
-            // Keep braking through the upper-lip oscillation. Sustained
-            // tilt terminates the attempt. While unsettled the independent
-            // 0.075 g motion gate below still forbids all power.
-            || (dt >= 700 && y.abs() >= 0.13)
-            || t.cliffs.iter().any(|&v| v < 75)
-        {
-            return reject("ramp_limit");
+        // Preserve the public stop reason. Record the first matching gate
+        // separately, even if the last motor pulse is still settling.
+        let guard = if !healthy(t) {
+            Some("body")
+        } else if !heading.is_finite() || heading.abs() >= 0.14 {
+            Some("heading")
+        } else if normalize_angle(heading - self.heading).abs() >= 0.128 {
+            Some("deflection")
+        } else if dt > 1500 {
+            Some("settle_timeout")
+        } else if now.saturating_sub(self.start) > 16_000 {
+            Some("crossing_timeout")
+        } else if depth > self.budget {
+            Some("depth")
+        } else if l.min(r) < -1. {
+            Some("direction")
+        } else if (l - r).abs() > 6.5 {
+            Some("asymmetry")
+        } else if !(-0.55..0.55).contains(&y) || (dt >= 700 && y.abs() >= 0.13) {
+            // Keep braking through the upper-lip oscillation. While
+            // unsettled the independent 0.075 g motion gate still applies.
+            Some("tilt")
+        } else if t.cliffs.iter().any(|&v| v < 75) {
+            Some("floor")
+        } else if slip {
+            Some("visual_slip")
+        } else {
+            None
+        };
+        if let Some(guard) = guard {
+            return NavAction {
+                ramp_guard: Some(guard),
+                log: Some(("dock", format!("Dock stopped (ramp_limit, {guard})"))),
+                ..reject("ramp_limit")
+            };
         }
         if t.timestamp_ms < self.last.1 || t.timestamp_ms - self.last.1 > 350 {
             return reject("ramp_stale");
@@ -276,7 +293,24 @@ impl Crossing {
 mod tests {
     use super::*;
     #[test]
-    fn a_split_rear_transition_must_follow_a_known_stripe_and_end_in_a_dark_bay() {
+    fn limits_always_brake_and_report_which_guard_fired() {
+        let (crossing, t) = entry();
+        for (time, heading, slip, guard) in [
+            (410, 0., true, "visual_slip"),
+            (430, f32::NAN, false, "heading"),
+            (445, -0.14, true, "heading"),
+            (470, 0.131, false, "deflection"),
+            (2050, 0., false, "settle_timeout"),
+        ] {
+            let mut c = crossing;
+            let act = c.step(time, &t, heading, slip);
+            assert!(act.stop_motors && act.motors.is_none() && act.dock_snag);
+            assert_eq!(act.dock_failed_reason, Some("ramp_limit"));
+            assert_eq!(act.ramp_guard, Some(guard));
+        }
+    }
+
+    fn entry() -> (Crossing, TelemetryFrame) {
         let mut entry = Entry::default();
         let mut t = TelemetryFrame {
             seq: 1,
@@ -293,7 +327,12 @@ mod tests {
         t.encoders[0].pos = 80;
         t.encoders[1].pos = -80;
         t.cliffs = [690, 820, 121, 127];
-        let mut c = entry.observe(400, &t, origin, 172., 0.).unwrap();
+        (entry.observe(400, &t, origin, 172., 0.).unwrap(), t)
+    }
+
+    #[test]
+    fn a_split_rear_transition_must_follow_a_known_stripe_and_end_in_a_dark_bay() {
+        let (mut c, t) = entry();
         let split = [714, 824, 406, 228];
         assert_eq!(c.footprint(split, 31.), None);
         assert_eq!(c.footprint([704, 852, 420, 143], 25.), Some(Band::Stripe));

@@ -66,6 +66,8 @@ pub struct NavAction {
     pub dock_started: bool,
     /// A reverse rail snag can invalidate the pose even with turning encoders.
     pub dock_snag: bool,
+    /// First limit hit on the ramp, separate from the stable terminal reason.
+    pub ramp_guard: Option<&'static str>,
     /// A sustained speed change can mean slip. Record a loss of map
     /// confidence without inventing a physical obstacle or a stall.
     pub tread_slowdown: bool,

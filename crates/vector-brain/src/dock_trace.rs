@@ -59,6 +59,9 @@ enum Event {
         next: &'static str,
         stop: bool,
         snag: bool,
+        visual_slip: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        ramp_guard: Option<&'static str>,
         failure: Option<&'static str>,
     },
 }
@@ -195,6 +198,8 @@ impl Trace {
             next: action.dock_stage.unwrap_or(before.as_str()),
             stop: action.stop_motors,
             snag: action.dock_snag,
+            visual_slip: vis.visual_slip,
+            ramp_guard: action.ramp_guard,
             failure: action.dock_failed_reason,
         });
     }
@@ -327,6 +332,32 @@ mod tests {
     }
 
     #[test]
+    fn ramp_guard_and_camera_slip_are_separate_observations() {
+        let trace = Trace::default();
+        let action = NavAction {
+            ramp_guard: Some("heading"),
+            ..crate::nav_core::failed_stop("ramp_limit")
+        };
+        let vis = VisionOverlay {
+            visual_slip: true,
+            ..Default::default()
+        };
+        trace.decision(
+            1,
+            &TelemetryFrame::default(),
+            &vis,
+            true,
+            DockStage::BackingOntoDock,
+            &action,
+            None,
+        );
+        let row = &serde_json::to_value(trace.page(0, 1)).unwrap()["rows"][0];
+        assert_eq!(row["visual_slip"], true);
+        assert_eq!(row["ramp_guard"], "heading");
+        assert_eq!(row["failure"], "ramp_limit");
+    }
+
+    #[test]
     fn decisions_reference_an_exposure_and_sample_without_a_motor_write() {
         let trace = Trace::default();
         let t = TelemetryFrame {
@@ -348,6 +379,8 @@ mod tests {
         assert_eq!(row["fresh"], false);
         assert_eq!(row["stop"], true);
         assert_eq!(row["failure"], "dock_tag_not_found");
+        assert_eq!(row["visual_slip"], false);
+        assert!(row.get("ramp_guard").is_none());
         assert!(row.get("command").is_none());
     }
 }
