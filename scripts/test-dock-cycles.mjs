@@ -81,7 +81,42 @@ const t = {
 let stopping=false, brakeAt=0, cancelled=false;
 let pulse, pulseCount=0;
 const padX = field ? 5 : 26;
-let mode = 'idle', last, frame=0, now, cmd={}, until=0, nextFrame=0;
+// Integrate the *previous* setpoint right up to a command change. A 102 ms
+// pulse arriving 24 ms into a sample used to last up to 126 ms in the model.
+// At full voltage that error alone could trip the 10 mm per-tread guard.
+function driveIntegral(){
+  let command={}, at=0, end=0, left=0, right=0, head=0;
+  function advance(ms){
+    const dt=Math.max(0,Math.min(end,ms)-at)/1000;
+    left+=(command.left||0)*dt;
+    right+=(command.right||0)*dt;
+    head+=(command.head||0)*dt;
+    at=ms;
+  }
+  return {
+    set(ms,c){advance(ms); command=c; end=ms+(c.ttl_ms||0)},
+    take(ms){
+      advance(ms);
+      const result=[left,right,head];
+      left=right=head=0;
+      return result;
+    }
+  };
+}
+for(let phase=0;phase<25;phase++){
+  const motor=driveIntegral();
+  motor.set(phase,{left:-.47,right:-.46,ttl_ms:102});
+  let mm=0;
+  for(let ms=25;ms<=150;ms+=25)mm+=motor.take(ms)[0]*185*.973;
+  assert.ok(Math.abs(mm+.47*185*.973*.102)<1e-6);
+  motor.set(158,{left:1,head:1,ttl_ms:50});
+  motor.set(167,{left:-1,ttl_ms:50});
+  motor.set(171,{});
+  const [l,r,h]=motor.take(175);
+  assert.ok(Math.abs(l-.005)<1e-6 && r===0 && h===.009);
+}
+const motor=driveIntegral();
+let mode = 'idle', last, frame=0, now, nextFrame=0;
 let departures=0, onSince=started, launches=[], completed=0, chargeConfirmed=0;
 let x=0,y=0,yaw=0,pitch=-.082,omega=0, left=0,right=0, turnBack=false;
 const pos=()=>[x,y,yaw*180/Math.PI,pitch].map(a=>a.toFixed(2)).join(' ');
@@ -102,8 +137,8 @@ function command({data}) {
   const c=JSON.parse(b.subarray(1));
   if(c.type==='set_flashlight')t.flashlight=c.mode;
   if(c.type==='emergency_stop' || c.type==='set_motors'){
-    cmd=c;
-    until=Date.now()+(c.ttl_ms||0);
+    const issued=Date.now();
+    motor.set(issued,c);
     if(stopping && !brakeAt && c.type==='emergency_stop')brakeAt=Date.now();
     if(c.left||c.right) {
       if(brakeAt || cancelled)fail(Error('Motion after stop'));
@@ -113,7 +148,7 @@ function command({data}) {
       if(field && c.left<0 && c.right<0 && c.ttl_ms<=110 && x<95) {
         if(pulse)fail(Error('Overlapping tray pulses'));
         const [vl,vr]=x>58?[120,144]:x>28?[120,96]:[108,114];
-        pulse={start:Date.now(),dl:c.left*vl*c.ttl_ms/1000,dr:c.right*vr*c.ttl_ms/1000,part:0};
+        pulse={start:issued,dl:c.left*vl*c.ttl_ms/1000,dr:c.right*vr*c.ttl_ms/1000,part:0};
         pulseCount++;
       }
       if(t.on_charger && Date.now()-onSince < (departures ? 30000 : firstReadyMs)) {
@@ -127,12 +162,12 @@ function sample() {
   if(ws.readyState!==WebSocket.OPEN)return;
   now=Date.now();
   const dt=(now-last)/1000;
-  const active=Math.max(0,Math.min(until,now)-last)/1000;
   last=now;
   if(!dt)return;
   // 84 mm effective wheelbase, a small right lead, stationary head stops.
-  let dl=(cmd.left||0)*185*.973*active;
-  let dr=(cmd.right||0)*185*1.027*active;
+  const [l,r,h]=motor.take(now);
+  let dl=l*185*.973;
+  let dr=r*185*1.027;
   if (pulse) {
     const age=Math.max(0,now-pulse.start);
     const part=1-(1-Math.min(1,age/275))**2;
@@ -148,7 +183,7 @@ function sample() {
   yaw=Math.atan2(Math.sin(yaw+dyaw),Math.cos(yaw+dyaw));
   omega=dyaw/dt;
   const oldPitch=pitch;
-  pitch=Math.min(.68,Math.max(-.48,pitch+(cmd.head||0)*8.2*active));
+  pitch=Math.min(.68,Math.max(-.48,pitch+h*8.2));
   left+=dl;
   right+=dr;
   const ax=-Math.cos(pitch),az=Math.sin(pitch);
