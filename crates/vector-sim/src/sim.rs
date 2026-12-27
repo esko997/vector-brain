@@ -1,6 +1,9 @@
 //! Headless differential-drive physics + sensor simulation driving the real `vector-brain` code.
 
-use crate::render::{render_camera, render_camera_with_tray, SimpleRng, TrayStripeRender, SIM_H, SIM_W};
+use crate::render::{
+    render_camera, render_camera_with_options, PairedTagRender, SimpleRng, TrayStripeRender,
+    SIM_H, SIM_W,
+};
 use crate::world::{DockContact, RailSide, World, PROVISIONAL_NOMINAL_CLEARANCE_MM};
 use std::collections::VecDeque;
 use vector_brain::dock_evidence::{tray_pose, DWELL_MS};
@@ -105,6 +108,9 @@ pub struct HardwareProfile {
     /// Opt-in detailed ramp-transition IR, pitch, ToF, bump, and yaw-deflection model (`--ramp-alcove`).
     /// `None` for all legacy, `--direct-alcove`, `--hardware-alcove`, and `--stripe-alcove` suites.
     pub ramp_model: Option<RampProfile>,
+    /// Opt-in printed 48 mm `tag36h11` marker above the charger backplate (`--paired-alcove` /
+    /// `--suite paired` only). `None` for all prior suites.
+    pub paired_tag: Option<PairedTagRender>,
 }
 
 /// Opt-in ramp-transition sensor & dynamics profile for `--ramp-alcove` stress tests.
@@ -295,8 +301,25 @@ impl Default for HardwareProfile {
             head_speed_rad_s: 1.4,
             imu_follows_head_pitch: false,
             ramp_model: None,
+            paired_tag: None,
         }
     }
+}
+
+/// Per-seed paired-tag diagnostics emitted only when `HardwareProfile.paired_tag` is `Some(...)`
+/// (`--paired-alcove` / `--suite paired`).
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct PairedDiagnostics {
+    pub tag_id0_hits: u32,
+    pub paired_hits: u32,
+    pub unpaired_id0_hits: u32,
+    pub wrong_tag_id_hits: u32,
+    pub apriltag_lock_ticks: u32,
+    pub non_tag_blocked_by_requires_tag: u32,
+    pub paired_turn_used: bool,
+    pub stripe_turn_used: bool,
+    pub gated_ramp_entry_seen: bool,
+    pub max_tag_bit_errors: u32,
 }
 
 /// Per-seed diagnostics emitted only when `RampProfile.lip_model` is `Some(...)` (`--lip-alcove`).
@@ -363,6 +386,8 @@ pub struct HardwareDiagnostics {
     pub within_provisional_10mm: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lip_diag: Option<LipDiagnostics>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paired_diag: Option<PairedDiagnostics>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -1252,12 +1277,14 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
     let mut post_pulse_bounce_ticks: u8 = 0;
     let mut lip_rt = LipRuntime::default();
     let mut prev_enc_pos: Option<[i32; 4]> = None;
+    let mut saw_prior_bright_all4 = false;
     let mut hw_contact = HardwareContactTracker::default();
     let mut hw_diag = hw.map(|h| HardwareDiagnostics {
         label: h.label.to_string(),
         wheel_ratio_r_over_l: cfg.right_wheel_scale / cfg.left_wheel_scale.max(1e-4),
         wheelbase_mm: h.wheelbase_mm,
         provisional_clearance_mm: h.rail_clearance_mm,
+        paired_diag: h.paired_tag.map(|_| PairedDiagnostics::default()),
         ..Default::default()
     });
 
@@ -1642,10 +1669,11 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
                 enabled: true,
                 contrast_scale: h.tray_contrast_scale,
             });
+            let paired_render = hw.and_then(|h| h.paired_tag);
             let cam_x = true_x + lens_offset * true_yaw.cos();
             let cam_y = true_y + lens_offset * true_yaw.sin();
-            let (rgb, gray, luma) = if tray_render.is_some() {
-                render_camera_with_tray(
+            let (rgb, gray, luma) = if tray_render.is_some() || paired_render.is_some() {
+                render_camera_with_options(
                     world,
                     cam_x,
                     cam_y,
@@ -1656,6 +1684,7 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
                     flashlight,
                     luma_cap,
                     tray_render,
+                    paired_render,
                     &mut rng,
                 )
             } else {
@@ -1695,12 +1724,23 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
                 frame_pitch,
                 &map.charger_keyframes,
             );
-            let dark_noisy = cam_luma < 10.0 && flashlight == FlashlightMode::Off;
-            let confirmed = if !vres.charger_detected || dark_noisy {
+            let dark_noisy = if vres.charger_source == "apriltag" {
+                false
+            } else {
+                cam_luma < 10.0 && flashlight == FlashlightMode::Off
+            };
+            let tag_gated = docking.requires_tag() && vres.charger_source != "apriltag";
+            if tag_gated && vres.charger_detected && !dark_noisy {
+                if let Some(pd) = hw_diag.as_mut().and_then(|d| d.paired_diag.as_mut()) {
+                    pd.non_tag_blocked_by_requires_tag += 1;
+                }
+            }
+            let eligible = vres.charger_detected && !dark_noisy && !tag_gated;
+            let confirmed = if !eligible {
                 charger_confirm = None;
                 false
             } else if vres.charger_source == "apriltag" {
-                charger_confirm = Some((vres.charger_cx_norm, 2));
+                charger_confirm = None;
                 true
             } else {
                 let streak = match charger_confirm {
@@ -1723,7 +1763,7 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
             );
 
             vis.charger_detected = confirmed;
-            vis.charger_glimpse = vres.charger_detected && !dark_noisy;
+            vis.charger_glimpse = eligible;
             vis.charger_cx_norm = if confirmed { vres.charger_cx_norm } else { 0.0 };
             vis.charger_size_norm = if confirmed { vres.charger_size_norm } else { 0.0 };
             vis.charger_dist_mm = if confirmed { vres.charger_dist_mm } else { 0.0 };
@@ -1747,6 +1787,25 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
             } else {
                 "none".to_string()
             };
+            vis.detected_tags = vres.tags.iter().map(|t| t.to_ui()).collect();
+            if let Some(pd) = hw_diag.as_mut().and_then(|d| d.paired_diag.as_mut()) {
+                for t in &vres.tags {
+                    if t.id == 0 {
+                        pd.tag_id0_hits += 1;
+                        pd.max_tag_bit_errors = pd.max_tag_bit_errors.max(t.bit_errors);
+                        if t.paired {
+                            pd.paired_hits += 1;
+                        } else {
+                            pd.unpaired_id0_hits += 1;
+                        }
+                    } else {
+                        pd.wrong_tag_id_hits += 1;
+                    }
+                }
+                if confirmed && vres.charger_source == "apriltag" {
+                    pd.apriltag_lock_ticks += 1;
+                }
+            }
             latest_fp = Some(vres.fingerprint);
         } else if vis.frame_seq != 0 {
             if let Some(d) = hw_diag.as_mut() {
@@ -2163,6 +2222,26 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
             (cl, mask, sample, tof_mm, tof_signal_mcps, 1280u16)
         };
 
+        // Observational check of physical-location IR gated ramp entry during reverse
+        // (does not feed back into physics or controller state).
+        if let Some(pd) = hw_diag.as_mut().and_then(|d| d.paired_diag.as_mut()) {
+            if true_yaw.cos() > 0.5 && cliff_mask == 0 {
+                if cliffs.iter().all(|&v| v > 360) {
+                    saw_prior_bright_all4 = true;
+                } else if saw_prior_bright_all4
+                    && (78.0..=115.0).contains(&(true_x + 14.0))
+                    && cliffs[0] > 420
+                    && cliffs[1] > 420
+                    && (85..=295).contains(&cliffs[2])
+                    && (85..=295).contains(&cliffs[3])
+                {
+                    pd.gated_ramp_entry_seen = true;
+                }
+            } else {
+                saw_prior_bright_all4 = false;
+            }
+        }
+
         let enc_pos = [
             enc_l.round() as i32,
             -(enc_r.round() as i32),
@@ -2276,6 +2355,15 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
                 if before != DockStage::Spinning180 && docking.stage == DockStage::Spinning180 {
                     spins += 1;
                     spin_scrub_applied_mm = 0.0;
+                    if let Some(pd) = hw_diag.as_mut().and_then(|d| d.paired_diag.as_mut()) {
+                        if vis.charger_source == "apriltag" {
+                            if tray_pose(&vis).is_some() {
+                                pd.stripe_turn_used = true;
+                            } else if vis.detected_tags.iter().any(|t| t.id == 0 && t.paired) {
+                                pd.paired_turn_used = true;
+                            }
+                        }
+                    }
                 }
                 if before != DockStage::BackingOntoDock && docking.stage == DockStage::BackingOntoDock {
                     rev_start_true_yaw = Some(true_yaw);
@@ -3012,5 +3100,53 @@ mod tests {
         let (imu_rail, _) =
             compute_lip_imu(&hw, &lp_rail, he, 0.25, true, false, false, true, false, false, None, 0.0);
         assert!(imu_rail.accel_g[1] <= -0.28);
+    }
+
+    #[test]
+    fn physical_ramp_ir_satisfies_gated_ramp_entry_window() {
+        let w = World::alcove_4leg_table(8.0);
+        let hw = HardwareProfile {
+            floor_cliffs: [700, 835, 650, 695],
+            ramp_model: Some(RampProfile::default()),
+            ..HardwareProfile::default()
+        };
+        let mut rng = SimpleRng::new(9100);
+
+        // Prior to rear ramp lip (`true_x > 88 mm`, `dist - travel > 102 mm`): all 4 IR > 360, no mask.
+        for x in [190.0f32, 150.0, 120.0, 92.0] {
+            let (cl, mask, rl_on, rr_on, fr_on) =
+                compute_ramp_cliffs(&w, &hw, x, 0.0, 0.0, None, &mut rng);
+            assert_eq!(mask, 0);
+            assert!(!rl_on && !rr_on && !fr_on);
+            assert!(
+                cl.iter().all(|&v| v > 360),
+                "prior floor IR at x={x} should be >360, got {cl:?}"
+            );
+        }
+
+        // Physical rear lip crossing (`true_x in 64..=88 mm`, `dist - travel = true_x + 14 in 78..=102 mm`,
+        // squarely inside `78..=115 mm`): rear pair in `85..=295`, front pair `> 420`, no mask.
+        for x in [86.0f32, 80.0, 72.0, 65.0] {
+            let dist_minus_travel = x + 14.0;
+            assert!((78.0..=115.0).contains(&dist_minus_travel));
+            let (cl, mask, rl_on, rr_on, fr_on) =
+                compute_ramp_cliffs(&w, &hw, x, 0.0, 0.0, None, &mut rng);
+            assert_eq!(mask, 0);
+            assert!(rl_on && rr_on && !fr_on);
+            assert!(cl[0] > 420 && cl[1] > 420, "front IR at x={x} should be >420: {cl:?}");
+            assert!(
+                (85..=295).contains(&cl[2]) && (85..=295).contains(&cl[3]),
+                "rear IR at x={x} should be in 85..=295: {cl:?}"
+            );
+        }
+
+        // One-sided rail lift drops the lifted rear channel below 85 (fails symmetric rear gate).
+        let (cl_snag, mask_snag, _, _, _) =
+            compute_ramp_cliffs(&w, &hw, 80.0, 18.0, 0.0, Some(RailSide::Left), &mut rng);
+        assert_eq!(mask_snag, 0);
+        assert!(
+            cl_snag[2] < 85,
+            "lifted left rear corner should drop below 85 air-gap threshold: {cl_snag:?}"
+        );
     }
 }
