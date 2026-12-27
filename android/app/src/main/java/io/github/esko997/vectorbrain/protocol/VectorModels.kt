@@ -361,16 +361,22 @@ data class JournalEvent(
     @SerialName("at_ms") val atMs: Long = 0L,
     @SerialName("x_mm") val xMm: Float? = null,
     @SerialName("y_mm") val yMm: Float? = null,
+    val located: Boolean = true,
     val kind: String = "",
     val detail: String = "",
-)
+) {
+    val hasCoordinates: Boolean get() = located && xMm != null && yMm != null
+}
 
 @Serializable
 data class JournalStats(
     @SerialName("travel_mm") val travelMm: Float = 0f,
+    @SerialName("unlocated_travel_mm") val unlocatedTravelMm: Float = 0f,
+    @SerialName("unlocated_stuck") val unlocatedStuck: Int = 0,
     val stuck: Int = 0,
     @SerialName("dock_attempts") val dockAttempts: Int = 0,
     @SerialName("dock_successes") val dockSuccesses: Int = 0,
+    @SerialName("dock_failures") val dockFailures: Int = 0,
     @SerialName("since_ms") val sinceMs: Long = 0L,
 )
 
@@ -410,6 +416,7 @@ data class ActiveRouteStatus(
     val index: Int = 0,
     val total: Int = 0,
     val phase: String = "",
+    val path: List<WorldPoint> = emptyList(),
 )
 
 @Serializable
@@ -428,6 +435,8 @@ data class JournalResponse(
     val version: Int = 1,
     val epoch: Int = 1,
     val window: String = "all",
+    @SerialName("since_ms") val sinceMs: Long = 0L,
+    @SerialName("now_ms") val nowMs: Long = 0L,
     @SerialName("cell_mm") val cellMm: Float = 80f,
     val cells: List<JournalCell> = emptyList(),
     val trail: List<WorldPoint> = emptyList(),

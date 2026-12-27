@@ -148,11 +148,15 @@ class VectorModelsTest {
 
         val journalJson = """
             {
-              "version":1,"epoch":2,"window":"all","cell_mm":80,
+              "version":1,"epoch":2,"window":"all","since_ms":100,"now_ms":500,"cell_mm":80,
               "cells":[{"x_mm":40,"y_mm":40,"travel_mm":100,"visits":4,"stuck":1}],
               "trail":[{"x_mm":100,"y_mm":50},{"x_mm":220,"y_mm":90,"break_before":true}],
-              "events":[{"at_ms":123,"x_mm":100,"y_mm":40,"kind":"stall","detail":"wheel slip"}],
-              "stats":{"travel_mm":1200,"stuck":1,"dock_attempts":4,"dock_successes":2,"since_ms":123},
+              "events":[
+                {"at_ms":123,"located":true,"x_mm":100,"y_mm":40,"kind":"stall","detail":"wheel slip"},
+                {"at_ms":145,"located":false,"x_mm":null,"y_mm":null,"kind":"stuck","detail":"position lost"},
+                {"at_ms":160,"x_mm":80,"y_mm":20,"kind":"dock","detail":"legacy event omits located"}
+              ],
+              "stats":{"travel_mm":1200,"unlocated_travel_mm":350.5,"unlocated_stuck":2,"stuck":3,"dock_attempts":4,"dock_successes":2,"dock_failures":1,"since_ms":123},
               "landmarks":[
                 {"id":"hall","label":"Hallway","at_s":26,"x":0.4,"y":0.2,"kind":"place","x_mm":null,"y_mm":null,"note":"Narrow turn","links":["dock"]},
                 {"id":"dock","label":"Dock","at_s":0,"x":0.1,"y":0.9,"kind":"dock","x_mm":0,"y_mm":0,"links":["hall"]},
@@ -162,22 +166,36 @@ class VectorModelsTest {
                 {"id":1,"revision":4,"name":"Window","points":[{"x_mm":300,"y_mm":100}],"return_home":true},
                 {"id":2,"name":"LegacyNoRev","points":[{"x_mm":100,"y_mm":50}],"return_home":false}
               ],
-              "active":{"id":1,"name":"Window","index":0,"total":2,"phase":"following"},
+              "active":{"id":1,"name":"Window","index":0,"total":2,"phase":"following","path":[{"x_mm":0,"y_mm":0},{"x_mm":300,"y_mm":100}]},
               "storage_error":"journal disk read-only",
-              "live":{"connected":true,"anchored":true,"age_ms":120,"quiet":false,"mode":"idle","on_charger":true,"blocked":"quiet_hours"}
+              "live":{"connected":true,"anchored":true,"age_ms":120,"quiet":false,"mode":"idle","on_charger":true,"blocked":"quiet_hours","battery_volts":4.02}
             }
         """.trimIndent()
         val journal = VectorJson.decodeFromString<JournalResponse>(journalJson)
         assertEquals(2, journal.epoch)
+        assertEquals(100L, journal.sinceMs)
+        assertEquals(500L, journal.nowMs)
         assertEquals(80f, journal.cellMm, 1e-3f)
         assertEquals(1, journal.cells.size)
         assertEquals(4, journal.cells[0].visits)
         assertEquals(2, journal.trail.size)
         assertFalse(journal.trail[0].breakBefore)
         assertTrue(journal.trail[1].breakBefore)
-        assertEquals(1, journal.events.size)
+        assertEquals(3, journal.events.size)
         assertEquals("stall", journal.events[0].kind)
+        assertTrue(journal.events[0].located)
+        assertTrue(journal.events[0].hasCoordinates)
+        assertFalse(journal.events[1].located)
+        assertNull(journal.events[1].xMm)
+        assertNull(journal.events[1].yMm)
+        assertFalse(journal.events[1].hasCoordinates)
+        assertTrue(journal.events[2].located) // default when omitted
+        assertTrue(journal.events[2].hasCoordinates)
         assertEquals(1200f, journal.stats.travelMm, 1e-3f)
+        assertEquals(350.5f, journal.stats.unlocatedTravelMm, 1e-3f)
+        assertEquals(2, journal.stats.unlocatedStuck)
+        assertEquals(3, journal.stats.stuck)
+        assertEquals(1, journal.stats.dockFailures)
         assertEquals(3, journal.landmarks.size)
         assertFalse(journal.landmarks[0].isMapped)
         assertEquals("Narrow turn", journal.landmarks[0].note)
@@ -196,6 +214,15 @@ class VectorModelsTest {
         assertEquals(4, journal.routes[0].revision)
         assertEquals(1, journal.routes[1].revision) // default revision = 1
         assertEquals("following", journal.active?.phase)
+        assertEquals(2, journal.active?.path?.size)
+
+        // Legacy journal stats without unlocated_* or dock_failures decode with zero defaults
+        val legacyJournal = VectorJson.decodeFromString<JournalResponse>(
+            """{"version":1,"epoch":1,"stats":{"travel_mm":500,"stuck":1,"dock_attempts":1,"dock_successes":1}}""",
+        )
+        assertEquals(0f, legacyJournal.stats.unlocatedTravelMm, 1e-5f)
+        assertEquals(0, legacyJournal.stats.unlocatedStuck)
+        assertEquals(0, legacyJournal.stats.dockFailures)
 
         val saveResp = VectorJson.decodeFromString<RouteSaveResponse>(
             """{"ok":true,"route":{"id":3,"revision":2,"name":"Patrol","points":[{"x_mm":250,"y_mm":50}],"return_home":false}}""",

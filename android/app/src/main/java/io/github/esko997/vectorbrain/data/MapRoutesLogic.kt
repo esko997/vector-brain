@@ -1,13 +1,16 @@
 package io.github.esko997.vectorbrain.data
 
+import io.github.esko997.vectorbrain.protocol.ActiveRouteStatus
 import io.github.esko997.vectorbrain.protocol.JournalCell
 import io.github.esko997.vectorbrain.protocol.JournalResponse
+import io.github.esko997.vectorbrain.protocol.JournalStats
 import io.github.esko997.vectorbrain.protocol.MapSummary
 import io.github.esko997.vectorbrain.protocol.SavedRoute
 import io.github.esko997.vectorbrain.protocol.StatusResponse
 import io.github.esko997.vectorbrain.protocol.WalkthroughLandmark
 import io.github.esko997.vectorbrain.protocol.WorldPoint
 import java.util.Locale
+import kotlin.math.sqrt
 
 data class RouteDraftState(
     val editingRouteId: Int? = null,
@@ -59,6 +62,52 @@ data class RouteDraftState(
         if (points.isEmpty()) return this
         return copy(
             points = points.dropLast(1),
+            dirty = true,
+            previewPath = emptyList(),
+            previewLengthMm = null,
+            previewedForRouteId = null,
+            previewedForRevision = null,
+        )
+    }
+
+    fun movePointUp(index: Int): RouteDraftState {
+        if (index <= 0 || index >= points.size) return this
+        val next = points.toMutableList()
+        val tmp = next[index - 1]
+        next[index - 1] = next[index]
+        next[index] = tmp
+        return copy(
+            points = next,
+            dirty = true,
+            previewPath = emptyList(),
+            previewLengthMm = null,
+            previewedForRouteId = null,
+            previewedForRevision = null,
+        )
+    }
+
+    fun movePointDown(index: Int): RouteDraftState {
+        if (index < 0 || index >= points.size - 1) return this
+        val next = points.toMutableList()
+        val tmp = next[index + 1]
+        next[index + 1] = next[index]
+        next[index] = tmp
+        return copy(
+            points = next,
+            dirty = true,
+            previewPath = emptyList(),
+            previewLengthMm = null,
+            previewedForRouteId = null,
+            previewedForRevision = null,
+        )
+    }
+
+    fun removePointAt(index: Int): RouteDraftState {
+        if (index < 0 || index >= points.size) return this
+        val next = points.toMutableList()
+        next.removeAt(index)
+        return copy(
+            points = next,
             dirty = true,
             previewPath = emptyList(),
             previewLengthMm = null,
@@ -297,13 +346,32 @@ object MapRoutesLogic {
     }
 
     /**
-     * Computes normalized heatmap overlay alpha in [0.16, 0.85] (0f when value <= 0).
+     * Computes square-root normalized heatmap overlay alpha in [0.16, 0.85] (0f when value <= 0),
+     * matching web `Math.sqrt(value / maximum)` intensity scaling so low-traffic cells stay visible.
      */
     fun heatmapAlpha(value: Float, maxValue: Float): Float {
         if (value <= 0f || maxValue <= 0f) return 0f
-        val ratio = (value / maxValue).coerceIn(0f, 1f)
-        return 0.16f + 0.69f * ratio
+        val norm = sqrt((value / maxValue).coerceIn(0f, 1f).toDouble()).toFloat()
+        return 0.16f + 0.69f * norm
     }
+
+    /**
+     * Succinct explanation for unlocated travel and incidents when present:
+     * unlocated travel and stuck incidents still count toward totals, but are omitted from the heatmap.
+     */
+    fun unlocatedCoverageSummary(stats: JournalStats?): String? {
+        if (stats == null) return null
+        val travel = stats.unlocatedTravelMm.takeIf { it.isFinite() && it > 0f } ?: 0f
+        val stuck = stats.unlocatedStuck.coerceAtLeast(0)
+        if (travel <= 0f && stuck <= 0) return null
+        return "Unlocated: ${formatDistance(travel)} travel, $stuck stuck — counted in totals, omitted from heatmap."
+    }
+
+    fun shouldShowStopBanner(
+        active: ActiveRouteStatus?,
+        routeStartUncertain: Boolean,
+        journalRefreshFailed: Boolean,
+    ): Boolean = active != null || routeStartUncertain || journalRefreshFailed
 
     fun maxTravelMetric(cells: List<JournalCell>): Float =
         cells.maxOfOrNull { travelMetric(it) } ?: 0f
@@ -316,7 +384,7 @@ object MapRoutesLogic {
 
     /**
      * Returns a human-readable blocker if Vector should not start a saved route right now,
-     * or null if link, storage, epoch, and safety checks look clear. (Server still rechecks plan & safety on start.)
+     * or null if link, refresh, storage, epoch, and safety checks look clear. (Server still rechecks plan & safety on start.)
      * Note: saves and STOP remain available regardless of start blockers.
      */
     fun computeBlockedReason(
@@ -324,9 +392,13 @@ object MapRoutesLogic {
         status: StatusResponse,
         journal: JournalResponse? = null,
         map: MapSummary? = null,
+        journalRefreshFailed: Boolean = false,
     ): String? {
         if (!serverReachable) return "Server unreachable"
         if (!status.robot.connected) return "Vector offline"
+        if (journalRefreshFailed) {
+            return "Blocked: journal refresh failed — waiting for a fresh update"
+        }
         val storageErr = journal?.storageError?.trim()?.takeIf { it.isNotEmpty() }
         if (storageErr != null) {
             return "Blocked: storage error ($storageErr)"
@@ -354,7 +426,7 @@ object MapRoutesLogic {
 
     /**
      * Requires the exact saved route (id + revision) to be loaded cleanly, visibly previewed on
-     * the map, and clear of link/storage/epoch/safety/battery blocks before confirmation can proceed.
+     * the map, and clear of link/refresh/storage/epoch/safety/battery blocks before confirmation can proceed.
      */
     fun canStartSavedRoute(
         route: SavedRoute?,
@@ -363,9 +435,10 @@ object MapRoutesLogic {
         status: StatusResponse,
         journal: JournalResponse? = null,
         map: MapSummary? = null,
+        journalRefreshFailed: Boolean = false,
     ): Boolean {
         if (route == null || route.id <= 0 || route.points.isEmpty()) return false
-        if (computeBlockedReason(serverReachable, status, journal, map) != null) return false
+        if (computeBlockedReason(serverReachable, status, journal, map, journalRefreshFailed) != null) return false
         return draft.hasVisiblePreviewFor(route)
     }
 
