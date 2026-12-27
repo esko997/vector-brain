@@ -13,6 +13,9 @@ import {setTimeout as pause} from 'node:timers/promises';
 
 const [brainPath, simPath, ...options] = process.argv.slice(2);
 const two = options.includes('--two-cycles');
+// vector-body sends one snapshot at most every 50 ms. Keep the 25 ms
+// stress fixture available for one-packet interruptions between ticks.
+const packetMs = options.includes('--body-rate') ? 50 : 25;
 const trace = options.includes('--trace');
 const stripe = !options.includes('--no-stripe');
 const powerCheck = options.includes('--power-check');
@@ -40,8 +43,8 @@ if(flicker && (!short || two || stopExit || hideTag))throw Error('--contact-flic
 if(stopExit && (!short || two))throw Error('--stop-on-exit needs a single --short-survey');
 const firstReadyMs = powerCheck ? 13500 : 5000;
 if (!simPath || typeof WebSocket === 'undefined' ||
-    options.some(o => !/^--sensor=(full|half|third|quarter)$/.test(o) && !['--two-cycles', '--trace', '--no-stripe', '--power-check', '--short-survey', '--cutoff', '--cancel-recharge', '--interrupt-recharge', '--contact-flicker', '--stop-on-exit', '--field-tray', '--require-tag', '--hide-tag', '--weak-ir'].includes(o))) {
-  throw Error('node scripts/test-dock-cycles.mjs BRAIN SIM [--two-cycles] [--no-stripe] [--power-check] [--short-survey] [--cutoff [--cancel-recharge|--interrupt-recharge]] [--contact-flicker] [--stop-on-exit] [--field-tray] [--require-tag [--hide-tag [--weak-ir]]] [--sensor=full|half|third|quarter] [--trace]');
+    options.some(o => !/^--sensor=(full|half|third|quarter)$/.test(o) && !['--body-rate', '--two-cycles', '--trace', '--no-stripe', '--power-check', '--short-survey', '--cutoff', '--cancel-recharge', '--interrupt-recharge', '--contact-flicker', '--stop-on-exit', '--field-tray', '--require-tag', '--hide-tag', '--weak-ir'].includes(o))) {
+  throw Error('node scripts/test-dock-cycles.mjs BRAIN SIM [--body-rate] [--two-cycles] [--no-stripe] [--power-check] [--short-survey] [--cutoff [--cancel-recharge|--interrupt-recharge]] [--contact-flicker] [--stop-on-exit] [--field-tray] [--require-tag [--hide-tag [--weak-ir]]] [--sensor=full|half|third|quarter] [--trace]');
 }
 
 for (const path of [brainPath, simPath]) accessSync(resolve(path), constants.X_OK);
@@ -333,7 +336,7 @@ async function test() {
   await once(ws,'open');
   send({type:'hello',esn:'sim',hw_version:2,lcd_width:184,lcd_height:96,os_version:'fixture'});
   last=Date.now();onSince=last;
-  tick=setInterval(()=>{try{sample()}catch(e){fault=e}},25);
+  tick=setInterval(()=>{try{sample()}catch(e){fault=e}},packetMs);
   // Saving the short option must leave a disabled schedule disabled.
   if(short) {
     const saved=await api('schedule',{short_survey:true,short_require_tag:marked});

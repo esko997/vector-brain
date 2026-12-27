@@ -42,9 +42,11 @@ impl ContactDwell {
                 || now - host > MAX_PACKET_GAP_MS
                 || t.timestamp_ms < body
                 || t.timestamp_ms - body > MAX_PACKET_GAP_MS
+                || t.seq.wrapping_sub(seq) > i32::MAX as u32
+                || (t.timestamp_ms == body) != (t.seq == seq)
             {
                 self.first = None;
-            } else if t.timestamp_ms == body || t.seq == seq {
+            } else if t.timestamp_ms == body {
                 return false;
             }
         }
@@ -59,7 +61,7 @@ impl ContactDwell {
             return false;
         };
         now.checked_sub(host).is_some_and(|age| age <= MAX_PACKET_GAP_MS)
-            && now.saturating_sub(start) >= DWELL_MS
+            && host.saturating_sub(start) >= DWELL_MS
             && body.saturating_sub(source_start) >= DWELL_MS
     }
 }

@@ -47,60 +47,29 @@ impl Recharge {
         self.schedule_revision == revision && self.ticket == ticket
     }
 
-    pub(super) fn interruption_reason(&self, now: u64, t: &TelemetryFrame) -> &'static str {
-        if self.wheels.is_some_and(|p| p != [t.encoders[0].pos, t.encoders[1].pos]) {
-            "wheels moved"
-        } else if self.last.is_some_and(|(host, body, seq)| {
-            now < host || now - host > 350 || t.timestamp_ms < body
-                || t.timestamp_ms - body > 350 || t.seq.wrapping_sub(seq) > i32::MAX as u32
-                || (t.timestamp_ms == body) != (t.seq == seq)
-        }) {
-            "telemetry gap or clock discontinuity"
-        } else if self.cutoff.is_some_and(|(host, body)| {
-            now.saturating_sub(host) > EXPIRY_MS || t.timestamp_ms.saturating_sub(body) > EXPIRY_MS
-        }) {
-            "recharge evidence expired"
-        } else {
-            "incomplete charge history or unexpected battery reading"
-        }
-    }
-
-    pub fn measured(
-        watch: &mut Option<Self>,
+    pub(super) fn measured(
+        &mut self,
         schedule: &MappingSchedule,
         ticket: u64,
         now: u64,
         t: &TelemetryFrame,
-    ) -> Option<f32> {
-        let this = watch.as_ref()?;
+    ) -> Result<Option<f32>, &'static str> {
         if !schedule.enabled
             || !schedule.short_survey
-            || !this.belongs_to(schedule.revision, ticket)
+            || !self.belongs_to(schedule.revision, ticket)
         {
-            *watch = None;
-            return None;
+            return Err("stop or schedule change");
         }
-        Self::observe(watch, now, t)
+        self.next(now, t)
     }
 
-    fn observe(watch: &mut Option<Self>, now: u64, t: &TelemetryFrame) -> Option<f32> {
-        let this = watch.as_mut()?;
-        match this.next(now, t) {
-            Ok(measured) => measured,
-            Err(()) => {
-                *watch = None;
-                None
-            }
-        }
-    }
-
-    fn next(&mut self, now: u64, t: &TelemetryFrame) -> Result<Option<f32>, ()> {
+    fn next(&mut self, now: u64, t: &TelemetryFrame) -> Result<Option<f32>, &'static str> {
         if !super::clear_to_launch(t) {
-            return Err(());
+            return Err("power, motion or safety interruption");
         }
         let pos = [t.encoders[0].pos, t.encoders[1].pos];
         if *self.wheels.get_or_insert(pos) != pos {
-            return Err(());
+            return Err("wheels moved");
         }
         let ts = t.timestamp_ms;
         if let Some((host, body, seq)) = self.last {
@@ -111,13 +80,13 @@ impl Recharge {
                 || ts - body > 350
                 || step > i32::MAX as u32
             {
-                return Err(());
+                return Err("telemetry gap or clock discontinuity");
             }
             if step == 0 || ts == body {
                 return if ts == body && step == 0 {
                     Ok(None)
                 } else {
-                    Err(())
+                    Err("inconsistent telemetry sequence")
                 };
             }
         }
@@ -125,7 +94,7 @@ impl Recharge {
         if t.battery_flags == ON_CHARGER | CHARGING && self.cutoff.is_none() {
             let v = t.battery_volts;
             if !(3.0..=4.25).contains(&v) {
-                return Err(());
+                return Err("unexpected charging voltage");
             }
             if v >= 4.075 {
                 let high = self.high.get_or_insert(High {
@@ -140,17 +109,21 @@ impl Recharge {
             }
             return Ok(None);
         }
-        let high = self.high.as_ref().ok_or(())?;
+        let high = self
+            .high
+            .as_ref()
+            .ok_or("cutoff without a high charging sample")?;
         let end = *self.cutoff.get_or_insert((now, ts));
         if t.battery_flags != ON_CHARGER | DISCONNECTED
             || !full_float(t)
             || high.max - high.min < 0.001
             || end.0 - high.start.0 < HIGH_MS
             || end.1 - high.start.1 < HIGH_MS
-            || now - end.0 > EXPIRY_MS
-            || ts - end.1 > EXPIRY_MS
         {
-            return Err(());
+            return Err("incomplete charge history or unexpected battery reading");
+        }
+        if now - end.0 > EXPIRY_MS || ts - end.1 > EXPIRY_MS {
+            return Err("recharge evidence expired");
         }
         // Report the lowest *measured* voltage in the high window to the
         // existing schedule check. The displayed pack estimate is unchanged.
@@ -162,6 +135,13 @@ impl Recharge {
 mod tests {
     use super::*;
     use vector_proto::SafetyTrip;
+
+    fn observe(watch: &mut Option<Recharge>, now: u64, t: &TelemetryFrame) -> Option<f32> {
+        let mut active = watch.take()?;
+        let result = active.next(now, t).ok()?;
+        *watch = Some(active);
+        result
+    }
 
     fn high(ms: u64) -> TelemetryFrame {
         TelemetryFrame {
@@ -185,7 +165,7 @@ mod tests {
     fn watch_until(ms: u64) -> Option<Recharge> {
         let mut w = Some(Recharge::default());
         for n in (0..ms).step_by(100) {
-            assert!(Recharge::observe(&mut w, n, &high(n)).is_none());
+            assert!(observe(&mut w, n, &high(n)).is_none());
         }
         w
     }
@@ -204,7 +184,11 @@ mod tests {
         assert_eq!(last_high.phase, Phase::High);
         assert_eq!(last_high.high_s, 299);
         for now in (300_000..=330_000).step_by(100) {
-            let v = Recharge::measured(&mut w, &sched, 0, now, &float(now));
+            let v = w
+                .as_mut()
+                .unwrap()
+                .measured(&sched, 0, now, &float(now))
+                .unwrap();
             let p = w.as_ref().unwrap().progress(&sched).unwrap();
             assert_eq!(p.phase == Phase::Observed, v.is_some());
             assert_eq!(p.high_s, 300);
@@ -245,7 +229,7 @@ mod tests {
         let mut w = watch_until(300_000);
         for dt in (0..=EXPIRY_MS + 100).step_by(100) {
             let ms = 300_000 + dt;
-            let observed = Recharge::observe(&mut w, ms, &float(ms));
+            let observed = observe(&mut w, ms, &float(ms));
             assert_eq!(
                 observed,
                 (SETTLE_MS..=EXPIRY_MS).contains(&dt).then_some(4.081)
@@ -259,7 +243,7 @@ mod tests {
     fn never_infer_charge_from_a_short_high_a_frozen_reading_or_float_alone() {
         for end in [0, 600, 60_000, HIGH_MS - 100] {
             let mut w = watch_until(end);
-            assert!(Recharge::observe(&mut w, end, &float(end)).is_none());
+            assert!(observe(&mut w, end, &float(end)).is_none());
             assert!(w.is_none());
         }
         let mut w = Some(Recharge::default());
@@ -268,9 +252,9 @@ mod tests {
                 battery_volts: 4.09,
                 ..high(ms)
             };
-            assert!(Recharge::observe(&mut w, ms, &t).is_none());
+            assert!(observe(&mut w, ms, &t).is_none());
         }
-        assert!(Recharge::observe(&mut w, 300_000, &float(300_000)).is_none());
+        assert!(observe(&mut w, 300_000, &float(300_000)).is_none());
         assert!(w.is_none());
     }
 
@@ -283,11 +267,10 @@ mod tests {
                 ..Default::default()
             };
             let ticket = 12;
-            let mut w = Some(Recharge::arm(settings.revision, ticket));
+            let mut w = Recharge::arm(settings.revision, ticket);
             for ms in (0..330_000).step_by(100) {
                 let t = if ms < 300_000 { high(ms) } else { float(ms) };
-                assert!(Recharge::measured(&mut w, &settings, ticket, ms, &t).is_none());
-                assert!(w.is_some());
+                assert_eq!(w.measured(&settings, ticket, ms, &t), Ok(None));
             }
             match case {
                 0 => settings.enabled = false,
@@ -300,9 +283,12 @@ mod tests {
                 _ => unreachable!(),
             }
             let current = if case == 3 { ticket + 1 } else { ticket };
-            let v = Recharge::measured(&mut w, &settings, current, 330_000, &float(330_000));
-            assert_eq!(v, (case == 4).then_some(4.081));
-            assert_eq!(w.is_some(), case == 4);
+            let v = w.measured(&settings, current, 330_000, &float(330_000));
+            if case == 4 {
+                assert_eq!(v, Ok(Some(4.081)));
+            } else {
+                assert!(v.is_err());
+            }
         }
     }
 
@@ -311,7 +297,7 @@ mod tests {
         for case in 0..19 {
             let mut w = watch_until(300_000);
             for ms in (300_000..330_000).step_by(100) {
-                assert!(Recharge::observe(&mut w, ms, &float(ms)).is_none());
+                assert!(observe(&mut w, ms, &float(ms)).is_none());
             }
             let mut t = float(330_000);
             let mut now = 330_000;
@@ -337,9 +323,9 @@ mod tests {
                 18 => t.button_pressed = true,
                 _ => unreachable!(),
             }
-            assert_eq!(Recharge::observe(&mut w, now, &t), None, "case {case}");
+            assert_eq!(observe(&mut w, now, &t), None, "case {case}");
             assert!(w.is_none(), "case {case}");
-            assert!(Recharge::observe(&mut w, 330_100, &float(330_100)).is_none());
+            assert!(observe(&mut w, 330_100, &float(330_100)).is_none());
         }
     }
 }

@@ -48,25 +48,26 @@ impl MappingSchedule {
         let now = received.saturating_duration_since(origin).as_millis() as u64;
         self.station.contact.update(now, packet);
         self.station.latest = Some((packet.timestamp_ms, packet.seq));
-        let mut watch = self.station.watch.take();
-        let old = watch.as_ref()?;
-        let changed = mode != AutonomyMode::Charging || !old.belongs_to(self.revision, ticket);
-        let reason = if changed {
-            "mode, stop or schedule change"
-        } else if !super::clear_to_launch(packet) {
-            "power, motion or safety interruption"
+        // Discard the watch on the first error, even between control
+        // ticks. The failing check also supplies the diagnostic.
+        let mut watch = self.station.watch.take()?;
+        let result = if mode == AutonomyMode::Charging {
+            watch.measured(self, ticket, now, packet)
         } else {
-            old.interruption_reason(now, packet)
+            Err("mode change")
         };
-        self.station.measured = if changed {
-            watch = None;
-            None
-        } else {
-            Recharge::measured(&mut watch, self, ticket, now, packet)
-        };
-        self.last_charge = watch.as_ref().and_then(|w| w.progress_at(self, epoch));
-        self.station.watch = watch;
-        self.station.watch.is_none().then_some(reason)
+        match result {
+            Ok(measured) => {
+                self.station.measured = measured;
+                self.last_charge = watch.progress_at(self, epoch);
+                self.station.watch = Some(watch);
+                None
+            }
+            Err(reason) => {
+                self.cancel_recharge();
+                Some(reason)
+            }
+        }
     }
 
     /// Both clocks span five seconds and the newest packet is recent.
@@ -151,6 +152,35 @@ mod tests {
             .observe_station(received, epoch, TICKET, Charging, &sample(ms))
             .is_none());
     }
+    #[test]
+    fn only_distinct_consistent_samples_on_both_clocks_can_complete_a_dwell() {
+        let mut s = MappingSchedule::default();
+        let origin = Instant::now();
+        for ms in (0..=4950).step_by(50) {
+            feed(&mut s, origin, ms);
+        }
+        // Source clock runs slightly ahead. Polling after five seconds
+        // must still wait for a packet covering five seconds on the host.
+        s.observe_station(at(origin, 4980), 4980, TICKET, Charging, &sample(5000));
+        assert!(!s.sustained_contact(at(origin, 5010)));
+        let t = sample(5050);
+        s.observe_station(at(origin, 5030), 5030, TICKET, Charging, &t);
+        assert!(s.sustained_contact(at(origin, 5031)));
+        for (stamp, seq) in [(5100, t.seq), (5050, t.seq + 1), (5100, t.seq - 2)] {
+            let mut broken = s.clone();
+            let faulty = TelemetryFrame {
+                seq,
+                ..sample(stamp)
+            };
+            let now = at(origin, 5080);
+            broken.observe_station(now, 5080, TICKET, Charging, &faulty);
+            assert!(!broken.sustained_contact(now));
+            assert!(broken
+                .launch_voltage(now, TICKET, Charging, &faulty)
+                .is_none());
+        }
+    }
+
     #[test]
     fn a_short_contact_drop_breaks_dwell_even_between_controller_ticks() {
         let mut s = schedule();
