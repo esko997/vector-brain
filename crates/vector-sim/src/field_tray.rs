@@ -96,6 +96,38 @@ pub fn suite() -> Vec<(World, SimConfig)> {
     result
 }
 
+/// New start poses, print mounting errors and independent noise seeds.
+/// Optical offsets are deliberately applied to the paper alone.
+pub fn offset_suite() -> Vec<(World, SimConfig)> {
+    let base = suite();
+    let mut result = Vec::new();
+    for (start, recess, sign) in [(2200, 10., -1.), (2300, 16., 1.)] {
+        for (i, (world, original)) in base[..20].iter().enumerate() {
+            let mut cfg = original.clone();
+            cfg.seed = start + i as u64;
+            cfg.scenario = "offset_approach".into();
+            let side = if i % 2 == 0 { 1_f32 } else { -1. };
+            cfg.start_x_mm = if i < 10 { 412. } else { 284. };
+            cfg.start_y_mm = [-31., -14., 3., 14., 31.][i / 2 % 5];
+            cfg.start_yaw_rad += (side * 2.0).to_radians();
+            cfg.left_wheel_scale = 1.0 - side * 0.019;
+            cfg.right_wheel_scale = 1.0 + side * 0.019;
+            let h = cfg.hardware.as_mut().unwrap();
+            h.label = if sign < 0. {
+                "offset_left"
+            } else {
+                "offset_right"
+            };
+            let tag = h.paired_tag.as_mut().unwrap();
+            tag.offset_y_mm = sign * 5.;
+            tag.recess_mm = recess;
+            tag.roll_rad = (side * 1.0).to_radians();
+            result.push((world.clone(), cfg));
+        }
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

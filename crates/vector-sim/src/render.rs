@@ -43,6 +43,10 @@ pub struct PairedTagRender {
     pub payload_word: u64,
     /// Lateral displacement (mm in world Y; `+Y` = left when facing dock) from plaque centerline.
     pub offset_y_mm: f32,
+    /// Positive values put the print behind the front of the charger.
+    pub recess_mm: f32,
+    /// Rotation of the ink relative to the upright paper in screen coordinates.
+    pub roll_rad: f32,
     /// Vertical displacement (mm in world Z) from `PAIRED_TAG_CENTER_Z_MM`.
     pub offset_z_mm: f32,
     /// Tag black-to-white contrast compression (`1.0` = nominal print; `< 1.0` = low-contrast dim print).
@@ -59,6 +63,8 @@ impl PairedTagRender {
         Self {
             payload_word: vector_brain::vision::TAG36H11_CODES[0],
             offset_y_mm: 0.0,
+            recess_mm: 0.0,
+            roll_rad: 0.0,
             offset_z_mm: 0.0,
             contrast_scale: 1.0,
             plaque_illum_scale: 1.0,
@@ -70,6 +76,8 @@ impl PairedTagRender {
         Self {
             payload_word: vector_brain::vision::TAG36H11_CODES[0],
             offset_y_mm: 0.0,
+            recess_mm: 0.0,
+            roll_rad: 0.0,
             offset_z_mm: 0.0,
             contrast_scale: 0.85,
             plaque_illum_scale: 0.36,
@@ -81,6 +89,8 @@ impl PairedTagRender {
         Self {
             payload_word: vector_brain::vision::TAG36H11_CODES[0],
             offset_y_mm: 0.0,
+            recess_mm: 0.0,
+            roll_rad: 0.0,
             offset_z_mm: 0.0,
             contrast_scale: 0.68,
             plaque_illum_scale: 0.24,
@@ -521,6 +531,8 @@ pub fn render_camera_with_options(
             let plaque_hw = 41.0f32;
             let plaque_hh = 38.0f32;
 
+            let plane = world.dock.backplate_x - tag_cfg.recess_mm;
+            let (sr, cr) = tag_cfg.roll_rad.sin_cos();
             let tag_cy = tag_cfg.offset_y_mm;
             let tag_cz = PAIRED_TAG_CENTER_Z_MM + tag_cfg.offset_z_mm;
             let tag_half = PAIRED_TAG_BLACK_MM * 0.5; // 24.0 mm
@@ -539,7 +551,7 @@ pub fn render_camera_with_options(
                 (tag_cy + sheet_hw, sheet_z_top),
                 (tag_cy - sheet_hw, sheet_z_top),
             ] {
-                let rx_w = world.dock.backplate_x - x_mm;
+                let rx_w = plane - x_mm;
                 let ry_w = wy - y_mm;
                 let rz_w = wz - cam_z_mm;
                 let zr = rx_w * cos_y + ry_w * sin_y;
@@ -596,7 +608,7 @@ pub fn render_camera_with_options(
                                 if rdx >= -1e-4 {
                                     continue;
                                 }
-                                let t = (world.dock.backplate_x - x_mm) / rdx;
+                                let t = (plane - x_mm) / rdx;
                                 if t <= 20.0 {
                                     continue;
                                 }
@@ -607,7 +619,10 @@ pub fn render_camera_with_options(
                                 let hy = y_mm + t * rdy;
                                 let hz = cam_z_mm + t * rdz;
                                 // Keep the matte-black charger plaque in front of the paper backing.
-                                if hy.abs() <= plaque_hw && (hz - icon_center_z_mm).abs() <= plaque_hh {
+                                let front = (world.dock.backplate_x - x_mm) / rdx;
+                                if (y_mm + front * rdy).abs() <= plaque_hw
+                                    && (cam_z_mm + front * rdz - icon_center_z_mm).abs() <= plaque_hh
+                                {
                                     continue;
                                 }
                                 if (hy - tag_cy).abs() <= sheet_hw
@@ -615,8 +630,12 @@ pub fn render_camera_with_options(
                                     && hz <= sheet_z_top
                                 {
                                     // Image +X (right) corresponds to increasing world Y when facing -X.
-                                    let u_mm = (hy - tag_cy) + tag_half;
-                                    let v_mm = (tag_cz + tag_half) - hz;
+                                    let u_mm = cr * (hy - tag_cy) + sr * (tag_cz - hz) + tag_half;
+                                    let v_mm = if tag_cfg.roll_rad == 0.0 {
+                                        (tag_cz + tag_half) - hz
+                                    } else {
+                                        cr * (tag_cz - hz) - sr * (hy - tag_cy) + tag_half
+                                    };
                                     let val = if (0.0..PAIRED_TAG_BLACK_MM).contains(&u_mm)
                                         && (0.0..PAIRED_TAG_BLACK_MM).contains(&v_mm)
                                     {

@@ -1827,7 +1827,9 @@ fn main() {
             .windows(2)
             .any(|w| w[0] == "--suite" && (w[1] == "paired" || w[1] == "paired-alcove"));
 
-    let suite = if args.iter().any(|s| s == "--field-approach") {
+    let suite = if args.iter().any(|s| s == "--offset-approach") {
+        field_tray::offset_suite()
+    } else if args.iter().any(|s| s == "--field-approach") {
         field_tray::suite()
     } else if args.iter().any(|s| s == "--survey-approach") {
         survey_approach_suite()

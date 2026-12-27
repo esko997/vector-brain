@@ -1236,7 +1236,11 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
         .and_then(|rp| rp.seat_model.as_ref())
         .and_then(|s| s.field);
     // Matched noise as well as matched poses across each field tray variant.
-    let noise_seed = if field.is_some() { 1900 + cfg.seed % 100 } else { cfg.seed };
+    let noise_seed = if field.is_some() && (1900..2120).contains(&cfg.seed) {
+        1900 + cfg.seed % 100
+    } else {
+        cfg.seed
+    };
     let mut rng = SimpleRng::new(noise_seed);
 
     // True physical state of simulated Vector
