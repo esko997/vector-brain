@@ -62,6 +62,9 @@ impl Pace {
             .filter(|(at, _)| now >= *at && now - *at < 15_000)
         {
             if speed < 0.70 * base {
+                // Keep the original speed through repeated replans as well.
+                // An unresolved snag is a particularly bad time to relearn.
+                self.reference = Some((now, base));
                 self.interrupt();
                 return true;
             }
@@ -112,13 +115,13 @@ mod tests {
         for _ in 0..5 {
             assert!(!drive(&mut p, &mut t, 45));
         }
-        for seconds in [0, 4, 11] {
+        for seconds in [0, 4, 11, 16] {
             t.timestamp_ms += seconds * 1000;
             p.interrupt();
             for _ in 0..4 {
                 assert!(!drive(&mut p, &mut t, 29));
             }
-            assert_eq!(drive(&mut p, &mut t, 29), seconds != 11);
+            assert_eq!(drive(&mut p, &mut t, 29), seconds != 16);
         }
     }
 
