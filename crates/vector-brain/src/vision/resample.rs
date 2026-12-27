@@ -188,3 +188,64 @@ pub(super) fn dim_house(
     exact.contrast_recovered = true;
     Some((exact, house))
 }
+
+/// Resample before restoring the dark level. Check the decoded cells
+/// again against the unfiltered pixels. The denoised square can propose
+/// a region, never an independent observation.
+pub(super) fn shadow_pair(
+    img: &DynamicImage,
+    gray: &[u8],
+    known: Option<&DetectedTag>,
+    pitch: f32,
+) -> Option<(DetectedTag, ChargerPose3D)> {
+    if (img.width(), img.height()) != (400, 300)
+        || gray.len() != 320 * 240
+        || known.is_some_and(|t| t.id != 0 || t.paired || t.bit_errors > 1)
+        || gray.iter().step_by(17).filter(|&&v| v > 64).count() * 20 * 17 > gray.len()
+    {
+        return None;
+    }
+    let mut avg = imageops::resize(&img.to_luma8(), 320, 240, imageops::FilterType::Triangle);
+    for v in avg.as_mut() {
+        *v = v.saturating_mul(4);
+    }
+    let mut t = detect_apriltags(&avg, 320, 240)
+        .into_iter()
+        .find(|q| q.id == 0 && q.bit_errors == 0)?;
+    if !(23.0..=82.0).contains(&(320. * t.width_norm)) || known.is_some_and(|k| !same_print(k, &t))
+    {
+        return None;
+    }
+    let gain = tag::paper_gain(gray, 320, 240, t.corners_px)?;
+    let raised = gray
+        .iter()
+        .map(|&v| (v as f32 * gain).round() as u8)
+        .collect::<Vec<_>>();
+    let (0, measured, 0) = tag::decode(&raised, 320, 240, t.corners_px)? else {
+        return None;
+    };
+    if t.corners_px
+        .iter()
+        .zip(measured)
+        .any(|(&(x, y), (u, v))| (x - u).abs() > 3. || (y - v).abs() > 3.)
+    {
+        return None;
+    }
+    let valid = |p: &ChargerPose3D| {
+        p.reproj_err_px <= 1.35
+            && (150.0..=330.0).contains(&p.dist_mm)
+            && tag::paired_house(t.corners_px, t.dist_mm, *p)
+            && tag::paired_house(measured, t.dist_mm, *p)
+            && known.is_none_or(|k| tag::paired_house(k.corners_px, k.dist_mm, *p))
+            && (p.forward_mm > 246.
+                || crate::dock_evidence::paired_direction(t.quad, *p, pitch).is_some())
+    };
+    let p = tag::guided_house(&raised, 320, 240, pitch, t.corners_px, t.dist_mm)
+        .filter(valid)
+        .or_else(|| {
+            tag::guided_house(&avg, 320, 240, pitch, t.corners_px, t.dist_mm).filter(valid)
+        })?;
+    t.contrast_recovered = true;
+    t.paired = true;
+    Some((t, p))
+}

@@ -617,6 +617,25 @@ pub fn analyze_jpeg_stacked(
 /// the fast nearest-neighbor path. Recover the four physical ridges
 /// directly from the full exposure on a clean tag-only miss.
 fn retry_house(view: &mut VisionResult, img: &DynamicImage, gray: &[u8], pitch: f32) {
+    retry_native(view, img, gray, pitch);
+    if view.tags.len() > 1 {
+        return;
+    }
+    let Some((t, p)) = resample::shadow_pair(img, gray, view.tags.first(), pitch) else {
+        return;
+    };
+    view.charger_detected = true;
+    view.charger_source = "apriltag";
+    view.charger_size_norm = t.width_norm;
+    view.charger_cx_norm = p.corners_px.iter().map(|q| q.0).sum::<f32>() / 640. - 1.;
+    view.charger_dist_mm = p.dist_mm;
+    view.charger_pose_3d = Some(p);
+    view.tray = crate::tray_stripe::estimate(gray, 320, 240, p.corners_px);
+    view.tags.clear();
+    view.tags.push(t);
+}
+
+fn retry_native(view: &mut VisionResult, img: &DynamicImage, gray: &[u8], pitch: f32) {
     if img.width() != 400 || img.height() != 300 {
         return;
     }
