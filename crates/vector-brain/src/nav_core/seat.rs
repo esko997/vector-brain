@@ -22,7 +22,7 @@ pub(super) struct Seating {
 fn wheels(t: &TelemetryFrame) -> [i32; 2] {
     [t.encoders[0].pos, t.encoders[1].pos]
 }
-fn reverse_mm(start: [i32; 2], now: [i32; 2]) -> [f32; 2] {
+pub(super) fn reverse_mm(start: [i32; 2], now: [i32; 2]) -> [f32; 2] {
     [
         start[0].wrapping_sub(now[0]) as f32 * TICK,
         now[1].wrapping_sub(start[1]) as f32 * TICK,

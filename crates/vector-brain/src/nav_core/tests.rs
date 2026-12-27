@@ -952,7 +952,7 @@ fn a_bump_at_either_lip_needs_two_stationary_packets_after_braking() {
                 assert_eq!(a.dock_stage, Some("checking_roll"));
             } else {
                 assert!(a.motors.is_some_and(|(l, r, ..)| l < 0. && r < 0.));
-                assert!(c.rechecked_ramp);
+                assert!(c.checked_ramp_at.is_some());
                 assert!(c.rev_max_mm <= distance + 8.);
             }
         }
@@ -1176,5 +1176,69 @@ fn settling_on_tray_never_retries_bad_or_stationary_wheels() {
             }
         }
         assert!(failed, "case {case}");
+    }
+}
+
+#[test]
+fn distinct_second_lip_after_lower_ramp_check_requires_new_level_readings() {
+    for case in 0..15 {
+        let (mut c, mut t) = known_ramp(223., 115., [233, 102]);
+        let mut v = VisionOverlay::default();
+        for ms in [800, 900, 1000, 1100] {
+            if ms > 800 {
+                t.imu.accel_g[1] = -0.03;
+                t.seq += 1;
+                t.timestamp_ms = ms;
+            }
+            let a = step(&mut c, ms, &t, &v);
+            assert_eq!(a.motors.is_some(), ms == 1100);
+        }
+        assert!(c.checked_ramp_at.is_some());
+        t.seq += 8;
+        t.timestamp_ms = 1900;
+        t.encoders[0].pos = -1418;
+        t.encoders[1].pos = 1418;
+        t.cliffs = [596, 788, 235, 83];
+        t.imu.accel_g[1] = -0.28;
+        match case {
+            0 | 1 => (),
+            2 => t.encoders[1].pos = 906,
+            3 => t.timestamp_ms = 3900,
+            4 => t.timestamp_ms = 1100,
+            5 => t.cliffs[2] = 416,
+            6 => t.cliff_mask = 4,
+            7 => t.cliff_gray_mask = 8,
+            8 => t.imu.accel_g[1] = -0.44,
+            9 => v.visual_slip = true,
+            10 => t.encoders[0].pos = 1418,
+            11 => t.charger_volts = 1.5,
+            12 => t.encoders[0].pos += 80,
+            13 => c.last_seen_dist = 260.,
+            _ => c.confirmed_tray = false,
+        }
+        let a = step(&mut c, 1900, &t, &v);
+        assert!(a.stop_motors && a.motors.is_none(), "case {case}");
+        if case > 1 {
+            assert!(c.seating.is_none(), "case {case}");
+            continue;
+        }
+        assert_eq!(a.dock_stage, Some("settling_apron"));
+        t.cliffs = [380, 440, 198, 170];
+        for ms in [2000, 2100, 2200, 2300, 2400] {
+            t.seq += 1;
+            t.timestamp_ms = ms;
+            t.imu.accel_g[1] = if case == 0 { 0.03 } else { 0.19 };
+            t.imu.gyro_dps[1] = if ms == 2000 { 40. } else { 0. };
+            let b = step(&mut c, ms, &t, &v);
+            if ms == 2400 && case == 0 {
+                assert_eq!(b.motors, Some((-0.475, -0.475, 0., 0., 100)));
+            } else {
+                assert!(b.stop_motors && b.motors.is_none());
+                if b.dock_failed_reason.is_some() {
+                    assert_eq!((case, ms, b.dock_failed_reason), (1, 2300, Some("apron_limit")));
+                    break;
+                }
+            }
+        }
     }
 }

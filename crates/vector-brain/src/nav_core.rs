@@ -399,7 +399,7 @@ pub struct DockingController {
     roll_brake: Option<RollBrake>,
     seating: Option<seat::Seating>,
     confirmed_tray: bool,
-    rechecked_ramp: bool,
+    checked_ramp_at: Option<(u64, [i32; 2])>,
     rev_max_mm: f32,
     rev_trim: f32,
     rev_trim_seq: Option<u32>,
@@ -452,7 +452,7 @@ impl Default for DockingController {
             roll_brake: None,
             seating: None,
             confirmed_tray: false,
-            rechecked_ramp: false,
+            checked_ramp_at: None,
             rev_max_mm: 270.0,
             rev_trim: 0.0,
             rev_trim_seq: None,
@@ -1284,7 +1284,7 @@ impl DockingController {
                     self.rev_trim = 0.0;
                     self.rev_trim_seq = None;
                     self.roll_brake = None;
-                    self.rechecked_ramp = false;
+                    self.checked_ramp_at = None;
                     // Cap blind reverse travel tightly to standoff + 85mm (max 300mm) so a
                     // missed dock entry NEVER backs 20cm past the charger under nearby furniture!
                     self.rev_max_mm = (self.last_seen_dist + 85.0).clamp(215.0, 300.0);
@@ -1392,7 +1392,7 @@ impl DockingController {
                 let near_apron = continuing_ramp
                     && (24.0..=62.0).contains(&(self.last_seen_dist - rev_traveled_mm));
                 let min_front = if near_apron { 100 } else { 300 };
-                let ramp = self.confirmed_tray && !self.rechecked_ramp && self.turn_aim.is_some()
+                let on_tray = self.confirmed_tray && self.turn_aim.is_some()
                     && (55.0..=225.0).contains(&rev_traveled_mm)
                     && (24.0..=120.0).contains(&(self.last_seen_dist - rev_traveled_mm))
                     && rev_yaw_deflect.abs() < 0.08
@@ -1404,22 +1404,36 @@ impl DockingController {
                         let dr = origin[1].abs_diff(cur_enc[1]);
                         dl.abs_diff(dr) as f32 * 0.1269 < 14.0
                     });
-                // The head IMU can still be pitching rapidly 200 ms after a
-                // late lip strike. A dynamic sample cannot prove a rail tilt.
-                // Only enter from an existing ramp brake, with both treads
-                // advancing, straight and fully over the tray. Keep braking.
-                if near_apron && ramp && !timed_out && !left_stalled && !right_stalled
+                let ramp = self.checked_ramp_at.is_none() && on_tray;
+                // The upper lip can produce a single prolonged pitch oscillation
+                // or a distinct second bump well after a level lower ramp check.
+                // Never reuse the old check at the same obstruction. Both treads
+                // must have reversed independently since that stationary sample.
+                let pitching = near_apron && ramp && (0.12..0.48).contains(&roll)
+                    && telem.imu.gyro_dps[1].abs() > 15.0
+                    && self.roll_brake.is_some_and(|b| (180..400).contains(&now_ms.saturating_sub(b.start_ms)));
+                let second_lip = on_tray && rail_climb_roll && roll < 0.42
+                    && self.roll_brake.is_none()
+                    && (24.0..=62.0).contains(&(self.last_seen_dist - rev_traveled_mm))
+                    && self.checked_ramp_at.is_some_and(|(ms, at)| {
+                        let [l, r] = seat::reverse_mm(at, cur_enc);
+                        (250..=2500).contains(&telem.timestamp_ms.saturating_sub(ms))
+                            && l.min(r) >= 22. && (l - r).abs() < 8.
+                    });
+                // Entry only brakes. Seating requires new, stationary, level
+                // telemetry before every individual motor command.
+                if (pitching || second_lip) && !timed_out && !left_stalled && !right_stalled
                     && self.partial_since.is_none() && telem.charger_volts < 0.6
                     && rev_traveled_mm >= 145. && !vis.visual_slip
-                    && telem.safety_trip == SafetyTrip::None && (0.12..0.48).contains(&roll)
-                    && telem.imu.gyro_dps[1].abs() > 15.0
-                    && self.roll_brake.is_some_and(|b| (180..400).contains(&now_ms.saturating_sub(b.start_ms)))
+                    && telem.safety_trip == SafetyTrip::None
+                    && !telem.button_pressed && telem.battery_flags & 0x8078 == 0
                 {
                     self.seating = Some(seat::Seating::new(now_ms, telem, pose.yaw_rad,
                         (self.last_seen_dist.min(self.rev_max_mm) - rev_traveled_mm).max(0.)));
                     act.stop_motors = true;
                     act.dock_stage = Some("settling_apron");
-                    act.log = Some(("dock", format!("Holding for pitch to settle at {rev_traveled_mm:.0}mm")));
+                    let reason = if second_lip { "second lip" } else { "pitch" };
+                    act.log = Some(("dock", format!("Holding for {reason} to settle at {rev_traveled_mm:.0}mm")));
                     return act;
                 }
                 let rocking = ramp && self.roll_brake.is_some_and(|b| now_ms.saturating_sub(b.start_ms) < 200);
@@ -1453,7 +1467,7 @@ impl DockingController {
                     if !unresolved_roll {
                         act.dock_stage = Some(self.stage.as_str());
                         if ramp {
-                            self.rechecked_ramp = true;
+                            self.checked_ramp_at = Some((telem.timestamp_ms, cur_enc));
                             self.rev_max_mm = self.rev_max_mm.min(self.last_seen_dist + 8.0);
                             act.log = Some(("dock", "Level at rest on ramp, continuing reverse".into()));
                         } else {
@@ -1465,10 +1479,26 @@ impl DockingController {
                     act.dock_snag = rail_snag || unresolved_roll;
                     act.stop_motors = true;
                     self.retries += 1;
+                    let snag_reason = if right_stalled && !left_stalled {
+                        "snagged right rail (shift left)"
+                    } else if left_stalled && !right_stalled {
+                        "snagged left rail (shift right)"
+                    } else if ramp_twist {
+                        "twisted on ramp"
+                    } else if rail_climb_roll || rev_yaw_deflect.abs() > 0.26 {
+                        "climbed side rail"
+                    } else if unresolved_roll {
+                        "could not confirm level chassis"
+                    } else if rail_snag {
+                        "snagged rail"
+                    } else {
+                        "missed contacts"
+                    };
                     if self.retries >= 5 {
                         act.log = Some((
                             "dock",
-                            "Docking retry limit (5) reached; stopping safely".to_string(),
+                            format!("Docking retry limit (5) reached, {snag_reason} at {rev_traveled_mm:.0}mm (roll={:+.2}g yaw={:+.1}deg IR={:?})",
+                                telem.imu.accel_g[1], rev_yaw_deflect.to_degrees(), telem.cliffs),
                         ));
                         act.stop_motors = true;
                         act.next_mode = Some(AutonomyMode::Idle);
@@ -1510,25 +1540,10 @@ impl DockingController {
                         }
                         self.last_attempt_axis_err = Some(abs_err);
                         self.align_maneuvers = 0; // Fresh centerline budget on retry!
-                        let snag_reason = if right_stalled && !left_stalled {
-                            "snagged right rail (shift left)"
-                        } else if left_stalled && !right_stalled {
-                            "snagged left rail (shift right)"
-                        } else if ramp_twist {
-                            "twisted on ramp"
-                        } else if rail_climb_roll || rev_yaw_deflect.abs() > 0.26 {
-                            "climbed side rail"
-                        } else if unresolved_roll {
-                            "could not confirm level chassis"
-                        } else if rail_snag {
-                            "snagged rail"
-                        } else {
-                            "missed contacts"
-                        };
                         act.log = Some((
                             "dock",
                             format!(
-                                "Dock attempt {}/4 {} at {:.0}mm (roll={:+.2}g yaw={:+.1}deg IR={:?}) -> checking pullout",
+                                "Dock attempt {}/5 {} at {:.0}mm (roll={:+.2}g yaw={:+.1}deg IR={:?}) -> checking pullout",
                                 self.retries, snag_reason, rev_traveled_mm, telem.imu.accel_g[1],
                                 rev_yaw_deflect.to_degrees(), telem.cliffs
                             ),
