@@ -168,3 +168,90 @@ fn a_stale_tilted_or_stalled_apron_cannot_issue_another_pulse() {
         }
     }
 }
+
+fn unposed(cx: f32) -> (DockingController, TelemetryFrame, VisionOverlay) {
+    let c = DockingController {
+        active: true,
+        stage: DockStage::Approaching,
+        ..Default::default()
+    };
+    let mut t = TelemetryFrame {
+        cliffs: [712, 849, 606, 672],
+        ..Default::default()
+    };
+    t.imu.accel_g = [-0.96, -0.047, 0.21];
+    t.prox.raw_range_mm = 207;
+    t.prox.signal_rate_mcps = 8640;
+    let mut v = image(1, 100, 0.);
+    v.charger_source = "apriltag".into();
+    v.charger_pose_3d = None;
+    v.charger_cx_norm = cx;
+    v.detected_tags.push(crate::state::DetectedTagUi {
+        id: 0,
+        bit_errors: 0,
+        paired: false,
+        quad: Some([(0.59, 0.34), (0.71, 0.33), (0.71, 0.48), (0.59, 0.48)]),
+        cx_norm: cx,
+        cy_norm: -0.18,
+        dist_mm: 206.5,
+    });
+    (c, t, v)
+}
+#[test]
+fn off_center_id_can_only_turn_in_place_after_three_still_views() {
+    for cx in [0.297, -0.181] {
+        let (mut c, mut t, mut v) = unposed(cx);
+        for i in 1..=3 {
+            t.seq += 1;
+            t.timestamp_ms = i * 210;
+            v.frame_seq = i;
+            v.frame_ms = t.timestamp_ms;
+            let a = step(&mut c, t.timestamp_ms, &t, &v);
+            if i < 3 {
+                assert!(a.stop_motors && a.motors.is_none());
+                assert!(step(&mut c, t.timestamp_ms + 100, &t, &v).motors.is_none());
+            } else {
+                let (l, r, _, _, ttl) = a.motors.unwrap();
+                assert_eq!(l, -r);
+                assert!(l * cx > 0. && ttl <= 125);
+            }
+        }
+        assert_eq!(c.stage, DockStage::Approaching);
+        // A delayed sighting from the turn cannot be the next observation.
+        v.frame_ms = 820;
+        v.frame_seq += 1;
+        assert!(step(&mut c, 990, &t, &v).motors.is_none());
+    }
+}
+#[test]
+fn off_center_id_rejects_stale_unreliable_or_unsafe_turns() {
+    for case in 0..15 {
+        let (mut c, mut t, mut v) = unposed(0.297);
+        for i in 1..=6 {
+            t.seq += 1;
+            t.timestamp_ms = i * 200;
+            v.frame_seq = i;
+            v.frame_ms = t.timestamp_ms;
+            match case {
+                0 => t.prox.raw_range_mm = 95,
+                1 => t.cliffs[1] = 230,
+                2 => t.cliff_gray_mask = 4,
+                3 => t.imu.gyro_dps[2] = 18.,
+                4 => t.battery_flags = 8,
+                5 => t.charger_volts = 1.,
+                6 => v.detected_tags[0].bit_errors = 1,
+                7 => v.detected_tags[0].dist_mm = 149.,
+                8 => v.detected_tags[0].id = 1,
+                9 => v.frame_seq = 1,
+                10 => v.frame_ms = 100,
+                11 => t.encoders[2].pos += 3,
+                12 => t.safety_trip = SafetyTrip::Cliff,
+                13 => t.button_pressed = true,
+                14 => v.center_floor_blocked_mm = Some(90.),
+                _ => unreachable!(),
+            }
+            let a = step(&mut c, t.timestamp_ms, &t, &v);
+            assert!(a.motors.is_none() && a.stop_motors, "{case} {i} {a:?}");
+        }
+    }
+}

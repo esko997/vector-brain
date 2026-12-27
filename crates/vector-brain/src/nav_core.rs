@@ -2,6 +2,7 @@
 //! Shared verbatim between the real `vector-brain` autonomy loop and the headless `vector-sim`
 //! physics simulator so every improvement tested in simulation runs identically on the real robot.
 
+mod center;
 mod lip;
 mod ramp;
 mod roll;
@@ -404,6 +405,7 @@ pub struct DockingController {
     roll_brake: Option<RollBrake>,
     seating: Option<seat::Seating>,
     tagged: bool,
+    center_tag: center::Center,
     confirmed_tray: bool,
     paired_turn: bool,
     ramp_entry: ramp::Entry,
@@ -463,6 +465,7 @@ impl Default for DockingController {
             roll_brake: None,
             seating: None,
             tagged: false,
+            center_tag: center::Center::default(),
             confirmed_tray: false,
             paired_turn: false,
             ramp_entry: ramp::Entry::default(),
@@ -645,6 +648,10 @@ impl DockingController {
         let fresh_pose_3d = stripe.or(vis.charger_pose_3d).filter(|_| {
             charger_seen && vis.frame_seq != 0 && vis.frame_ms <= now_ms && now_ms - vis.frame_ms <= 700
         });
+
+        if !charger_seen || fresh_pose_3d.is_some() || self.stage != DockStage::Approaching {
+            self.center_tag.clear();
+        }
 
         // A single 65 ms pulse changed resting pitch by 0.26 rad.
         // Do not chase transient acceleration while turning or on the ramp.
@@ -903,6 +910,12 @@ impl DockingController {
                 if is_tag && fresh_pose_3d.is_none() && (est_dist < 255.
                     || range.is_some_and(|mm| mm < 185)) {
                     self.standoff = StandoffViews::default();
+                    if let Some(correction) = self.center_tag.observe(now_ms, telem, vis) {
+                        self.observe_after_ms = now_ms + 330;
+                        self.rejected_since = None;
+                        self.evidence = PoseEvidence::default();
+                        return correction;
+                    }
                     act.stop_motors = true;
                     act.dock_stage = Some("checking_axis");
                     let start = *self.rejected_since.get_or_insert(now_ms);
