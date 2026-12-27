@@ -2618,10 +2618,12 @@ mod tests {
                         assert!(!r.docked && d.partial_contact_ticks > 0);
                         assert_eq!(r.final_stage, "ramp_partial_contact");
                     } else if r.seed == 1611 {
-                        // Known miss at the long stripe: the fronts darken before
-                        // the second rear sensor reaches a recessed dark bay.
-                        assert!(!r.docked);
-                        assert_eq!(r.final_stage, "ramp_footprint");
+                        // A better turn now clears the long stripe on the first try.
+                        // The footprint rejection itself is tested on fixed IR samples.
+                        assert!(r.docked && r.retries == 0 && r.spins == 1);
+                        assert_eq!(d.partial_contact_ticks, 0);
+                        assert_eq!(d.one_wheel_rail_snags, 0);
+                        assert!(r.final_y_mm.abs() <= 10. && r.final_yaw_deg.abs() <= 8.);
                     } else if r.seed == 1614 || r.seed == 1615 {
                         assert!(!r.docked && r.retries == 0);
                         assert_eq!(r.final_stage,

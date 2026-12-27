@@ -34,7 +34,7 @@ The default, direct, hardware, stripe, ramp, seat and lip suites omit the paper 
 | 1605, 1606 | Rail tilt or twist | Stop without a success |
 | 1607, 1608 | Sheet displaced sideways by 34 mm or upwards by 32 mm | Read ID, reject pairing, no reverse pivot or retries |
 | 1609, 1610 | Different tag or obsolete artwork | No ID 0 lock. The real house remains available to the untagged controller |
-| 1611 | Off-center entry with an unusually long bright strip | Known miss. Fronts darken before both rears reach the dark bay. The robot holds short of the pads |
+| 1611 | Off-center entry with an unusually long bright strip | Require a first-try dock, no snag or partial voltage, within 10 mm and 8 degrees. A separate fixed infrared test rejects an early front drop over a bright rear channel |
 | 1612 | Centered entry, no visible stripe, zero volts until contact | Dock using measured seating pulses |
 | 1613 | Offset entry with a recessed rear bay and upper lip oscillation | Dock using measured seating pulses |
 | 1614, 1615 | Sustained tilt or stalled tread progress | Stop without another attempt |

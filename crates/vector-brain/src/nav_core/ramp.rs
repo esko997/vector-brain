@@ -298,6 +298,19 @@ mod tests {
         assert_eq!(c.footprint(split, 31.), None);
         assert_eq!(c.footprint([704, 852, 420, 143], 25.), Some(Band::Stripe));
         c.last_band = Band::Stripe;
+        // Old path through the long-stripe fixture. Both front sensors
+        // darkened while one rear was still bright. Brake even at rest.
+        let mut blocked = c;
+        let mut sample = t.clone();
+        sample.seq += 1;
+        sample.timestamp_ms += 310;
+        sample.encoders[0].pos -= 435;
+        sample.encoders[1].pos += 435;
+        sample.imu.accel_g = [-1., 0., 0.];
+        sample.cliffs = [145, 145, 415, 135];
+        let action = blocked.step(710, &sample, 0., false);
+        assert!(action.stop_motors && action.motors.is_none());
+        assert_eq!(action.dock_failed_reason, Some("ramp_footprint"));
         assert_eq!(c.footprint([704, 852, 219, 420], 31.), None);
         assert_eq!(c.footprint([148, 152, 406, 228], 31.), None);
         assert_eq!(c.footprint([704, 852, 311, 228], 31.), None);
