@@ -4,6 +4,7 @@
 
 mod camera_fixture;
 mod field_tray;
+mod pivot;
 mod render;
 mod sim;
 mod stream;
@@ -1834,8 +1835,21 @@ fn main() {
         args.get(i+1).and_then(|s| s.parse::<u32>().ok())
             .expect("--varied-batch requires an unsigned integer")
     });
+    let pivot = args.iter().position(|s| s == "--pivot-profile").map(|i| {
+        assert!(args.iter().any(|s| s == "--varied-approach"),
+            "--pivot-profile requires --varied-approach");
+        args.get(i + 1).and_then(|s| pivot::Profile::parse(s))
+            .expect("--pivot-profile requires lower, median or upper")
+    });
     let suite = if args.iter().any(|s| s == "--varied-approach") {
-        stream::varied(batch.unwrap_or(0))
+        let mut scenarios = stream::varied(batch.unwrap_or(0));
+        if let Some(profile) = pivot {
+            for (_, cfg) in &mut scenarios {
+                cfg.scenario = profile.name().into();
+                cfg.hardware.as_mut().expect("varied hardware").pivot = Some(profile);
+            }
+        }
+        scenarios
     } else if args.iter().any(|s| s == "--stream-approach") {
         stream::suite()
     } else if args.iter().any(|s| s == "--offset-approach") {

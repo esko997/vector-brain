@@ -115,6 +115,7 @@ pub struct HardwareProfile {
     /// optical elevation and pose-solver pitch.
     pub camera_stream: Option<crate::stream::Camera>,
     pub image_dir: Option<std::path::PathBuf>,
+    pub pivot: Option<crate::pivot::Profile>,
 }
 
 /// Opt-in ramp-transition sensor & dynamics profile for `--ramp-alcove` stress tests.
@@ -315,6 +316,7 @@ impl Default for HardwareProfile {
             paired_tag: None,
             camera_stream: None,
             image_dir: None,
+            pivot: None,
         }
     }
 }
@@ -1424,6 +1426,11 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
             } else {
                 (eff_l * MAX_WHEEL_MM_S * cfg.left_wheel_scale * seat_pulse_scale,
                  eff_r * MAX_WHEEL_MM_S * cfg.right_wheel_scale * seat_pulse_scale)
+            };
+            let (vl, vr) = if docking.stage == vector_brain::nav_core::DockStage::Spinning180 {
+                hw.and_then(|h| h.pivot).map_or((vl, vr), |profile| profile.velocities(vl, vr))
+            } else {
+                (vl, vr)
             };
             // Shag rug / slip zone attenuates true body motion while wheel encoders keep spinning!
             let slip = world.slip_factor(true_x, true_y);
