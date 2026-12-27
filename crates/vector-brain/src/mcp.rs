@@ -148,6 +148,7 @@ pub fn tools_list() -> Value {
                         "max_run_mins": { "type": "integer", "description": "Max patrol duration before docking (2..25)" },
                         "min_launch_volts": { "type": "number" },
                         "silent_night_mode": { "type": "boolean" },
+                        "short_survey": { "type": "boolean", "description": "Return at the end of the guarded departure without entering free exploration. This does not limit docking maneuvers." },
                         "reset_failures": { "type": "boolean" }
                     },
                     "required": ["action"]
@@ -536,6 +537,9 @@ async fn call_tool(state: Arc<BrainState>, name: &str, args: Value) -> Value {
                     }
                     if let Some(sn) = args["silent_night_mode"].as_bool() {
                         s.silent_night_mode = sn;
+                    }
+                    if let Some(short) = args["short_survey"].as_bool() {
+                        s.short_survey = short;
                     }
                     if args["reset_failures"].as_bool().unwrap_or(false) {
                         s.consecutive_dock_failures = 0;

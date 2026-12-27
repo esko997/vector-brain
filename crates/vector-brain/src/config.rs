@@ -18,6 +18,10 @@ pub struct MappingSchedule {
     pub min_launch_volts: f32,
     /// Keep chirps/speech silent & cruise headlight off during scheduled runs (docking light still activates)
     pub silent_night_mode: bool,
+    /// End the outbound leg at the first verified clearance of the dock.
+    /// This limits exploration. Return maneuvers can leave the departure lane.
+    #[serde(default)]
+    pub short_survey: bool,
     /// Epoch ms when the last scheduled run launched
     #[serde(default)]
     pub last_run_ms: u64,
@@ -39,6 +43,7 @@ impl Default for MappingSchedule {
             max_run_mins: 8,
             min_launch_volts: 4.00,
             silent_night_mode: true,
+            short_survey: false,
             last_run_ms: 0,
             consecutive_dock_failures: 0,
             completed_runs: 0,
@@ -471,6 +476,21 @@ impl BrainConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_schedules_load_without_short_surveys_and_new_ones_preserve_launch_limits() {
+        let mut value = serde_json::to_value(MappingSchedule::default()).unwrap();
+        value.as_object_mut().unwrap().remove("short_survey");
+        let mut s: MappingSchedule = serde_json::from_value(value).unwrap();
+        assert!(!s.short_survey && !s.enabled);
+        s.short_survey = true;
+        s.interval_mins = 1;
+        s.sanitize();
+        let s: MappingSchedule = serde_json::from_value(serde_json::to_value(s).unwrap()).unwrap();
+        assert!(s.short_survey && !s.enabled);
+        assert_eq!(s.interval_mins, 20);
+        assert!(!s.due_to_launch(10_000_000, 0, true, 4.08));
+    }
 
     #[test]
     fn mapping_schedule_window_interval_and_circuit_breaker() {

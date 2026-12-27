@@ -147,6 +147,7 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
     // Scheduled patrol state
     let mut scheduled_run_deadline: Option<Instant> = None;
     let mut scheduled_silent = false;
+    let mut scheduled_short = false;
 
     let mut tick = tokio::time::interval(Duration::from_millis(100));
 
@@ -470,6 +471,7 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
         if scheduled_run_deadline.is_some() && !state.dock_stats.read().await.active_run_scheduled {
             scheduled_run_deadline = None;
             scheduled_silent = false;
+            scheduled_short = false;
         }
         let quiet = cfg.is_quiet_hours_now();
         let fl_policy = *state.flashlight_policy.read().await;
@@ -659,7 +661,7 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                         sched.due_to_launch(now_epoch, local_hour, power_verified, v)
                     }) {
                     sched.last_run_ms = now_epoch;
-                    let timing = (sched.max_run_mins, sched.silent_night_mode);
+                    let timing = (sched.max_run_mins, sched.silent_night_mode, sched.short_survey);
                     drop(sched);
                     state.journal.stop_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     state.dock_stats.write().await.active_run_scheduled = true;
@@ -669,7 +671,13 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                     None
                 }
             };
-            if let Some((max_mins, silent)) = launch {
+            if let Some((max_mins, silent, short)) = launch {
+                // Capture the starting packet here. A contact dropout between
+                // selecting the run and the next tick must never skip rollout.
+                exploring = true;
+                departure = Some((Instant::now(), departure::Departure::new(&telem)));
+                roam_sub = RoamSubState::DockRollout;
+                scheduled_short = short;
                 scheduled_run_deadline = Some(Instant::now() + Duration::from_secs(max_mins as u64 * 60));
                 scheduled_silent = silent;
                 state.save_schedule().await;
@@ -678,8 +686,8 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                     .log(
                         "schedule",
                         format!(
-                            "Launching scheduled mapping patrol (max {}m, silent={})",
-                            max_mins, silent
+                            "Launching scheduled mapping patrol (max {}m, silent={}, short={})",
+                            max_mins, silent, short
                         ),
                     )
                     .await;
@@ -928,7 +936,12 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                             departure = None;
                             action.stop_motors = true;
                             action.log = Some(("map", format!("Cleared charger after {dist:.0}mm")));
-                            if state.map.read().await.charger_keyframes.is_empty() {
+                            if scheduled_short && scheduled_run_deadline.is_some() {
+                                action.log = Some(("schedule", format!(
+                                    "Short survey cleared the dock after {dist:.0}mm, returning home"
+                                )));
+                                action.next_mode = Some(AutonomyMode::ReturningHome);
+                            } else if state.map.read().await.charger_keyframes.is_empty() {
                                 sweep_anchor_yaw = normalize_angle(pose.yaw_rad + std::f32::consts::PI);
                                 roam_sub = RoamSubState::CaptureChargerTurn;
                                 roam_state_until = Instant::now() + Duration::from_millis(2600);
@@ -1566,6 +1579,9 @@ async fn apply_nav_action(
         if *state.mode.read().await == source {
             state.journal.stop_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             state.cancel_route_locked(&mut guard, next).await;
+            if source == AutonomyMode::CuriousRoam && next == AutonomyMode::ReturningHome {
+                state.nav_waypoints.write().await.clear();
+            }
             state.set_mode_locked(next).await;
         }
     }

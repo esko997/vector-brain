@@ -161,6 +161,7 @@ input[type="range"] { flex: 1; accent-color: var(--accent); }
       <label>Every <input id="schInt" type="number" min="20" max="720" value="90" style="width:48px;background:#0c1118;color:var(--text);border:1px solid #263549;border-radius:5px;padding:3px 4px">m</label>
       <label>Max <input id="schMax" type="number" min="2" max="25" value="8" style="width:40px;background:#0c1118;color:var(--text);border:1px solid #263549;border-radius:5px;padding:3px 4px">m</label>
       <label><input id="schSilent" type="checkbox" checked> Silent</label>
+      <label title="Return after clearing the base. Docking may take more space."><input id="schShort" type="checkbox"> Short survey · return after rollout</label>
       <button onclick="saveSchedule()">Save</button>
     </div>
 
@@ -294,6 +295,7 @@ function applyScheduleUi(sched, ds, forceInputs=false) {
       document.getElementById('schInt').value = sched.interval_mins ?? 90;
       document.getElementById('schMax').value = sched.max_run_mins ?? 8;
       document.getElementById('schSilent').checked = sched.silent_night_mode !== false;
+      document.getElementById('schShort').checked = sched.short_survey === true;
       schedHydrated = true;
     }
   }
@@ -305,19 +307,26 @@ function applyScheduleUi(sched, ds, forceInputs=false) {
   }
 }
 async function toggleSchedule() {
-  const res = await postJson('/api/schedule', { enabled: !schedEnabled, reset_failures: true });
+  const change = schedEnabled ? {enabled:false} : {...scheduleInputs(), enabled:true, reset_failures:true};
+  const res = await postJson('/api/schedule', change);
   applyScheduleUi(res.schedule, res.dock_stats, true);
 }
-async function saveSchedule() {
-  const res = await postJson('/api/schedule', {
-    enabled: schedEnabled,
-    start_hour: parseInt(document.getElementById('schStart').value, 10) || 23,
-    end_hour: parseInt(document.getElementById('schEnd').value, 10) || 6,
+function scheduleInputs() {
+  const hour = (id, fallback) => {
+    const value = parseInt(document.getElementById(id).value, 10);
+    return Number.isFinite(value) ? Math.max(0, Math.min(23, value)) : fallback;
+  };
+  return {
+    start_hour: hour('schStart', 23),
+    end_hour: hour('schEnd', 6),
     interval_mins: parseInt(document.getElementById('schInt').value, 10) || 90,
     max_run_mins: parseInt(document.getElementById('schMax').value, 10) || 8,
     silent_night_mode: document.getElementById('schSilent').checked,
-    reset_failures: true
-  });
+    short_survey: document.getElementById('schShort').checked
+  };
+}
+async function saveSchedule() {
+  const res = await postJson('/api/schedule', scheduleInputs());
   applyScheduleUi(res.schedule, res.dock_stats, true);
 }
 async function cycleFlashlight() {

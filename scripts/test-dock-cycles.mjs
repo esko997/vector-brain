@@ -16,10 +16,11 @@ const two = options.includes('--two-cycles');
 const trace = options.includes('--trace');
 const stripe = !options.includes('--no-stripe');
 const powerCheck = options.includes('--power-check');
+const short = options.includes('--short-survey');
 const firstReadyMs = powerCheck ? 13500 : 5000;
 if (!simPath || typeof WebSocket === 'undefined' ||
-    options.some(o => !['--two-cycles', '--trace', '--no-stripe', '--power-check'].includes(o))) {
-  throw Error('node scripts/test-dock-cycles.mjs BRAIN SIM [--two-cycles] [--no-stripe] [--power-check] [--trace]');
+    options.some(o => !['--two-cycles', '--trace', '--no-stripe', '--power-check', '--short-survey'].includes(o))) {
+  throw Error('node scripts/test-dock-cycles.mjs BRAIN SIM [--two-cycles] [--no-stripe] [--power-check] [--short-survey] [--trace]');
 }
 
 for (const path of [brainPath, simPath]) accessSync(resolve(path), constants.X_OK);
@@ -130,7 +131,7 @@ function sample() {
     e.pos+=e.delta;
     e.timestamp=now>>>0;
   }
-  if(x < -20 || x>610 || Math.abs(y)>105) fault=Error('Left the test corridor at '+pos());
+  if(x < -20 || x>(short ? 510 : 610) || Math.abs(y)>105) fault=Error('Left the test corridor at '+pos());
   const contact=x<=26 && Math.abs(y)<=10 && Math.abs(yaw)<.24;
   if(contact!==t.on_charger) {
     if(contact){
@@ -144,7 +145,7 @@ function sample() {
     }
     t.on_charger=contact;
   }
-  if(x>=442 && !turnBack){turnBack=true;log('Survey limit reached, simulate low reading',pos())}
+  if(!short && x>=442 && !turnBack){turnBack=true;log('Survey limit reached, simulate low reading',pos())}
   t.charger_volts=contact?5.02:0;
   t.battery_flags=contact?3:0;
   t.battery_volts=contact?(departures&&now-onSince<30000?3.89:4.06):(turnBack?3.61:4.06);
@@ -200,9 +201,17 @@ async function test() {
   send({type:'hello',esn:'sim',hw_version:2,lcd_width:184,lcd_height:96,os_version:'fixture'});
   last=Date.now();onSince=last;
   tick=setInterval(()=>{try{sample()}catch(e){fault=e}},25);
+  // Saving the short option must leave a disabled schedule disabled.
+  if(short) {
+    const saved=await api('schedule',{short_survey:true});
+    assert.equal(saved.schedule.short_survey,true);
+    assert.equal(saved.schedule.enabled,false);
+  }
   const settings=await api('schedule',{enabled:true,start_hour:0,end_hour:0,interval_mins:20,
     max_run_mins:2,min_launch_volts:4.0,silent_night_mode:true});
   assert.equal(settings.schedule.enabled,true);
+  if(short)assert.equal(settings.schedule.short_survey,true);
+  const shortReturns = new Set();
   let stage='',lastState='',lastLog=0;
   for(;;){
     check();
@@ -212,6 +221,10 @@ async function test() {
     if(lastState!==mode+' '+stage){
       lastState=mode+' '+stage;
       log(lastState,pos(),status.dock_stats.last_result);
+    }
+    if(short) for(const l of status.logs) {
+      if(l.kind==='schedule' && l.message.includes('Short survey cleared the dock'))shortReturns.add(l.ts_ms);
+      if(l.kind==='battery' && l.message.includes('Low battery'))throw Error('Unexpected low trigger');
     }
     if(trace) for(const l of status.logs) {
       if(l.ts_ms<=lastLog)continue;
@@ -225,6 +238,7 @@ async function test() {
     if(schedule.completed_runs>completed){
       completed=schedule.completed_runs;
       assert.equal(completed,departures);
+      if(short)assert.equal(shortReturns.size,completed, 'Each launch should clear the ramp and request home immediately');
       assert.equal(d.successes,completed);assert.equal(d.attempts,completed);
       assert.equal(d.last_result,'docked');assert.equal(d.active_run_scheduled,false);
       assert.ok(t.on_charger && Date.now()-onSince>=4900);

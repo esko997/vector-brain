@@ -472,6 +472,9 @@ async fn api_set_schedule(
         if let Some(sn) = body["silent_night_mode"].as_bool() {
             s.silent_night_mode = sn;
         }
+        if let Some(short) = body["short_survey"].as_bool() {
+            s.short_survey = short;
+        }
         if body["reset_failures"].as_bool().unwrap_or(false) {
             s.consecutive_dock_failures = 0;
         }
@@ -485,13 +488,14 @@ async fn api_set_schedule(
         .log(
             "schedule",
             format!(
-                "Updated mapping schedule: enabled={} window={:02}:00-{:02}:00 every {}m (max {}m, silent={})",
+                "Updated mapping schedule: enabled={} window={:02}:00-{:02}:00 every {}m (max {}m, silent={}, short={})",
                 schedule.enabled,
                 schedule.start_hour,
                 schedule.end_hour,
                 schedule.interval_mins,
                 schedule.max_run_mins,
-                schedule.silent_night_mode
+                schedule.silent_night_mode,
+                schedule.short_survey
             ),
         )
         .await;
