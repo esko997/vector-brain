@@ -129,6 +129,8 @@ try{
  assert.equal((await api('journal?window=bad')).ok,false);
  assert.equal((await api('routes/save',{...route,epoch:epoch+1})).ok,false);
  assert.equal((await api('routes/save',{...route,points:[]})).ok,false);
+ const target={epoch,x_mm:360,y_mm:0};
+ assert.equal((await api('goto',target)).ok,false,'offline Go To');
  const first=await api('routes/save',route);assert.equal(first.ok,true);
  const old={id:first.route.id,revision:first.route.revision};
  const second=await api('routes/save',{...route,...old});
@@ -141,9 +143,16 @@ try{
  await finish();await boot();
  assert.equal((await journal()).routes[0].revision,id.revision);
  await connect();
+ assert.equal((await api('map')).goto_blocked,null);
+ assert.match((await api('goto',target)).error,/hazard/);
  assert.match((await api('routes/preview',route)).error,/hazard/);
  assert.equal((await play(id)).ok,false);
  assert.equal((await api('journal/anchor',{epoch,id:'edge',x_mm:null,y_mm:null})).ok,true);
+ for (const bad of [{},{epoch,x_mm:37},{...target,y_mm:'0'},{...target,x_mm:1e30},
+     {...target,epoch:epoch+1},{...target,epoch:null},{...target,place:'dock'},{place:' '},{place:'nowhere'}]) {
+  assert.equal((await api('goto',bad)).ok,false,JSON.stringify(bad));
+ }
+ assert.ok(['idle','charging'].includes((await journal()).live.mode));
  const path=await api('routes/preview',{...route,return_home:true});
  assert.equal(path.ok,true,JSON.stringify(path));
  assert.deepEqual(path.path.map(v=>v.x_mm),[0,210,360,210]);
@@ -158,6 +167,9 @@ try{
   assert.ok(cmd.ttl_ms<=165&&cmd.left>0&&cmd.right>0);
  }
  await start();
+ assert.match((await api('map')).goto_blocked,/activity/);
+ assert.equal((await api('goto',target)).ok,false);
+ assert.equal((await journal()).live.mode,'following_route');
  assert.equal((await api('routes/delete',{epoch,...id})).ok,false);
  await stop();await safeStop();
  await start();source.cliff_mask=1;await safeStop();source.cliff_mask=0;
@@ -203,5 +215,16 @@ try{
  const metrics=await (await fetch(base+'/metrics')).text();
  assert.match(metrics,/vector_route_active 0/);
  assert.doesNotMatch(metrics,/Window route|Door|sim\b/);
+ await until('settled after route',async()=>!(await journal()).live.blocked);
+ integrate=false;
+ const accepted=await api('goto',target);
+ assert.equal(accepted.ok,true,JSON.stringify(accepted));
+ assert.ok(accepted.waypoints>0);
+ assert.equal((await api('goto',{place:'dock'})).ok,false);
+ await api('mode',{mode:'idle'});
+ await api('mode',{mode:'visual_docking'});
+ assert.equal((await api('goto',target)).ok,false);
+ assert.equal((await journal()).live.mode,'visual_docking');
+ await api('mode',{mode:'idle'});
  console.log('Passed isolated HTTP, WebSocket, editor, epochs, persistence, route start, Stop, cliff, camera, telemetry and disconnect tests.');
 }finally{await finish();rmSync(dir,{recursive:true,force:true})}

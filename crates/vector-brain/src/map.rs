@@ -389,8 +389,13 @@ impl SpatialMap {
     }
 
     pub fn world_to_cell(x_mm: f32, y_mm: f32) -> Option<(usize, usize)> {
-        let cx = (x_mm / CELL_MM).round() as isize + (GRID_W as isize / 2);
-        let cy = (y_mm / CELL_MM).round() as isize + (GRID_H as isize / 2);
+        if !x_mm.is_finite() || !y_mm.is_finite() {
+            return None;
+        }
+        // Client coordinates may saturate an integer cast. Reject them
+        // before adding the centre offset can wrap or panic.
+        let cx = ((x_mm / CELL_MM).round() as isize).checked_add(GRID_W as isize / 2)?;
+        let cy = ((y_mm / CELL_MM).round() as isize).checked_add(GRID_H as isize / 2)?;
         if cx >= 0 && cy >= 0 && (cx as usize) < GRID_W && (cy as usize) < GRID_H {
             Some((cx as usize, cy as usize))
         } else {

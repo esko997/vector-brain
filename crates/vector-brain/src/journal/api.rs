@@ -114,11 +114,7 @@ async fn journal(State(state): State<Shared>, Query(q): Query<Window>) -> Json<V
     let connected = state.body_connected().await;
     let mode = *state.mode.read().await;
     let quiet = state.cfg.read().await.is_quiet_hours_now();
-    let block = if !matches!(mode, AutonomyMode::Charging | AutonomyMode::Idle) {
-        Some("Another activity is running.".to_owned())
-    } else {
-        state.route_input(true).await.err()
-    };
+    let block = state.launch_blocker().await;
     let telemetry = state.telemetry.read().await;
     Json(json!({
         "version":1,"epoch":epoch,"window":window,"since_ms":since,"now_ms":now,

@@ -168,7 +168,9 @@ async fn api_snapshot(State(state): State<Arc<BrainState>>) -> Response {
 
 async fn api_map(State(state): State<Arc<BrainState>>) -> Json<Value> {
     let summary = state.map.read().await.summary();
-    Json(serde_json::to_value(summary).unwrap_or_default())
+    let mut map = serde_json::to_value(summary).unwrap_or_default();
+    map["goto_blocked"] = json!(state.launch_blocker().await);
+    Json(map)
 }
 
 async fn api_map_reset(
@@ -247,30 +249,10 @@ async fn api_goto(
     State(state): State<Arc<BrainState>>,
     Json(body): Json<Value>,
 ) -> Json<Value> {
-    let (x, y, label) = if let Some(place) = body["place"].as_str() {
-        if let Some((lbl, gx, gy)) = state.map.read().await.lookup_place(place) {
-            (gx, gy, lbl)
-        } else {
-            return Json(json!({ "ok": false, "error": "unknown place" }));
-        }
-    } else {
-        (
-            body["x_mm"].as_f64().unwrap_or(0.0) as f32,
-            body["y_mm"].as_f64().unwrap_or(0.0) as f32,
-            "point".to_string(),
-        )
-    };
-    let path = state.map.read().await.plan_path_mm(x, y);
-    let len = path.len();
-    *state.nav_waypoints.write().await = path.into();
-    state.set_mode(AutonomyMode::Navigating).await;
-    state
-        .log(
-            "nav",
-            format!("Goto {} ({:.0}, {:.0}) mm ({} waypoints)", label, x, y, len),
-        )
-        .await;
-    Json(json!({ "ok": true, "waypoints": len, "label": label }))
+    Json(match state.start_goto(&body).await {
+        Ok(result) => result,
+        Err(error) => json!({"ok":false, "error":error}),
+    })
 }
 
 async fn api_ask(

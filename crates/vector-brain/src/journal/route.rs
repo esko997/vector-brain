@@ -443,6 +443,125 @@ impl BrainState {
         Ok(t)
     }
 
+    /// Advisory only. Every launch rechecks under the same lock as Stop.
+    pub(crate) async fn launch_blocker(&self) -> Option<String> {
+        if self.cfg.read().await.is_quiet_hours_now() {
+            return Some("Quiet hours are active.".into());
+        }
+        if self.journal.mission.lock().await.is_some()
+            || !matches!(
+                *self.mode.read().await,
+                AutonomyMode::Idle | AutonomyMode::Charging
+            )
+        {
+            return Some("Another activity is running.".into());
+        }
+        self.route_input(true).await.err()
+    }
+
+    /// The original point planner still uses A*. It must never preempt a
+    /// return, a saved route, or a manual stop queued during planning.
+    pub(crate) async fn start_goto(&self, body: &Value) -> Result<Value, String> {
+        let ticket = self.journal.stop_count.load(Ordering::SeqCst);
+        let _io = self.journal.io.lock().await;
+        let guard = self.journal.mission.lock().await;
+        if guard.is_some()
+            || !matches!(
+                *self.mode.read().await,
+                AutonomyMode::Idle | AutonomyMode::Charging
+            )
+        {
+            return Err("Stop the current activity before using Go To.".into());
+        }
+        let (label, x, y, epoch) = {
+            let map = self.map.read().await;
+            if body
+                .get("epoch")
+                .is_some_and(|e| e.as_u64() != Some(map.epoch as u64))
+            {
+                return Err("The map origin changed. Refresh the map.".into());
+            }
+            let (label, x, y) = if let Some(place) = body.get("place") {
+                let name = place
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|n| !n.is_empty())
+                    .ok_or("Enter a place name.")?;
+                if body.get("x_mm").is_some() || body.get("y_mm").is_some() {
+                    return Err("Choose a place or coordinates.".into());
+                }
+                map.lookup_place(name).ok_or("Unknown place.")?
+            } else {
+                let coord = |k: &str| body[k].as_f64().ok_or("Supply numeric x_mm and y_mm.");
+                (
+                    "point".to_owned(),
+                    coord("x_mm")? as f32,
+                    coord("y_mm")? as f32,
+                )
+            };
+            if SpatialMap::world_to_cell(x, y).is_none() {
+                return Err("Target outside the map.".into());
+            }
+            (label, x, y, map.epoch)
+        };
+        let hazards = {
+            let live = self.journal.live.read().await;
+            live.check(epoch)?;
+            self.journal.hazards(&live.data.catalog)
+        };
+        self.route_input(true).await?;
+        let path = {
+            let map = self.map.read().await;
+            let path = map
+                .try_plan_path_mm(x, y)
+                .filter(|p| !p.is_empty())
+                .ok_or("No path to that target.")?;
+            // A* can relax costs near a goal. Even the last segment must
+            // respect pinned hazards and the footprint at keep-out lines.
+            let mut prev = (map.pose.x_mm, map.pose.y_mm);
+            for &(gx, gy) in &path {
+                let distance = |hx, hy| dist_point_to_segment(hx, hy, prev.0, prev.1, gx, gy);
+                if hazards.iter().any(|h| distance(h.x_mm, h.y_mm) < 350.)
+                    || map
+                        .hazards
+                        .iter()
+                        .any(|h| distance(h.x_mm, h.y_mm) <= h.radius_mm + CLEARANCE)
+                {
+                    return Err("Path too close to a hazard.".into());
+                }
+                let n = (((gx - prev.0).hypot(gy - prev.1) / 12.).ceil() as u32).max(1);
+                for i in 0..=n {
+                    let f = i as f32 / n as f32;
+                    let px = prev.0 + (gx - prev.0) * f;
+                    let py = prev.1 + (gy - prev.1) * f;
+                    if map.keepout_lines.iter().any(|l| {
+                        dist_point_to_segment(px, py, l.x1_mm, l.y1_mm, l.x2_mm, l.y2_mm)
+                            <= l.margin_mm + CLEARANCE + 6.
+                    }) {
+                        return Err("Path too close to a no-go wall.".into());
+                    }
+                }
+                prev = (gx, gy);
+            }
+            path
+        };
+        let len = path.len();
+        let mut waypoints = self.nav_waypoints.write().await;
+        if self.journal.stop_count.load(Ordering::SeqCst) != ticket {
+            return Err("Go To cancelled.".into());
+        }
+        *waypoints = path.into();
+        drop(waypoints);
+        self.set_mode_locked(AutonomyMode::Navigating).await;
+        drop(guard);
+        self.log(
+            "nav",
+            format!("Goto {label} ({x:.0}, {y:.0}) mm ({len} waypoints)"),
+        )
+        .await;
+        Ok(json!({"ok":true, "waypoints":len, "label":label}))
+    }
+
     pub(super) async fn start_saved(
         &self,
         epoch: u32,
