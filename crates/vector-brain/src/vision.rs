@@ -1998,6 +1998,57 @@ mod tests {
     }
 
     #[test]
+    fn antialias_retry_needs_the_same_exact_print_and_a_complete_backplate() {
+        let tag = synthesize_tag_gray(320, 240, TAG36H11_CODES[0], 140, 48, 5, 0);
+        let rgb: Vec<u8> = tag.iter().flat_map(|&v| [v; 3]).collect();
+        for case in 0..6 {
+            let mut v = analyze_rgb_gray(&rgb, &tag, 320, 240, 0., &[]);
+            let first = &mut v.tags[0];
+            // The native, non-filtered retry does not run for a noisy code.
+            first.bit_errors = 1;
+            if case == 1 { first.id = 2; }
+            if case == 2 { first.corners_px[3].0 -= 5.0; }
+            let id = if case == 3 { 3 } else { 0 };
+            let mut paper = synthesize_tag_gray(320, 240, TAG36H11_CODES[id], 140, 48, 5, 0);
+            if case == 4 {
+                for y in 53..58 {
+                    for x in 145..150 {
+                        let val = &mut paper[320*y + x];
+                        *val = 255 - *val;
+                    }
+                }
+            }
+            paper[320*94..].fill(12);
+            for y in 0usize..44 {
+                for x in 0usize..44 {
+                    let rim = x < 4 || x >= 40 || y < 4 || y >= 40;
+                    let post = (22..31).contains(&y)
+                        && ((14..18).contains(&x) || (26..30).contains(&x));
+                    let roof = (12..22).contains(&y) && x.abs_diff(22) <= y - 10;
+                    if rim || (case != 5 && (post || roof)) {
+                        paper[(96+y)*320 + 138+x] = 104;
+                    }
+                }
+            }
+            let img = image::GrayImage::from_raw(320,240,paper).unwrap();
+            let raw = image::imageops::resize(&img,400,300,image::imageops::FilterType::Nearest);
+            let old = v.charger_pose_3d.map(|p| p.corners_px);
+            retry_house(&mut v, &DynamicImage::ImageLuma8(raw), &tag, 0.);
+            assert_eq!(v.tags.len(), 1);
+            assert_eq!(v.tags[0].exposures, 1);
+            assert_eq!(v.tags[0].paired, case == 0, "case {case}");
+            if case == 0 {
+                assert_eq!(v.tags[0].bit_errors, 0);
+                let p = v.charger_pose_3d.unwrap();
+                assert!(p.reproj_err_px <= 1.35 && p.tx_mm.abs() < 2.);
+            } else {
+                assert_eq!(v.tags[0].bit_errors, 1);
+                assert_eq!(v.charger_pose_3d.map(|p| p.corners_px), old);
+            }
+        }
+    }
+
+    #[test]
     fn a_tag_consumes_the_burst_and_frame_gaps_break_it() {
         use vector_proto::camera_stamp::CameraStamp;
         let mut st = FrameStacker::default();
