@@ -21,10 +21,10 @@ object ScheduleLogic {
     const val SHORT_SURVEY_BADGE = "Short Survey"
     const val SHORT_SURVEY_OPTION_LABEL = "Short survey · return after rollout"
     const val SHORT_SURVEY_OPTION_HINT =
-        "Returns after clearing the base instead of roaming. Rollout distance varies by brain version and tag setting; docking maneuvers may take more space. Saving preserves Auto Map on/off."
+        "Vector returns after clearing the base. Rollout distance varies by brain version and docking may use more space. Saving keeps Auto Map on/off."
     const val SHORT_REQUIRE_TAG_LABEL = "Require charger tag 0"
     const val SHORT_REQUIRE_TAG_HINT =
-        "Short surveys only. Tag ID 0 must be mounted above the charger; rollout distance varies by brain version. If a scan misses the tag, Vector can stop off power. Changes apply at the next launch."
+        "Short surveys only. Mount tag ID 0 above the charger. Rollout distance varies by brain version. A missed scan can leave Vector off power. Applies next launch."
 
     /**
      * Only show the short survey option when the server explicitly advertises the
