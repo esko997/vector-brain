@@ -1,5 +1,7 @@
 package io.github.esko997.vectorbrain.ui.components
 
+import android.content.Intent
+import android.net.Uri
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -54,6 +56,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
@@ -1938,6 +1941,58 @@ private fun ActivityDiagnosticsCard(
                     fontSize = 11.sp,
                     fontFamily = FontFamily.Monospace,
                 )
+            }
+
+            val webMapUrl = remember(state.serverUrl) { DriveMath.buildWebMapUrl(state.serverUrl) }
+            var openBrowserError by remember(state.serverUrl) { mutableStateOf<String?>(null) }
+            if (webMapUrl != null) {
+                val context = LocalContext.current
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = CockpitColors.PanelInner,
+                    border = BorderStroke(1.dp, CockpitColors.BorderSubtle),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            text = "WEB MOTION RECORDING",
+                            color = CockpitColors.Muted,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            letterSpacing = 0.7.sp,
+                        )
+                        Text(
+                            text = "Opens /map#motion in your browser. On older servers, choose Activity → Recent motion.",
+                            color = CockpitColors.Muted,
+                            fontSize = 11.sp,
+                        )
+                        CockpitActionButton(
+                            text = "Open motion history",
+                            onClick = {
+                                openBrowserError = null
+                                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(webMapUrl)).apply {
+                                    addCategory(Intent.CATEGORY_BROWSABLE)
+                                }
+                                val launched = runCatching {
+                                    context.startActivity(intent)
+                                }.isSuccess
+                                if (!launched) {
+                                    openBrowserError = "No browser available to open motion history."
+                                }
+                            },
+                        )
+                        openBrowserError?.let { err ->
+                            Text(
+                                text = err,
+                                color = CockpitColors.Warn,
+                                fontSize = 11.sp,
+                            )
+                        }
+                    }
+                }
             }
 
             Text(

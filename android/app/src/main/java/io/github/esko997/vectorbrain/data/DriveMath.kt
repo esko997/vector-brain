@@ -1,5 +1,7 @@
 package io.github.esko997.vectorbrain.data
 
+import java.net.URI
+import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.sign
@@ -95,5 +97,39 @@ object DriveMath {
             else -> "ws://$clean"
         }
         return "$wsBase$path"
+    }
+
+    /**
+     * Validates a configured `http://` or `https://` server URL and returns the browser URL
+     * for its `/map#motion` deep link, preserving any clean base path while rejecting credentials,
+     * non-HTTP(S) schemes, queries, input fragments, and path traversal.
+     */
+    fun buildWebMapUrl(rawServerUrl: String): String? {
+        val trimmed = rawServerUrl.trim()
+        if (trimmed.isEmpty()) return null
+        if (trimmed.any { it.isWhitespace() || it.code < 0x20 || it.code == 0x7f }) return null
+        val uri = runCatching { URI(trimmed) }.getOrNull() ?: return null
+        val scheme = uri.scheme?.lowercase(Locale.US) ?: return null
+        if (scheme != "http" && scheme != "https") return null
+        if (uri.rawUserInfo != null || uri.rawAuthority?.contains('@') == true) return null
+        val host = uri.host?.takeIf { it.isNotBlank() } ?: return null
+        if (uri.port != -1 && uri.port !in 1..65535) return null
+        if (uri.rawQuery != null || uri.rawFragment != null) return null
+
+        val rawPath = uri.rawPath.orEmpty()
+        val decodedPath = uri.path.orEmpty()
+        if (rawPath.contains('\\') || decodedPath.contains('\\')) return null
+        if (rawPath.split('/').any { it == "." || it == ".." }) return null
+        if (decodedPath.split('/').any { it == "." || it == ".." }) return null
+
+        val cleanBasePath = rawPath.trimEnd('/')
+        if (cleanBasePath.contains("//")) return null
+        val finalPath = if (cleanBasePath == "/map" || cleanBasePath.endsWith("/map")) {
+            cleanBasePath
+        } else {
+            "$cleanBasePath/map"
+        }
+        val portSuffix = if (uri.port != -1) ":${uri.port}" else ""
+        return "$scheme://$host$portSuffix$finalPath#motion"
     }
 }
