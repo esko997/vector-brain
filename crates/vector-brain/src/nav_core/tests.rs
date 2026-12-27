@@ -300,3 +300,48 @@ fn rail_envelope_checks_both_sides_and_depends_on_range() {
     assert!(aim(220., 29.).unwrap() > 0.);
     assert_eq!(aim(220., 29.), aim(220., -29.).map(|x| -x));
 }
+
+#[test]
+fn reverse_brakes_on_impact_and_resumes_only_after_fresh_level_samples() {
+    for (rear, after, seq, expected) in [
+        (620, 0.04, 3, DockStage::BackingOntoDock),
+        (620, 0.22, 3, DockStage::RetryPullout),
+        (620, 0.04, 1, DockStage::PrePosture),
+        (110, 0.04, 3, DockStage::RetryPullout),
+    ] {
+        let mut c = DockingController {
+            active: true,
+            stage: DockStage::BackingOntoDock,
+            rev_start_enc: Some([0, 0]),
+            ..Default::default()
+        };
+        let mut t = TelemetryFrame {
+            seq: 1,
+            timestamp_ms: 100,
+            cliffs: [750, 870, rear, 565],
+            ..Default::default()
+        };
+        let v = VisionOverlay::default();
+        t.imu.accel_g[1] = -0.24;
+        let a = step(&mut c, 100, &t, &v);
+        assert!(a.stop_motors && a.motors.is_none());
+        if rear > 300 {
+            assert_eq!(a.dock_stage, Some("checking_roll"));
+            assert_eq!(c.retries, 0);
+            t.imu.accel_g[1] = after;
+            assert!(step(&mut c, 200, &t, &v).stop_motors);
+            t.seq = seq;
+            t.timestamp_ms = if seq == 1 { 100 } else { 300 };
+            let b = step(&mut c, if seq == 1 { 560 } else { 300 }, &t, &v);
+            if expected == DockStage::BackingOntoDock {
+                assert!(b.motors.is_some_and(|(l, r, ..)| l < 0. && r < 0.));
+            } else {
+                assert!(b.stop_motors && b.motors.is_none());
+                if seq == 1 {
+                    assert_eq!(b.dock_failed_reason, Some("roll_sample_timeout"));
+                }
+            }
+        }
+        assert_eq!(c.stage, expected);
+    }
+}

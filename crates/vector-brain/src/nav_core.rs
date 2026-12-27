@@ -377,6 +377,7 @@ pub struct DockingController {
     started_at_ms: u64,
     spin_target_yaw: f32,
     rev_start_enc: Option<[i32; 2]>,
+    roll_brake: Option<(u64, u32, u64)>,
     rev_max_mm: f32,
     rev_anchor_enc: Option<[i32; 2]>,
     rev_l_progress_ms: u64,
@@ -413,6 +414,7 @@ impl Default for DockingController {
             started_at_ms: 0,
             spin_target_yaw: 0.0,
             rev_start_enc: None,
+            roll_brake: None,
             rev_max_mm: 270.0,
             rev_anchor_enc: None,
             rev_l_progress_ms: 0,
@@ -987,6 +989,7 @@ impl DockingController {
                     self.stage_since_ms = now_ms;
                     let enc_now = [telem.encoders[0].pos, telem.encoders[1].pos];
                     self.rev_start_enc = Some(enc_now);
+                    self.roll_brake = None;
                     // Cap blind reverse travel tightly to standoff + 85mm (max 300mm) so a
                     // missed dock entry NEVER backs 20cm past the charger under nearby furniture!
                     self.rev_max_mm = (self.last_seen_dist + 85.0).clamp(215.0, 300.0);
@@ -1047,7 +1050,8 @@ impl DockingController {
                 let right_stalled = now_ms.saturating_sub(self.rev_r_progress_ms) >= 650;
                 // Rail deflection: yaw twisted > 15 deg from spin_target_yaw OR chassis rolled > 0.20g up a rail!
                 let rev_yaw_deflect = normalize_angle(pose.yaw_rad - self.spin_target_yaw);
-                let rail_climb_roll = telem.imu.accel_g[1].abs() > 0.20;
+                let roll = telem.imu.accel_g[1].abs();
+                let rail_climb_roll = roll > 0.20;
                 let rail_snag = rail_climb_roll || (now_ms.saturating_sub(self.stage_since_ms) > 650
                     && (left_stalled
                         || right_stalled
@@ -1057,12 +1061,50 @@ impl DockingController {
                 let timed_out = overshot_dock || now_ms.saturating_sub(self.stage_since_ms) > 6500;
 
                 if self.partial_since.is_some_and(|start| {
-                    rail_snag || timed_out || now_ms.saturating_sub(start) >= 500
+                    rail_snag || timed_out || self.roll_brake.is_some() || now_ms.saturating_sub(start) >= 500
                 }) {
                     self.reset();
                     return failed_stop("partial_contact_limit");
                 }
-                if rail_snag || timed_out {
+                // On wood the lateral accelerometer can spike in either direction with
+                // both treads still advancing. Brake immediately and sample at rest
+                // before committing to a long pullout. Never defer another limit.
+                let clear_floor = telem.cliffs[2..].iter().all(|&r| r > 300)
+                    && telem.cliff_mask == 0 && telem.cliff_gray_mask == 0;
+                let can_settle = !timed_out && self.partial_since.is_none()
+                    && clear_floor && roll < 0.32 && rev_yaw_deflect.abs() < 0.14
+                    && !left_stalled && !right_stalled && !vis.visual_slip
+                    && telem.safety_trip == SafetyTrip::None;
+                let mut unresolved_roll = false;
+                if self.roll_brake.is_some() || (can_settle && rail_climb_roll) {
+                    let (start, seq, body) = *self.roll_brake.get_or_insert((
+                        now_ms, telem.seq, telem.timestamp_ms,
+                    ));
+                    let elapsed = now_ms.saturating_sub(start);
+                    let settled = elapsed >= 200 && telem.seq != seq
+                        && telem.timestamp_ms.saturating_sub(body) >= 150;
+                    if can_settle && !settled && elapsed < 450 {
+                        act.stop_motors = true;
+                        act.dock_stage = Some("checking_roll");
+                        if elapsed == 0 {
+                            act.log = Some(("dock", format!(
+                                "Braking to check roll at {rev_traveled_mm:.0}mm ({roll:.2}g)"
+                            )));
+                        }
+                        return act;
+                    }
+                    if !settled && can_settle {
+                        self.reset();
+                        return failed_stop("roll_sample_timeout");
+                    }
+                    self.roll_brake = None;
+                    unresolved_roll = !settled || !can_settle || roll >= 0.12;
+                    if !unresolved_roll {
+                        act.dock_stage = Some(self.stage.as_str());
+                        act.log = Some(("dock", "Level at rest, continuing reverse".into()));
+                    }
+                }
+                if rail_snag || timed_out || unresolved_roll {
                     act.stop_motors = true;
                     self.retries += 1;
                     if self.retries >= 5 {

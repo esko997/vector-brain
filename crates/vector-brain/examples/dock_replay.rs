@@ -1,0 +1,46 @@
+//! Measure single-frame vision on identical inputs, with or without the optional model.
+//! Usage: cargo run --release -p vector-brain --example dock_replay -- MODEL_OR_DASH JPEG...
+//! Input order matters. Adjacent repeated camera frames are measured only once.
+//! No temporal stacking, saved templates, motion, or confirmation filter is simulated.
+use anyhow::{ensure, Context, Result};
+use serde_json::json;
+use std::{env, fs, path::Path, time::Instant};
+use vector_brain::{charger_cnn, vision};
+use vector_proto::camera_stamp::CameraStamp;
+
+fn main() -> Result<()> {
+    let mut args = env::args_os().skip(1);
+    let model = args
+        .next()
+        .context("expected a model path or '-' for native")?;
+    if model != "-" {
+        ensure!(
+            charger_cnn::load_global_charger_cnn(Path::new(&model)),
+            "invalid model"
+        );
+    }
+    let mut last = None;
+    let mut count = 0;
+    for path in args {
+        let bytes = fs::read(&path).with_context(|| format!("reading {path:?}"))?;
+        let stamp = CameraStamp::from_jpeg(&bytes);
+        if stamp.is_some() && last == stamp {
+            continue;
+        }
+        last = stamp;
+        let start = Instant::now();
+        let v = vision::analyze_jpeg(&bytes, 0.20, &[])
+            .with_context(|| format!("decoding {path:?}"))?;
+        let us = start.elapsed().as_micros() as u64;
+        println!(
+            "{}",
+            json!({"index":count, "file":Path::new(&path).file_name().and_then(|s| s.to_str()),
+            "frame_id":stamp.map(|s|s.frame_id), "acquired_ms":stamp.map(|s|s.acquired_ms),
+            "vision_us":us, "hit":v.charger_detected,"source":v.charger_source,
+            "cx":v.charger_cx_norm,"range":v.charger_dist_mm,"pose":v.charger_pose_3d})
+        );
+        count += 1;
+    }
+    ensure!(count > 0, "no input frames");
+    Ok(())
+}
