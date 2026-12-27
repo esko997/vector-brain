@@ -508,7 +508,22 @@ impl BrainState {
             // An explicit autonomy mode supersedes whatever a conversational turn interrupted
             *self.resume_mode.write().await = None;
         }
-        *self.mode.write().await = new_mode;
+        let old = std::mem::replace(&mut *self.mode.write().await, new_mode);
+        if old != new_mode && matches!(old, AutonomyMode::VisualDocking | AutonomyMode::ReturningHome) {
+            let interrupted = {
+                let mut ds = self.dock_stats.write().await;
+                let open = ds.last_result == "in_progress";
+                if open {
+                    ds.last_result = "interrupted".into();
+                    ds.active_run_scheduled = false;
+                }
+                open
+            };
+            if interrupted {
+                self.journal.event("dock_interrupted", &format!("Control changed to {new_mode:?}")).await;
+                self.broadcast_schedule().await;
+            }
+        }
         let _ = self
             .cockpit_tx
             .send(serde_json::json!({"type": "mode", "mode": new_mode}).to_string());
@@ -594,10 +609,7 @@ impl BrainState {
         if !is_transient_mode(cur) {
             *self.resume_mode.write().await = Some(cur);
         }
-        *self.mode.write().await = transient;
-        let _ = self
-            .cockpit_tx
-            .send(serde_json::json!({"type": "mode", "mode": transient}).to_string());
+        self.set_mode_locked(transient).await;
     }
 
     /// Leave a conversational mode: resume the interrupted autonomy mode (or Idle). No-op if a

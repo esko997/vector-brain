@@ -826,7 +826,7 @@ function status(){
  };
  quantity('area',S.map.explored_area_m2,'m²');quantity('travel',q.travel_mm/1000,'m');text('stuckCount',q.stuck);
  text('docks',q.dock_successes+' / '+q.dock_attempts);
- el('docks').title=q.dock_successes+' confirmed docks from '+q.dock_attempts+' attempts · '+q.dock_failures+' failures';
+ el('docks').title=q.dock_successes+' confirmed docks from '+q.dock_attempts+' attempts · '+q.dock_failures+' failures · '+(q.dock_interruptions||0)+' interrupted';
  const since=offline?'Snapshot · '+date(j.now_ms)+' '+clock(j.now_ms):'Updated '+clock(j.now_ms);
  text('foot','Estimated positions relative to the charger · '+since);
  if(S.plan&&Date.now()-S.plan.at>30000){

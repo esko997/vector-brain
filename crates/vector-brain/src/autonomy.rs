@@ -550,7 +550,7 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                 quiet_return_pending = false;
                 let home = matches!(mode, AutonomyMode::ReturningHome | AutonomyMode::VisualDocking);
                 apply_nav_action(
-                    &state, home,
+                    &state, mode,
                     NavAction {
                         stop_motors: true,
                         next_mode: Some(AutonomyMode::Idle),
@@ -1313,7 +1313,7 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                 };
                 apply_nav_action(
                     &state,
-                    mode == AutonomyMode::ReturningHome,
+                    mode,
                     act,
                     &mut home_fail_count,
                     &mut home_backoff_until,
@@ -1358,7 +1358,7 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                 };
                 apply_nav_action(
                     &state,
-                    true,
+                    mode,
                     act,
                     &mut home_fail_count,
                     &mut home_backoff_until,
@@ -1373,27 +1373,54 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
 
 async fn apply_nav_action(
     state: &Arc<BrainState>,
-    is_home_flow: bool,
+    source: AutonomyMode,
     act: NavAction,
     home_fail_count: &mut u8,
     home_backoff_until: &mut Instant,
     scheduled_run_deadline: &mut Option<Instant>,
     scheduled_silent: bool,
 ) {
-    if act.dock_snag {
-        state.journal.event("rail_contact", "Reverse interrupted by a possible ramp snag").await;
-    }
-    if act.dock_started {
-        state.journal.event("dock_attempt", "Visual docking started").await;
-        {
+    let is_home_flow = matches!(source, AutonomyMode::ReturningHome | AutonomyMode::VisualDocking);
+    // Publish each result before any await on speech, storage or a change of
+    // control. A stop racing this frame can close the attempt only once.
+    {
+        let _guard = state.journal.mission.lock().await;
+        if *state.mode.read().await != source {
+            return;
+        }
+        if act.dock_snag {
+            state.journal.event("rail_contact", "Reverse interrupted by a possible ramp snag").await;
+        }
+        if act.dock_started {
+            state.journal.event("dock_attempt", "Docking started off power").await;
             let mut ds = state.dock_stats.write().await;
             ds.attempts += 1;
-            ds.last_stage = act.dock_stage.unwrap_or("pre_posture").to_string();
             ds.last_result = "in_progress".to_string();
         }
+        if let Some(st) = act.dock_stage {
+            state.dock_stats.write().await.last_stage = st.to_string();
+        }
+        if let Some(dur_ms) = act.docked_success_ms {
+            let mut ds = state.dock_stats.write().await;
+            if ds.last_result == "in_progress" {
+                ds.successes += 1;
+                ds.last_result = "docked".into();
+                ds.last_duration_ms = dur_ms;
+                ds.active_run_scheduled = false;
+                drop(ds);
+                state.journal.event("dock_success", &format!("Powered after {dur_ms} ms")).await;
+            }
+        } else if let Some(reason) = act.dock_failed_reason {
+            let mut ds = state.dock_stats.write().await;
+            let kind = if ds.last_result == "in_progress" { "dock_failed" } else { "navigation_failed" };
+            ds.last_result = reason.into();
+            ds.active_run_scheduled = false;
+            drop(ds);
+            state.journal.event(kind, reason).await;
+        }
+    }
+    if act.dock_started {
         state.broadcast_schedule().await;
-    } else if let Some(st) = act.dock_stage {
-        state.dock_stats.write().await.last_stage = st.to_string();
     }
 
     if let Some((kind, msg)) = act.log {
@@ -1403,8 +1430,7 @@ async fn apply_nav_action(
     if let Some((left, right, lift, head, ttl_ms)) = act.motors {
         // Do not re-arm a route that was stopped while the dock step ran.
         let _guard=state.journal.mission.lock().await;
-        if !matches!(*state.mode.read().await,
-            AutonomyMode::VisualDocking | AutonomyMode::ReturningHome | AutonomyMode::Navigating) {
+        if *state.mode.read().await != source {
             return;
         }
         state
@@ -1424,8 +1450,7 @@ async fn apply_nav_action(
         state.set_face(em, cap, gaze).await;
     }
 
-    if let Some(dur_ms) = act.docked_success_ms {
-        state.journal.event("dock_success", &format!("Powered after {dur_ms} ms")).await;
+    if act.docked_success_ms.is_some() {
         let silent = scheduled_run_deadline.is_some() && scheduled_silent;
         if !silent {
             state.play_chirp(ChirpPreset::Happy).await;
@@ -1447,21 +1472,12 @@ async fn apply_nav_action(
             drop(sched);
             state.save_schedule().await;
         }
-        {
-            let mut ds = state.dock_stats.write().await;
-            ds.successes += 1;
-            ds.last_stage = "docked".to_string();
-            ds.last_result = "docked".to_string();
-            ds.last_duration_ms = dur_ms;
-            ds.active_run_scheduled = false;
-        }
         state.broadcast_schedule().await;
         state.save_map().await;
     } else if let Some(reason) = act.dock_failed_reason {
         if reason == "pullout_blocked" {
             state.journal.event("blocked", "Proximity stopped the forward pullout").await;
         }
-        state.journal.event("dock_failed", reason).await;
         *home_fail_count = home_fail_count.saturating_add(1);
         *home_backoff_until = Instant::now() + home_backoff(*home_fail_count);
         if scheduled_run_deadline.take().is_some() {
@@ -1469,11 +1485,6 @@ async fn apply_nav_action(
             sched.consecutive_dock_failures = sched.consecutive_dock_failures.saturating_add(1);
             drop(sched);
             state.save_schedule().await;
-        }
-        {
-            let mut ds = state.dock_stats.write().await;
-            ds.last_result = reason.to_string();
-            ds.active_run_scheduled = false;
         }
         state.broadcast_schedule().await;
     } else if let Some((kind, msg, cap)) = act.nav_failed_reason {
@@ -1505,7 +1516,12 @@ async fn apply_nav_action(
     }
 
     if let Some(next) = act.next_mode {
-        state.set_mode(next).await;
+        let mut guard = state.journal.mission.lock().await;
+        if *state.mode.read().await == source {
+            state.journal.stop_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            state.cancel_route_locked(&mut guard, next).await;
+            state.set_mode_locked(next).await;
+        }
     }
 }
 

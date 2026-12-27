@@ -90,6 +90,7 @@ pub fn import_journey(epoch: u32, input: impl BufRead, output: impl Write) -> Re
                     "dock_attempt"
                         | "dock_success"
                         | "dock_failed"
+                        | "dock_interrupted"
                         | "rail_contact"
                         | "blocked"
                         | "assistance"

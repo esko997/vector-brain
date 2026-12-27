@@ -18,6 +18,8 @@ pub(super) struct Stats {
     pub dock_attempts: u64,
     pub dock_successes: u64,
     pub dock_failures: u64,
+    #[serde(default)]
+    pub dock_interruptions: u64,
     pub since_ms: u64,
 }
 
@@ -121,6 +123,7 @@ impl History {
             sum.stats.dock_attempts += b.stats.dock_attempts;
             sum.stats.dock_successes += b.stats.dock_successes;
             sum.stats.dock_failures += b.stats.dock_failures;
+            sum.stats.dock_interruptions += b.stats.dock_interruptions;
             for (&id, c) in &b.cells {
                 let total = sum.cells.entry(id).or_default();
                 total.travel_mm += c.travel_mm;
@@ -151,6 +154,7 @@ impl History {
             "dock_attempt" => b.stats.dock_attempts += 1,
             "dock_success" => b.stats.dock_successes += 1,
             "dock_failed" => b.stats.dock_failures += 1,
+            "dock_interrupted" => b.stats.dock_interruptions += 1,
             _ => {}
         });
         remember(

@@ -310,6 +310,11 @@ async fn metrics(State(state): State<Shared>) -> String {
             stats.dock_successes as f64,
         ),
         ("dock_failures_total", "counter", stats.dock_failures as f64),
+        (
+            "dock_interruptions_total",
+            "counter",
+            stats.dock_interruptions as f64,
+        ),
         ("body_connected", "gauge", u8::from(online) as f64),
         ("route_active", "gauge", u8::from(active) as f64),
         ("pose_anchored", "gauge", u8::from(anchored) as f64),

@@ -343,3 +343,34 @@ async fn grid_and_replay_share_the_anchor_and_the_first_packet_after_a_gap_is_ex
     assert_eq!(j.survey_epoch(&fresh).await, None);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[tokio::test]
+async fn canceled_dock_is_counted_once_and_does_not_become_a_failure() {
+    let dir = scratch();
+    let state = state(&dir);
+    for result in ["in_progress", "in_progress", "docked", "off_axis"] {
+        state.set_mode(AutonomyMode::VisualDocking).await;
+        state.journal.event("dock_attempt", "start").await;
+        state.dock_stats.write().await.last_result = result.into();
+        if result == "in_progress" && state.journal.live.read().await.data.history.stats().dock_interruptions == 0 {
+            state.enter_transient_mode(AutonomyMode::Listening).await;
+            state.enter_transient_mode(AutonomyMode::Thinking).await;
+        }
+        state.set_mode(AutonomyMode::Idle).await;
+        state.set_mode(AutonomyMode::Idle).await;
+        if result == "in_progress" {
+            assert_eq!(state.dock_stats.read().await.last_result, "interrupted");
+        }
+    }
+    let l = state.journal.live.read().await;
+    let h = &l.data.history;
+    assert_eq!(h.stats().dock_interruptions, 2);
+    assert_eq!(h.window(0).stats.dock_interruptions, 2);
+    assert_eq!(h.stats().dock_failures, 0);
+    assert_eq!(h.stats().dock_attempts, 4);
+    let mut old = serde_json::to_value(h.stats()).unwrap();
+    old.as_object_mut().unwrap().remove("dock_interruptions");
+    assert_eq!(serde_json::from_value::<history::Stats>(old).unwrap().dock_interruptions, 0);
+    drop(l);
+    std::fs::remove_dir_all(dir).unwrap();
+}

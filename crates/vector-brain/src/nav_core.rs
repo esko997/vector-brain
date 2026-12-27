@@ -149,8 +149,10 @@ impl HomingController {
         // contact sample so a brief touch cannot launch a fresh search.
         if returning && (telem.on_charger || self.contact.pending()) {
             let already = self.active_mode.is_none();
-            let result = verify_contact(&mut self.contact, now_ms, telem,
+            let new_contact = !already && !self.contact.pending();
+            let mut result = verify_contact(&mut self.contact, now_ms, telem,
                 (!already).then(|| now_ms.saturating_sub(self.started_at_ms)));
+            result.dock_started = new_contact;
             if result.next_mode.is_some() {
                 self.reset();
             }
