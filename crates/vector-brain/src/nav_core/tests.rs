@@ -853,3 +853,33 @@ fn fitted_tray_at_real_standoffs_distinguishes_the_two_entries() {
         }
     }
 }
+
+#[test]
+fn retry_search_rejects_outward_rays_after_encoder_slip() {
+    use std::f32::consts::PI;
+    for anchor in [0.02, -2.5, PI - 0.03] {
+        for (relative, cx, accepted) in [
+            (5_f32.to_radians(), -0.54, false),
+            (58_f32.to_radians(), 0.43, false),
+            (174_f32.to_radians(), 0.08, true),
+            (112_f32.to_radians(), -0.48, true),
+        ] {
+            let mut c = DockingController {
+                active: true,
+                stage: DockStage::Searching,
+                retries: 1,
+                retry_anchor_yaw: anchor,
+                ..Default::default()
+            };
+            let mut m = SpatialMap::default();
+            m.pose.x_mm = -54.0;
+            m.pose.yaw_rad = normalize_angle(anchor + relative);
+            let mut v = image(1, 300, 35.);
+            v.charger_dist_mm = 353.;
+            v.charger_cx_norm = cx;
+            let a = c.step(300, &TelemetryFrame::default(), &v, true, 0.2, None, &mut m);
+            assert_eq!(c.stage == DockStage::Approaching, accepted);
+            assert!(accepted || a.motors.is_none_or(|(l, r, ..)| l + r <= 0.0));
+        }
+    }
+}

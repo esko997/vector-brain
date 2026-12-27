@@ -518,13 +518,19 @@ impl DockingController {
 
         let pose = map.pose;
         let charger_pose = map.charger_pose;
-        // ToF + Odometry-Bearing Consistency Gate:
-        // Reject sunlit living-room / furniture false locks that wildly contradict active ToF or
-        // the known dock direction right after ReturningHome arrives at the alcove mouth!
-        // (AprilTag ID 0 always bypasses; bearing gate automatically relaxes after 5.5s or on
-        // vantage relocate so kidnapped/carried robots still recover across 360°!)
+        // After a failed reverse the estimated position may be behind
+        // the wall. The heading of that reverse is still a useful reference
+        // during the short pullout. Reject a plausible-looking furniture
+        // crop facing out into the room, regardless of the map origin.
         let range = telem.prox.filtered_range_mm();
-        let inconsistent = range.is_some_and(|d| d < 190 && vis.charger_dist_mm > 330.)
+        let wrong_way = self.retries > 0 && self.stage == DockStage::Searching
+            && vis.charger_source != "apriltag" && {
+                let bearing = (vis.charger_cx_norm * (crate::charger_pose::POSE_HFOV_RAD * 0.5).tan()).atan();
+                let inward = self.retry_anchor_yaw + std::f32::consts::PI;
+                normalize_angle(pose.yaw_rad - bearing - inward).abs() > 1.1
+            };
+        let inconsistent = wrong_way
+            || range.is_some_and(|d| d < 190 && vis.charger_dist_mm > 330.)
             || (self.retries > 0 && vis.charger_dist_mm > 425.);
         let charger_seen = if vis.charger_detected && !inconsistent && vision_fresh && vis.frame_seq != 0
             && vis.frame_ms <= now_ms && now_ms - vis.frame_ms <= 700 {
