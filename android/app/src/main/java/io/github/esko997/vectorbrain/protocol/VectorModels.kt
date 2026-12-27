@@ -160,6 +160,7 @@ data class StatusResponse(
     val telemetry: TelemetryFrame = TelemetryFrame(),
     val battery: BatteryStatus? = null,
     @SerialName("charge_progress") val chargeProgress: ChargeProgress? = null,
+    @SerialName("mapping_storage_issue") val mappingStorageIssue: String? = null,
     val vision: VisionOverlay = VisionOverlay(),
     @SerialName("flashlight_policy") val flashlightPolicy: String = "auto",
     @SerialName("quiet_enabled") val quietEnabled: Boolean = false,
@@ -358,6 +359,8 @@ data class ScheduleResponse(
     val ok: Boolean = true,
     val schedule: MappingSchedule = MappingSchedule(),
     @SerialName("dock_stats") val dockStats: DockStats = DockStats(),
+    val error: String? = null,
+    @SerialName("mapping_storage_issue") val mappingStorageIssue: String? = null,
 )
 
 @Serializable

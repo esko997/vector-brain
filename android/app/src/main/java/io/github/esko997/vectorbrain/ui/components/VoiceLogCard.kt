@@ -60,6 +60,7 @@ fun AutonomyAndVoiceCard(
     capabilities: CapabilitiesResponse,
     schedule: MappingSchedule,
     dockStats: DockStats,
+    mappingStorageIssue: String? = null,
     rechargeDisplay: RechargeDisplay? = null,
     askingInFlight: Boolean,
     lastReply: String?,
@@ -190,6 +191,23 @@ fun AutonomyAndVoiceCard(
                     fontFamily = FontFamily.Monospace,
                     color = if (dockStats.activeRunScheduled) CockpitColors.Accent else CockpitColors.Muted,
                 )
+
+                ScheduleLogic.normalizeStorageIssue(mappingStorageIssue)?.let { issue ->
+                    Surface(
+                        shape = RoundedCornerShape(7.dp),
+                        color = CockpitColors.WarnContainer,
+                        border = BorderStroke(1.dp, CockpitColors.Warn),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = issue,
+                            color = CockpitColors.Warn,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                        )
+                    }
+                }
 
                 rechargeDisplay?.let { rc ->
                     Surface(

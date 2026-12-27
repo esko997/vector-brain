@@ -2,6 +2,7 @@ package io.github.esko997.vectorbrain.data
 
 import io.github.esko997.vectorbrain.protocol.CapabilitiesResponse
 import io.github.esko997.vectorbrain.protocol.MappingSchedule
+import io.github.esko997.vectorbrain.protocol.ScheduleResponse
 import io.github.esko997.vectorbrain.protocol.StatusResponse
 import java.util.Locale
 
@@ -82,6 +83,39 @@ object ScheduleLogic {
         }
         return "Schedule saved ($start:00–$end:00, every ${schedule.intervalMins}m$surveySuffix)"
     }
+
+    fun normalizeStorageIssue(issue: String?): String? =
+        issue?.trim()?.takeIf { it.isNotEmpty() }
+
+    fun formatToggleToast(response: ScheduleResponse): String = if (response.ok) {
+        if (response.schedule.enabled) "Auto Map enabled" else "Auto Map disabled"
+    } else {
+        normalizeStorageIssue(response.error)
+            ?: normalizeStorageIssue(response.mappingStorageIssue)
+            ?: "Failed to save Auto Map setting"
+    }
+
+    fun formatSaveScheduleToast(response: ScheduleResponse): String = if (response.ok) {
+        formatSaveToast(response.schedule)
+    } else {
+        normalizeStorageIssue(response.error)
+            ?: normalizeStorageIssue(response.mappingStorageIssue)
+            ?: "Failed to save schedule"
+    }
+
+    /**
+     * Applies a `/api/schedule` response to the current StatusResponse, always refreshing
+     * the real server schedule (including `enabled = false` after a failed write), dock stats,
+     * and `mapping_storage_issue` (clearing it when the server reports null/recovered).
+     */
+    fun applyScheduleResponse(
+        current: StatusResponse,
+        response: ScheduleResponse,
+    ): StatusResponse = current.copy(
+        schedule = response.schedule,
+        dockStats = response.dockStats,
+        mappingStorageIssue = normalizeStorageIssue(response.mappingStorageIssue),
+    )
 
     /**
      * Formats read-only recharge evidence or waiting reason for an enabled Short survey

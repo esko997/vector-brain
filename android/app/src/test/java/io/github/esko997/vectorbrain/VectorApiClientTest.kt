@@ -319,6 +319,31 @@ class VectorApiClientTest {
         val tagBody = server.takeRequest().body.readUtf8()
         assertTrue(tagBody.contains("\"short_require_tag\":true"))
         assertFalse(tagBody.contains("\"enabled\""))
+
+        // 5. Failed schedule write returns HTTP 200 ok:false, disabled schedule, error, and mapping_storage_issue
+        server.enqueue(
+            MockResponse()
+                .setHeader("Content-Type", "application/json")
+                .setBody("""{"ok":false,"error":"Schedule save failed. Automatic departures are off for now.","mapping_storage_issue":"Schedule save failed. Automatic departures are off for now.","schedule":{"enabled":false,"start_hour":23,"end_hour":6,"interval_mins":90,"max_run_mins":8},"dock_stats":{"attempts":2,"successes":2}}"""),
+        )
+        val failedSave = client.updateSchedule(baseUrl = base, enabled = true, resetFailures = true).getOrThrow()
+        assertFalse(failedSave.ok)
+        assertFalse(failedSave.schedule.enabled)
+        assertEquals("Schedule save failed. Automatic departures are off for now.", failedSave.error)
+        assertEquals("Schedule save failed. Automatic departures are off for now.", failedSave.mappingStorageIssue)
+        assertEquals("/api/schedule", server.takeRequest().path)
+
+        // 6. GET /api/schedule with null mapping_storage_issue reflects recovery cleanly
+        server.enqueue(
+            MockResponse()
+                .setHeader("Content-Type", "application/json")
+                .setBody("""{"schedule":{"enabled":true,"start_hour":23,"end_hour":6,"interval_mins":90,"max_run_mins":8},"dock_stats":{"attempts":2,"successes":2},"mapping_storage_issue":null}"""),
+        )
+        val fetched = client.fetchSchedule(base).getOrThrow()
+        assertTrue(fetched.ok)
+        assertTrue(fetched.schedule.enabled)
+        assertEquals(null, fetched.mappingStorageIssue)
+        assertEquals("/api/schedule", server.takeRequest().path)
     }
 
     @Test

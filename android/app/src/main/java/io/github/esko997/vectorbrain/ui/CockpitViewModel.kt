@@ -175,6 +175,7 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
                 serverReachable = false,
                 wsConnected = false,
                 lastError = null,
+                status = it.status.copy(mappingStorageIssue = null),
                 logs = emptyList(),
                 cameraFrame = null,
                 map = null,
@@ -574,15 +575,10 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
                     if (cur.serverUrl != url) {
                         cur
                     } else {
-                        cur.copy(
-                            status = cur.status.copy(
-                                schedule = resp.schedule,
-                                dockStats = resp.dockStats,
-                            ),
-                        )
+                        cur.copy(status = ScheduleLogic.applyScheduleResponse(cur.status, resp))
                     }
                 }
-                showToast(if (resp.schedule.enabled) "Auto Map enabled" else "Auto Map disabled")
+                showToast(ScheduleLogic.formatToggleToast(resp))
             }.onFailure { err ->
                 if (_ui.value.serverUrl != url) return@onFailure
                 showToast(err.message ?: "Failed to update Auto Map")
@@ -622,15 +618,10 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
                     if (cur.serverUrl != url) {
                         cur
                     } else {
-                        cur.copy(
-                            status = cur.status.copy(
-                                schedule = resp.schedule,
-                                dockStats = resp.dockStats,
-                            ),
-                        )
+                        cur.copy(status = ScheduleLogic.applyScheduleResponse(cur.status, resp))
                     }
                 }
-                showToast(ScheduleLogic.formatSaveToast(resp.schedule))
+                showToast(ScheduleLogic.formatSaveScheduleToast(resp))
             }.onFailure { err ->
                 if (_ui.value.serverUrl != url) return@onFailure
                 showToast(err.message ?: "Failed to save schedule")

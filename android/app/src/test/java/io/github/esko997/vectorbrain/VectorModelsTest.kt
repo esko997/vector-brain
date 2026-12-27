@@ -7,6 +7,7 @@ import io.github.esko997.vectorbrain.protocol.JournalResponse
 import io.github.esko997.vectorbrain.protocol.MapSummary
 import io.github.esko997.vectorbrain.protocol.RoutePreviewResponse
 import io.github.esko997.vectorbrain.protocol.RouteSaveResponse
+import io.github.esko997.vectorbrain.protocol.ScheduleResponse
 import io.github.esko997.vectorbrain.protocol.StatusResponse
 import io.github.esko997.vectorbrain.protocol.SurveyResponse
 import io.github.esko997.vectorbrain.protocol.VectorJson
@@ -65,6 +66,7 @@ class VectorModelsTest {
         assertNull(parsed.schedule.shortRequireTag)
         assertFalse(parsed.schedule.supportsShortRequireTag)
         assertNull(parsed.chargeProgress)
+        assertNull(parsed.mappingStorageIssue)
         assertEquals(6, parsed.dockStats.attempts)
         assertEquals("docked", parsed.dockStats.lastStage)
         assertTrue(parsed.dockStats.activeRunScheduled)
@@ -370,5 +372,30 @@ class VectorModelsTest {
         assertEquals(0f, zeroRes?.dxMm!!, 1e-5f)
         assertEquals(0f, zeroRes.dyMm!!, 1e-5f)
         assertEquals(0f, zeroRes.dyawRad!!, 1e-5f)
+
+        // Status and schedule payloads with mapping_storage_issue + ok:false (and legacy payloads without them)
+        val statusWithIssue = VectorJson.decodeFromString<StatusResponse>(
+            """{"robot":{"connected":true},"mapping_storage_issue":"Map save failed. Automatic departures are paused until a save succeeds."}""",
+        )
+        assertEquals(
+            "Map save failed. Automatic departures are paused until a save succeeds.",
+            statusWithIssue.mappingStorageIssue,
+        )
+
+        val failedSched = VectorJson.decodeFromString<ScheduleResponse>(
+            """{"ok":false,"error":"Schedule save failed.","mapping_storage_issue":"Schedule save failed.","schedule":{"enabled":false,"start_hour":23,"end_hour":6,"interval_mins":90,"max_run_mins":8},"dock_stats":{"attempts":1,"successes":1}}""",
+        )
+        assertFalse(failedSched.ok)
+        assertFalse(failedSched.schedule.enabled)
+        assertEquals("Schedule save failed.", failedSched.error)
+        assertEquals("Schedule save failed.", failedSched.mappingStorageIssue)
+
+        // Legacy GET /api/schedule omitting ok/error/mapping_storage_issue still decodes cleanly
+        val legacyGetSched = VectorJson.decodeFromString<ScheduleResponse>(
+            """{"schedule":{"enabled":true,"start_hour":22,"end_hour":5,"interval_mins":60,"max_run_mins":8},"dock_stats":{"attempts":0,"successes":0}}""",
+        )
+        assertTrue(legacyGetSched.ok)
+        assertNull(legacyGetSched.error)
+        assertNull(legacyGetSched.mappingStorageIssue)
     }
 }

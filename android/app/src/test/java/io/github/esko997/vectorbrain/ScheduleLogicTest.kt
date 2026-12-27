@@ -8,6 +8,7 @@ import io.github.esko997.vectorbrain.protocol.ChargeProgress
 import io.github.esko997.vectorbrain.protocol.FeatureFlags
 import io.github.esko997.vectorbrain.protocol.MappingSchedule
 import io.github.esko997.vectorbrain.protocol.RobotInfo
+import io.github.esko997.vectorbrain.protocol.ScheduleResponse
 import io.github.esko997.vectorbrain.protocol.StatusResponse
 import io.github.esko997.vectorbrain.protocol.TelemetryFrame
 import org.junit.Assert.assertEquals
@@ -161,5 +162,48 @@ class ScheduleLogicTest {
         assertNull(ScheduleLogic.formatRechargeStatus(base.copy(telemetry = TelemetryFrame(onCharger = false), chargeProgress = ChargeProgress(phase = "charging"))))
         assertNull(ScheduleLogic.formatRechargeStatus(base.copy(schedule = MappingSchedule(enabled = false, shortSurvey = true), chargeProgress = ChargeProgress(phase = "charging"))))
         assertNull(ScheduleLogic.formatRechargeStatus(base.copy(battery = BatteryStatus(volts = 4.0f, warning = "overheat"), chargeProgress = ChargeProgress(phase = "charging"))))
+    }
+
+    @Test
+    fun handlesFailedScheduleWriteRefreshesEnabledAndClearsStorageIssueOnRecovery() {
+        val issueMsg = "Schedule save failed. Automatic departures are off for now. Save again after fixing storage."
+        val failedResp = ScheduleResponse(
+            ok = false,
+            schedule = MappingSchedule(enabled = false, startHour = 23, endHour = 6, intervalMins = 90),
+            error = issueMsg,
+            mappingStorageIssue = issueMsg,
+        )
+
+        // Failed POST /api/schedule must NEVER claim success
+        val saveToast = ScheduleLogic.formatSaveScheduleToast(failedResp)
+        assertFalse(saveToast.lowercase().contains("schedule saved"))
+        assertEquals(issueMsg, saveToast)
+
+        val toggleToast = ScheduleLogic.formatToggleToast(failedResp)
+        assertFalse(toggleToast.lowercase().contains("auto map enabled"))
+        assertFalse(toggleToast.lowercase().contains("auto map disabled"))
+        assertEquals(issueMsg, toggleToast)
+
+        // Applying failed response refreshes real enabled=false and surfaces mapping_storage_issue
+        val before = StatusResponse(
+            schedule = MappingSchedule(enabled = true, startHour = 23, endHour = 6, intervalMins = 90),
+            mappingStorageIssue = null,
+        )
+        val afterFail = ScheduleLogic.applyScheduleResponse(before, failedResp)
+        assertFalse(afterFail.schedule.enabled)
+        assertEquals(issueMsg, afterFail.mappingStorageIssue)
+
+        // Applying recovered response (ok=true, mapping_storage_issue=null) clears the warning and reports success
+        val recoveredResp = ScheduleResponse(
+            ok = true,
+            schedule = MappingSchedule(enabled = true, startHour = 23, endHour = 6, intervalMins = 90),
+            error = null,
+            mappingStorageIssue = null,
+        )
+        val afterRecover = ScheduleLogic.applyScheduleResponse(afterFail, recoveredResp)
+        assertTrue(afterRecover.schedule.enabled)
+        assertNull(afterRecover.mappingStorageIssue)
+        assertTrue(ScheduleLogic.formatSaveScheduleToast(recoveredResp).startsWith("Schedule saved"))
+        assertEquals("Auto Map enabled", ScheduleLogic.formatToggleToast(recoveredResp))
     }
 }
