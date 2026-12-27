@@ -1830,3 +1830,44 @@ fn sidestep_cannot_drive_over_a_virtual_barrier_or_a_recent_range_hit() {
         assert!(!c.corridor.blocked(map.pose));
     }
 }
+
+#[test]
+fn a_newly_mapped_corner_replaces_a_stale_route_before_a_close_range_stop() {
+    let mut c = HomingController::default();
+    let mut map = SpatialMap::default();
+    map.pose.x_mm = 1595.;
+    map.pose.yaw_rad = std::f32::consts::PI;
+    let mut path = VecDeque::from([(1375., 0.), (1155., 0.), (935., 0.), (460., 0.)]);
+    let goal = *path.back().unwrap();
+    let t = TelemetryFrame::default();
+    let v = VisionOverlay::default();
+    let (u, vcell) = SpatialMap::world_to_cell(1100., 55.).unwrap();
+    let index = vcell * crate::map::GRID_W + u;
+    // First sighting is weak. A second range return confirms a leg
+    // beside the old path, beyond the next waypoint and outside the beam.
+    map.grid[index] = 18;
+    assert!(!map.obstructed_ahead(&path));
+    let start = c.step(0, AutonomyMode::ReturningHome, &t, &v, true, &mut map, &mut path);
+    assert!(start.motors.is_some() && c.replans == 0);
+    map.grid[index] = 36;
+    assert!(map.obstructed_ahead(&path));
+    let reroute = c.step(100, AutonomyMode::ReturningHome, &t, &v, true, &mut map, &mut path);
+    assert!(reroute.stop_motors && reroute.motors.is_none());
+    assert_eq!(c.replans, 1);
+    assert!(c.detour_until_ms.is_none() && !map.obstructed_ahead(&path));
+    let last = *path.back().unwrap();
+    assert!((last.0 - goal.0).hypot(last.1 - goal.1) <= 40.);
+}
+
+#[test]
+fn a_midrange_review_ignores_other_aisles_and_checks_only_the_next_650_mm() {
+    let mut m = SpatialMap::default();
+    m.pose.x_mm = 1540.;
+    let path = [(1540., 0.), (1320., 0.), (1320., 500.), (460., 500.)];
+    for (x, y, expected) in [(1100., 0., false), (1320., 220., true), (1320., 605., false)] {
+        let (cx, cy) = SpatialMap::world_to_cell(x, y).unwrap();
+        m.grid[cy * crate::map::GRID_W + cx] = 50;
+        assert_eq!(m.obstructed_ahead(&path), expected);
+        m.grid[cy * crate::map::GRID_W + cx] = 0;
+    }
+}

@@ -119,6 +119,7 @@ pub struct HomingController {
     detour_dir: f32,
     corridor: corridor::Corridor,
     brake_until_ms: u64,
+    review_after_ms: u64,
     replans: u8,
     contact: ContactDwell,
 }
@@ -128,6 +129,7 @@ impl HomingController {
         self.active_mode = None;
         self.corridor = corridor::Corridor::default();
         self.brake_until_ms = 0;
+        self.review_after_ms = 0;
         self.contact = ContactDwell::default();
         self.goal = None;
         self.blocked_since_ms = None;
@@ -194,6 +196,7 @@ impl HomingController {
             self.active_mode = Some(mode);
             self.corridor = corridor::Corridor::default();
             self.brake_until_ms = 0;
+            self.review_after_ms = 0;
             self.goal = cur_goal;
             self.started_at_ms = now_ms;
             self.wp_since_ms = now_ms;
@@ -299,6 +302,30 @@ impl HomingController {
                     act.stop_motors = front_blocked || slip;
                     self.wp_since_ms = now_ms;
                     return act;
+                }
+                // A leg can become a confirmed obstacle during the first
+                // pivot and leave the beam well before the robot reaches
+                // it. Replace a stale route only with a clear A* prefix.
+                if returning && !retry && !slip && !front_blocked
+                    && self.replans < MAX_NAV_REPLANS
+                    && now_ms >= self.review_after_ms
+                    && map.distance_to_charger_mm() > 700.
+                    && map.obstructed_ahead(&*waypoints)
+                {
+                    self.review_after_ms = now_ms.saturating_add(1000);
+                    let goal = self.goal.unwrap_or((wx, wy));
+                    if let Some(clear) = map.try_plan_path_mm(goal.0, goal.1)
+                        .filter(|path| !path.is_empty() && !map.obstructed_ahead(path))
+                    {
+                        self.replans += 1;
+                        self.wp_since_ms = now_ms;
+                        self.blocked_since_ms = None;
+                        self.goal = clear.last().copied();
+                        *waypoints = clear.into();
+                        act.stop_motors = true;
+                        act.log = Some(("dock", "Rerouting around a newly mapped obstacle".into()));
+                        return act;
+                    }
                 }
                 let desired_yaw = dy.atan2(dx);
                 let err = normalize_angle(desired_yaw - pose.yaw_rad);

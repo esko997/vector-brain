@@ -1584,6 +1584,52 @@ impl SpatialMap {
         true
     }
 
+    /// Look for a new mid-range obstruction on an active path using
+    /// the planner's inflation radius. The first 130 mm are guarded by
+    /// the live beam and recent returns, including during a sidestep.
+    pub(crate) fn obstructed_ahead<'a>(
+        &self,
+        path: impl IntoIterator<Item = &'a (f32, f32)>,
+    ) -> bool {
+        let mut from = (self.pose.x_mm, self.pose.y_mm);
+        let mut remaining: f32 = 650.;
+        for &(x, y) in path {
+            let (dx, dy) = (x - from.0, y - from.1);
+            let length = dx.hypot(dy);
+            if length <= f32::EPSILON {
+                continue;
+            }
+            let scan = remaining.min(length);
+            let n = (scan / (CELL_MM * 0.5)).ceil() as usize;
+            for j in 1..=n {
+                let fraction = scan * (j as f32 / n as f32) / length;
+                let (u, v) = (from.0 + dx * fraction, from.1 + dy * fraction);
+                if (u - self.pose.x_mm).hypot(v - self.pose.y_mm) <= 130. {
+                    continue;
+                }
+                let Some((cx, cy)) = Self::world_to_cell(u, v) else {
+                    return true;
+                };
+                for row in -INFLATE_CELLS..=INFLATE_CELLS {
+                    for col in -INFLATE_CELLS..=INFLATE_CELLS {
+                        let (a, b) = (cx as isize + col, cy as isize + row);
+                        if a >= 0 && b >= 0 && a < GRID_W as isize && b < GRID_H as isize
+                            && self.grid[b as usize * GRID_W + a as usize] > OCC_THRESH
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            remaining -= length;
+            if remaining <= 0. {
+                break;
+            }
+            from = (x, y);
+        }
+        false
+    }
+
     /// A* collision- and hazard-aware path from the current pose to `(goal_x_mm, goal_y_mm)`.
     /// Returns `None` when there is no route (enclosed goal, pose or goal off the grid): callers
     /// must treat that as a failure, never as "drive straight at the goal".
