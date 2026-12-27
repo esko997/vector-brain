@@ -1246,15 +1246,19 @@ fn command_ms(now: u64, substep: u64, deadline: u64) -> u64 {
 /// Run one full headless Return-Home -> Visual-Docking trial against the real `vector-brain`
 /// `SpatialMap`, `vision::analyze_rgb_gray`, `HomingController`, and `DockingController`.
 pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
-    run_trial(world, cfg, false)
+    run_trial(world, cfg, WheelModel::default())
 }
 
-/// Sensitivity check without the legacy periodic collision signal.
-pub fn run_wheel_trial(world: &World, cfg: &SimConfig) -> TrialResult {
-    run_trial(world, cfg, true)
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WheelModel {
+    pub encoder_guard: bool,
+    pub free_treads: bool,
+    pub slow_return: bool,
 }
 
-fn run_trial(world: &World, cfg: &SimConfig, wheel_stalls: bool) -> TrialResult {
+pub fn run_trial(world: &World, cfg: &SimConfig, wheels: WheelModel) -> TrialResult {
+    let wheel_stalls = wheels.encoder_guard;
+    let hooked = if wheels.free_treads { 1.0 } else { 0.65 };
     let field = cfg.hardware.as_ref()
         .and_then(|h| h.ramp_model.as_ref())
         .and_then(|rp| rp.seat_model.as_ref())
@@ -1457,6 +1461,14 @@ fn run_trial(world: &World, cfg: &SimConfig, wheel_stalls: bool) -> TrialResult 
             } else {
                 (vl, vr)
             };
+            // Isolate the sensitivity to reduced forward speed. A turn or
+            // the ramp is a different load, outside this experiment.
+            let (vl, vr) = if wheels.slow_return && mode == AutonomyMode::ReturningHome
+                && ml > 0. && mr > 0. {
+                (vl * 0.67, vr * 0.67)
+            } else {
+                (vl, vr)
+            };
             // Shag rug / slip zone attenuates true body motion while wheel encoders keep spinning!
             let slip = world.slip_factor(true_x, true_y);
             let traction = 1.0 - slip;
@@ -1642,10 +1654,10 @@ fn run_trial(world: &World, cfg: &SimConfig, wheel_stalls: bool) -> TrialResult 
                     last_omega_rad_s = 0.0;
                     last_yaw_dps = cfg.gyro_bias_dps;
                 }
-                // Realistic hardwood tread-slip: encoders keep advancing (~65%) while hooked on a leg/rail!
+                // Also test freely spinning wheels, where no slowdown is observable.
                 if cfg.tread_slip_on_collision {
-                    enc_l += (vl * 0.65 * dt) / WHEEL_MM_PER_TICK;
-                    enc_r += (vr * 0.65 * dt) / WHEEL_MM_PER_TICK;
+                    enc_l += (vl * hooked * dt) / WHEEL_MM_PER_TICK;
+                    enc_r += (vr * hooked * dt) / WHEEL_MM_PER_TICK;
                 }
                 if ml.abs().max(mr.abs()) > 0.15 {
                     collided_this_tick = true;

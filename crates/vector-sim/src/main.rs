@@ -1831,6 +1831,12 @@ fn main() {
             .windows(2)
             .any(|w| w[0] == "--suite" && (w[1] == "paired" || w[1] == "paired-alcove"));
 
+    let table = args.iter().any(|s| s == "--table-return");
+    let table_batch = args.iter().position(|s| s == "--table-batch").map(|i| {
+        assert!(table, "--table-batch requires --table-return");
+        args.get(i + 1).and_then(|s| s.parse::<u64>().ok())
+            .expect("--table-batch requires an unsigned integer")
+    });
     let batch = args.iter().position(|s| s == "--varied-batch").map(|i| {
         assert!(args.iter().any(|s| s == "--varied-approach"),
             "--varied-batch requires --varied-approach");
@@ -1852,8 +1858,8 @@ fn main() {
             }
         }
         scenarios
-    } else if args.iter().any(|s| s == "--table-return") {
-        table_return::suite()
+    } else if table {
+        table_batch.map_or_else(table_return::suite, table_return::varied)
     } else if args.iter().any(|s| s == "--stream-approach") {
         stream::suite()
     } else if args.iter().any(|s| s == "--offset-approach") {
@@ -1909,11 +1915,25 @@ fn main() {
             cfg.tread_slip_on_collision = false;
         }
     }
-    let run = if wheel_stalls {
-        eprintln!("Use encoder-based stall sensing, fixed treads on collision = {locked}");
-        sim::run_wheel_trial as fn(&World, &SimConfig) -> TrialResult
-    } else {
-        run_homing_dock_trial
+    let wheels = sim::WheelModel {
+        encoder_guard: wheel_stalls,
+        free_treads: args.iter().any(|s| s == "--free-treads"),
+        slow_return: args.iter().any(|s| s == "--slow-return"),
+    };
+    if wheels.free_treads || wheels.slow_return {
+        assert!(wheel_stalls && table && suite.iter().all(|(_, c)| c.hardware.is_none()),
+            "--free-treads and --slow-return require --table-return --wheel-stalls");
+        assert!(!locked || !wheels.free_treads, "choose just one collision model");
+    }
+    if wheel_stalls {
+        eprintln!("Wheel model {wheels:?}, fixed treads on collision = {locked}");
+    }
+    let run = |world: &World, cfg: &SimConfig| {
+        if wheel_stalls {
+            sim::run_trial(world, cfg, wheels)
+        } else {
+            run_homing_dock_trial(world, cfg)
+        }
     };
     let image_dir = args.iter().position(|a| a == "--trace-images").map(|i| {
         assert!(args.windows(2).any(|w| w[0] == "--trace-seed"),
@@ -1979,6 +1999,12 @@ fn main() {
             "contact_dwell_ms": vector_brain::dock_evidence::DWELL_MS,
             "wheel_stalls": wheel_stalls,
             "fixed_treads": locked,
+            "free_treads": wheels.free_treads,
+            "slow_return": wheels.slow_return,
+            "table_batch": table_batch,
+            "varied_batch": batch,
+            "sensor": args.iter().find_map(|s| s.strip_prefix("--sensor=")),
+            "require_tag": args.iter().any(|s| s == "--require-tag"),
             "trials": results,
         });
         std::fs::write(&w[1], serde_json::to_vec_pretty(&report).unwrap()).expect("write trial report");
