@@ -1485,7 +1485,7 @@ impl DockingController {
                     return act;
                 }
                 let rocking = ramp && self.roll_brake.is_some_and(|b| now_ms.saturating_sub(b.start_ms) < 200);
-                // At i01/i02 the head IMU briefly reached 0.43–0.46 g while
+                // The head IMU briefly reached 0.43–0.46 g while
                 // both treads were still on bright floor. Require all four
                 // reflectance channels and a straight heading for this case.
                 let wood_impact = clear_floor && !continuing_ramp
@@ -1494,7 +1494,8 @@ impl DockingController {
                     && !telem.button_pressed && telem.battery_flags & 0x8078 == 0;
 
                 let can_settle = !timed_out && self.partial_since.is_none()
-                    && (ramp || (clear_floor && !continuing_ramp))
+                    && (ramp || (clear_floor && !continuing_ramp
+                        && range.is_none_or(|d| d >= 120)))
                     && (roll < 0.32 || wood_impact || (rocking && roll < 0.55)) && rev_yaw_deflect.abs() < 0.14
                     && !left_stalled && !right_stalled && !vis.visual_slip
                     && telem.safety_trip == SafetyTrip::None;

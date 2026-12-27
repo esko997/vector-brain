@@ -1547,7 +1547,7 @@ fn a_fitted_tag_locks_the_attempt_and_requires_two_matching_tag_frames() {
 
 #[test]
 fn hard_floor_shock_needs_clear_ir_and_two_independent_stationary_packets() {
-    for case in 0..8 {
+    for case in 0..9 {
         let (mut c, mut t) = known_ramp(220., 17., [643, 706]);
         t.cliffs = [672, 806, 643, 706];
         t.imu.accel_g[1] = -0.43;
@@ -1556,6 +1556,11 @@ fn hard_floor_shock_needs_clear_ir_and_two_independent_stationary_packets() {
             2 => t.cliffs[3] = 129,
             3 => c.spin_target_yaw = 0.10,
             4 => t.imu.accel_g[1] = 0.55,
+            8 => {
+                t.prox.raw_range_mm = 93;
+                t.prox.signal_rate_mcps = 6000;
+                t.prox.spad_count = 183;
+            },
             _ => {}
         }
         for ms in [800, 900, 1000, 1100, 1200, 1300] {
