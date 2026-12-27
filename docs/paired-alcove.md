@@ -15,6 +15,8 @@ target/release/vector-sim --suite paired --svg /tmp/paired.svg
 
 The default, direct, hardware, stripe, ramp, seat and lip suites omit the paper marker. The paired suite renders a 48 mm outside black square for tag36h11 ID 0 with a 6 mm white margin. The printed square and 52 mm factory house symbol share a simulated plane. Their centers are 68 mm apart vertically. The camera, offset, rail clearance, shadows, wheel slip and reflectance bands are approximations. Paper curl, camera distortion and real exposure changes can affect the result. A real mount needs its own measurements.
 
+For the two-square direction estimate, single-JPEG comparisons and the varied starting grid, see [Heading from the paired marker](dock-heading.md).
+
 ## What the controller uses
 
 - Raw grayscale goes through the normal detector first. A dim miss allows a second ID 0 search using local contrast. This retry may correct at most one bit. Only an exact decode can start the additional search for the four ridges, roof and posts below the paper. Room landmarks, floor estimates and the other classifiers retain their original input.
