@@ -315,8 +315,10 @@ pub struct PairedDiagnostics {
     pub unpaired_id0_hits: u32,
     pub wrong_tag_id_hits: u32,
     pub apriltag_lock_ticks: u32,
+    pub non_tag_blocked_by_requires_tag: u32,
     pub paired_turn_used: bool,
     pub stripe_turn_used: bool,
+    pub gated_ramp_entry_seen: bool,
     pub max_tag_bit_errors: u32,
 }
 
@@ -1275,6 +1277,7 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
     let mut post_pulse_bounce_ticks: u8 = 0;
     let mut lip_rt = LipRuntime::default();
     let mut prev_enc_pos: Option<[i32; 4]> = None;
+    let mut saw_prior_bright_all4 = false;
     let mut hw_contact = HardwareContactTracker::default();
     let mut hw_diag = hw.map(|h| HardwareDiagnostics {
         label: h.label.to_string(),
@@ -1721,12 +1724,23 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
                 frame_pitch,
                 &map.charger_keyframes,
             );
-            let dark_noisy = cam_luma < 10.0 && flashlight == FlashlightMode::Off;
-            let confirmed = if !vres.charger_detected || dark_noisy {
+            let dark_noisy = if vres.charger_source == "apriltag" {
+                false
+            } else {
+                cam_luma < 10.0 && flashlight == FlashlightMode::Off
+            };
+            let tag_gated = docking.requires_tag() && vres.charger_source != "apriltag";
+            if tag_gated && vres.charger_detected && !dark_noisy {
+                if let Some(pd) = hw_diag.as_mut().and_then(|d| d.paired_diag.as_mut()) {
+                    pd.non_tag_blocked_by_requires_tag += 1;
+                }
+            }
+            let eligible = vres.charger_detected && !dark_noisy && !tag_gated;
+            let confirmed = if !eligible {
                 charger_confirm = None;
                 false
             } else if vres.charger_source == "apriltag" {
-                charger_confirm = Some((vres.charger_cx_norm, 2));
+                charger_confirm = None;
                 true
             } else {
                 let streak = match charger_confirm {
@@ -1749,7 +1763,7 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
             );
 
             vis.charger_detected = confirmed;
-            vis.charger_glimpse = vres.charger_detected && !dark_noisy;
+            vis.charger_glimpse = eligible;
             vis.charger_cx_norm = if confirmed { vres.charger_cx_norm } else { 0.0 };
             vis.charger_size_norm = if confirmed { vres.charger_size_norm } else { 0.0 };
             vis.charger_dist_mm = if confirmed { vres.charger_dist_mm } else { 0.0 };
@@ -1773,29 +1787,23 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
             } else {
                 "none".to_string()
             };
-            vis.detected_tags = if dark_noisy {
-                Vec::new()
-            } else {
-                vres.tags.iter().map(|t| t.to_ui()).collect()
-            };
+            vis.detected_tags = vres.tags.iter().map(|t| t.to_ui()).collect();
             if let Some(pd) = hw_diag.as_mut().and_then(|d| d.paired_diag.as_mut()) {
-                if !dark_noisy {
-                    for t in &vres.tags {
-                        if t.id == 0 {
-                            pd.tag_id0_hits += 1;
-                            pd.max_tag_bit_errors = pd.max_tag_bit_errors.max(t.bit_errors);
-                            if t.paired {
-                                pd.paired_hits += 1;
-                            } else {
-                                pd.unpaired_id0_hits += 1;
-                            }
+                for t in &vres.tags {
+                    if t.id == 0 {
+                        pd.tag_id0_hits += 1;
+                        pd.max_tag_bit_errors = pd.max_tag_bit_errors.max(t.bit_errors);
+                        if t.paired {
+                            pd.paired_hits += 1;
                         } else {
-                            pd.wrong_tag_id_hits += 1;
+                            pd.unpaired_id0_hits += 1;
                         }
+                    } else {
+                        pd.wrong_tag_id_hits += 1;
                     }
-                    if confirmed && vres.charger_source == "apriltag" {
-                        pd.apriltag_lock_ticks += 1;
-                    }
+                }
+                if confirmed && vres.charger_source == "apriltag" {
+                    pd.apriltag_lock_ticks += 1;
                 }
             }
             latest_fp = Some(vres.fingerprint);
@@ -2213,6 +2221,26 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
             };
             (cl, mask, sample, tof_mm, tof_signal_mcps, 1280u16)
         };
+
+        // Observational check of physical-location IR gated ramp entry during reverse
+        // (does not feed back into physics or controller state).
+        if let Some(pd) = hw_diag.as_mut().and_then(|d| d.paired_diag.as_mut()) {
+            if true_yaw.cos() > 0.5 && cliff_mask == 0 {
+                if cliffs.iter().all(|&v| v > 360) {
+                    saw_prior_bright_all4 = true;
+                } else if saw_prior_bright_all4
+                    && (78.0..=115.0).contains(&(true_x + 14.0))
+                    && cliffs[0] > 420
+                    && cliffs[1] > 420
+                    && (85..=295).contains(&cliffs[2])
+                    && (85..=295).contains(&cliffs[3])
+                {
+                    pd.gated_ramp_entry_seen = true;
+                }
+            } else {
+                saw_prior_bright_all4 = false;
+            }
+        }
 
         let enc_pos = [
             enc_l.round() as i32,
@@ -3072,5 +3100,53 @@ mod tests {
         let (imu_rail, _) =
             compute_lip_imu(&hw, &lp_rail, he, 0.25, true, false, false, true, false, false, None, 0.0);
         assert!(imu_rail.accel_g[1] <= -0.28);
+    }
+
+    #[test]
+    fn physical_ramp_ir_satisfies_gated_ramp_entry_window() {
+        let w = World::alcove_4leg_table(8.0);
+        let hw = HardwareProfile {
+            floor_cliffs: [700, 835, 650, 695],
+            ramp_model: Some(RampProfile::default()),
+            ..HardwareProfile::default()
+        };
+        let mut rng = SimpleRng::new(9100);
+
+        // Prior to rear ramp lip (`true_x > 88 mm`, `dist - travel > 102 mm`): all 4 IR > 360, no mask.
+        for x in [190.0f32, 150.0, 120.0, 92.0] {
+            let (cl, mask, rl_on, rr_on, fr_on) =
+                compute_ramp_cliffs(&w, &hw, x, 0.0, 0.0, None, &mut rng);
+            assert_eq!(mask, 0);
+            assert!(!rl_on && !rr_on && !fr_on);
+            assert!(
+                cl.iter().all(|&v| v > 360),
+                "prior floor IR at x={x} should be >360, got {cl:?}"
+            );
+        }
+
+        // Physical rear lip crossing (`true_x in 64..=88 mm`, `dist - travel = true_x + 14 in 78..=102 mm`,
+        // squarely inside `78..=115 mm`): rear pair in `85..=295`, front pair `> 420`, no mask.
+        for x in [86.0f32, 80.0, 72.0, 65.0] {
+            let dist_minus_travel = x + 14.0;
+            assert!((78.0..=115.0).contains(&dist_minus_travel));
+            let (cl, mask, rl_on, rr_on, fr_on) =
+                compute_ramp_cliffs(&w, &hw, x, 0.0, 0.0, None, &mut rng);
+            assert_eq!(mask, 0);
+            assert!(rl_on && rr_on && !fr_on);
+            assert!(cl[0] > 420 && cl[1] > 420, "front IR at x={x} should be >420: {cl:?}");
+            assert!(
+                (85..=295).contains(&cl[2]) && (85..=295).contains(&cl[3]),
+                "rear IR at x={x} should be in 85..=295: {cl:?}"
+            );
+        }
+
+        // One-sided rail lift drops the lifted rear channel below 85 (fails symmetric rear gate).
+        let (cl_snag, mask_snag, _, _, _) =
+            compute_ramp_cliffs(&w, &hw, 80.0, 18.0, 0.0, Some(RailSide::Left), &mut rng);
+        assert_eq!(mask_snag, 0);
+        assert!(
+            cl_snag[2] < 85,
+            "lifted left rear corner should drop below 85 air-gap threshold: {cl_snag:?}"
+        );
     }
 }

@@ -47,10 +47,23 @@ exact prior behavior, RNG sequences, and JSON report schema.
     window) on a `96 mm` wide white paper sheet (`z ∈ [74.0, 138.0] mm`).
   - Rendered with `2×2` subpixel ray-plane supersampling inside the tag bounding box to
     avoid staircase aliasing during subpixel edge refinement.
-- **VisionOverlay tag forwarding:** `sim.rs` populates `vis.detected_tags` from
-  `vres.tags` identically to `autonomy.rs` (a no-op on prior suites with no rendered tags),
-  enabling `DockingController` to distinguish `Maneuver::PairedTurn` from
-  `Maneuver::PlaqueTurn` and `Maneuver::StripeTurn`.
+- **VisionOverlay parity with `autonomy.rs`:** `sim.rs` always forwards
+  `vis.detected_tags = vres.tags.iter().map(|t| t.to_ui()).collect()` (preserving
+  `paired` and `bit_errors`), exempts `"apriltag"` from `dark_noisy`, clears
+  `charger_confirm` on AprilTag confirmation, and enforces
+  `!docking.requires_tag() || vres.charger_source == "apriltag"` on `eligible` /
+  `confirmed` (a no-op on prior suites with no rendered tags).
+- **Physical-location IR gated ramp entry:** All 11 `--suite paired` seeds derive
+  4-corner IR strictly from physical sensor coordinates `(sx, sy)` via
+  `compute_ramp_cliffs` (no controller-output IR shortcuts):
+  - Prior to the matte-black front lip (`true_x > 88 mm`, `dist - travel > 102 mm`): all
+    four IR channels read flat hardwood (`~650..835 > 360`, no masks).
+  - Across the matte-black front lip (`sx ∈ (34, 60] mm`, `true_x ∈ (62, 88] mm`,
+    `dist - travel = true_x + 14.0 ∈ (76, 102] mm` inside `78..=115 mm`): the rear pair
+    reads `145 ± 14` (`85..=295`) while the front pair remains on hardwood (`~700 / 835 > 420`)
+    with `cliff_mask = 0, cliff_gray_mask = 0`.
+  - On one-sided `+Y` rail climb (`1605`), physical rail snag drops the lifted rear channel
+    to `68 ± 12` (`< 85`), failing the symmetric rear gate.
 - **Lighting & noise variants:**
   - **Bright (`1600`):** `ambient_luma = 55`, `luma_cap = 95`, full illumination and
     nominal contrast.
@@ -70,9 +83,9 @@ exact prior behavior, RNG sequences, and JSON report schema.
 | `1601` | `paired_straight_dim_mount` | ID 0, nominal, dim mount | Straight dim alcove mount contrast + grain | Docks (`retries = 0`), `paired_hits > 0` |
 | `1602` | `paired_low_contrast_noise` | ID 0, nominal, low-contrast noise + washed-out tray | Low-contrast high-ISO noise (`-14 mm` offset), exercises `Maneuver::PairedTurn` | Docks, `paired_hits > 0`, `!tray_recognized`, `paired_turn_used` |
 | `1603` | `paired_offset_centerline` | ID 0, nominal, dim mount | Off-axis start `(225, +38, -170°)` requiring centerline staging & straight re-lock | Docks, `paired_hits > 0` |
-| `1604` | `paired_double_shock_seat` | ID 0, nominal, dim mount | Lower-ramp transient roll brake + resume, followed `54 mm` later by upper-lip shock settling level to power | Docks on attempt 1, `paired_hits > 0`, `lower_ramp_resumed && second_shock_resumed` |
-| `1605` | `paired_adverse_rail_tilt` | ID 0, nominal, dim mount | Adverse pivot scrub (`+24 mm`) into `+Y` raised rail with sustained roll & yaw deflection | Must **not** false-dock; `paired_hits > 0`, `left_rail_snags >= 1`, `retries >= 1` |
-| `1606` | `paired_rail_lip_probe_recover` | ID 0, nominal, dim mount | Adverse rail kick at `~148 mm` reverse -> blocked `RetryPullout` (`-11°`, ToF `93/6000/spad183`) -> lip probe clears -> re-locks paired tag | Docks on attempt 2, `paired_hits > 0`, `floor_tof_cleared && probe_bursts >= 1` |
+| `1604` | `paired_double_shock_seat` | ID 0, nominal, dim mount | Physical wood shock (`x=135 mm`), lower-lip shock at physical ramp entry (`sx≤60 mm`, `dist-travel ≈ 102 mm`), and upper-lip apron seating (`x=43 mm`) | Docks on attempt 1, `paired_hits > 0`, `gated_ramp_entry_seen`, `ramp_roll_resumes >= 1`, `apron_seating_pulses >= 2` |
+| `1605` | `paired_adverse_rail_tilt` | ID 0, nominal, dim mount | Adverse pivot scrub (`+24 mm`) into `+Y` raised rail with sustained roll & physical air-gap rear IR (`<85`) | Must **not** false-dock; `paired_hits > 0`, `left_rail_snags >= 1`, `retries >= 1` |
+| `1606` | `paired_adverse_ramp_twist` | ID 0, nominal, dim mount | Physical `-Y` rail snag (`-21.5 mm` scrub) on matte-black lip with low roll (`<0.08g`), darkened physical rear IR, and strong yaw deflection | Must **not** false-dock; `paired_hits > 0`, `right_rail_snags >= 1`, `ramp_twist_snags >= 1`, `retries >= 1` |
 | `1607` | `paired_ctrl_displaced_lateral` | ID 0 shifted `+34 mm` laterally | Displaced tag control (`|cx - tx| / tw ≈ 0.71 > 0.33`) | `tag_id0_hits > 0`, **`paired_hits == 0`**, `!tray_recognized`, `!docked` |
 | `1608` | `paired_ctrl_displaced_high` | ID 0 shifted `+32 mm` vertically | High-mounted displaced tag control (`(cy - ty) / tw ≈ 2.18 > 1.92`) | `tag_id0_hits > 0`, **`paired_hits == 0`**, `!tray_recognized` |
 | `1609` | `paired_ctrl_fake_id1` | Standard `tag36h11` ID 1, nominal mount | Wrong valid ID control directly above factory house | `tag_id0_hits == 0`, `paired_hits == 0`, `apriltag_lock_ticks == 0`, `wrong_tag_id_hits > 0` |
@@ -83,7 +96,8 @@ exact prior behavior, RNG sequences, and JSON report schema.
 When `HardwareProfile.paired_tag` is `Some(...)`, `HardwareDiagnostics.paired_diag`
 (serialized in `--report` JSON and printed in CLI diagnostics) records:
 - `tag_id0_hits`, `paired_hits`, `unpaired_id0_hits`, `wrong_tag_id_hits`
-- `apriltag_lock_ticks`, `paired_turn_used`, `stripe_turn_used`, `max_tag_bit_errors`
+- `apriltag_lock_ticks`, `non_tag_blocked_by_requires_tag`, `paired_turn_used`,
+  `stripe_turn_used`, `gated_ramp_entry_seen`, `max_tag_bit_errors`
 
 ## Limitations
 
@@ -96,10 +110,10 @@ When `HardwareProfile.paired_tag` is `Some(...)`, `HardwareDiagnostics.paired_di
    horizontal rotational blur, and scaled illumination without JPEG DCT artifacts,
    rolling-shutter skew, fixed-pattern banding, or radial lens distortion.
 3. **Provisional rail & adverse-shock mechanics:** Rail clearances (`±10 mm`), pivot scrub
-   (`+24 mm` in `1605`), and blocked-pullout lip probes (`1606`) reuse the provisional
-   `RampProfile` / `LipProfile` approximations documented in `docs/hardware-alcove-sim.md`
-   and do not model arbitrary multi-attempt caster drift or off-axis tag occlusion at
-   extreme oblique angles (`cx ≈ 0.30` `tag_pose_missing` edge cases).
+   (`+24 mm` in `1605`, `-21.5 mm` in `1606`), and apron seating (`1604`) reuse the
+   provisional `RampProfile` / `SeatProfile` approximations documented in
+   `docs/hardware-alcove-sim.md` and do not model arbitrary multi-attempt caster drift or
+   extreme oblique `tag_pose_missing` occlusion.
 4. **No live-hardware calibration claims:** Passing `--suite paired` verifies vision
    pairing, control rejection, and controller logic in simulation only; physical mount
    geometry and low-light exposure stability still require on-robot verification.

@@ -1262,9 +1262,10 @@ fn lip_alcove_suite() -> Vec<(World, SimConfig)> {
 /// Covers:
 /// - Lighting variants: bright (`1600`), dim mount-like contrast & grain (`1601`), and
 ///   low-contrast high-ISO noise with washed-out tray (`1602`, exercises `Maneuver::PairedTurn`).
-/// - Approach & adverse rail/shock variants: off-axis centerline align (`1603`),
-///   double-shock transient roll settle (`1604`), adverse one-sided rail tilt negative (`1605`),
-///   and adverse rail pullout lip-probe recovery (`1606`).
+/// - Approach & adverse rail/shock variants (all deriving IR purely from physical sensor
+///   locations via `compute_ramp_cliffs`): off-axis centerline align (`1603`), wood + lower-lip
+///   shock resume and upper-lip apron seating (`1604`), adverse one-sided rail tilt (`1605`),
+///   and adverse low-roll ramp-twist yaw snag (`1606`).
 /// - Displaced & fake ID controls: laterally displaced ID 0 (`1607`, +34 mm), vertically
 ///   displaced ID 0 (`1608`, +32 mm), wrong standard ID 1 (`1609`), and obsolete non-row-major
 ///   family word (`1610`).
@@ -1351,7 +1352,15 @@ fn paired_alcove_suite() -> Vec<(World, SimConfig)> {
             tray_contrast_scale: 1.0,
             tag: PairedTagRender::id0_dim_mount(),
             ramp: RampProfile {
-                lip_model: Some(LipProfile::for_exercise(LipExercise::DoubleShockSeat)),
+                // Physical-location IR only (no controller-output overrides):
+                // 1) Transient flat-floor wood shock at x=135 mm (all 4 IR > 360) -> brake & resume.
+                // 2) Lower-lip shock right at physical rear ramp crossing (sx <= 60 mm,
+                //    dist - travel ≈ 102 mm in 78..=115 mm; rear 85..=295, front > 420) -> resume.
+                // 3) Upper-lip brake oscillation at x=43 mm -> settle & bounded apron seating pulses.
+                extra_floor_bump_at_x: Some((135.0, 0.22)),
+                lip_bump_g: 0.26,
+                lip_bump_on_both_rear: true,
+                seat_model: Some(SeatProfile::default()),
                 ..RampProfile::default()
             },
             max_sim_secs: 75.0,
@@ -1368,7 +1377,7 @@ fn paired_alcove_suite() -> Vec<(World, SimConfig)> {
             tag: PairedTagRender::id0_dim_mount(),
             ramp: RampProfile {
                 // Pivot scrub carries reverse onto the raised +Y rail mouth with sustained roll
-                // and asymmetric rear IR, exercising adverse rail rejection without false docking.
+                // and physical air-gap rear IR (<85), exercising adverse rail rejection without false docking.
                 spin_scrub_y_mm: 24.0,
                 rail_deflect_rad_s: 0.22,
                 ..RampProfile::default()
@@ -1377,19 +1386,23 @@ fn paired_alcove_suite() -> Vec<(World, SimConfig)> {
         },
         PairedSeed {
             seed: 1606,
-            label: "paired_rail_lip_probe_recover",
+            label: "paired_adverse_ramp_twist",
             ambient_luma: 8.0,
             luma_cap: 11.0,
-            x_mm: 208.0,
+            x_mm: 205.0,
             y_mm: 0.0,
             yaw_deg: 180.0,
             tray_contrast_scale: 1.0,
             tag: PairedTagRender::id0_dim_mount(),
             ramp: RampProfile {
-                lip_model: Some(LipProfile::for_exercise(LipExercise::FloorProbeClear)),
+                // Physical -Y rail snag on the matte-black lip with low lateral roll (<0.08g),
+                // darkened physical rear IR, and strong yaw deflection -> ramp_twist retry, no false dock.
+                low_roll_ramp_twist: true,
+                spin_scrub_y_mm: -21.5,
+                rail_deflect_rad_s: 0.48,
                 ..RampProfile::default()
             },
-            max_sim_secs: 85.0,
+            max_sim_secs: 95.0,
         },
         PairedSeed {
             seed: 1607,
@@ -1522,14 +1535,16 @@ fn format_hardware_diag(r: &TrialResult) -> Option<String> {
     };
     let paired_extra = if let Some(pd) = d.paired_diag.as_ref() {
         format!(
-            " tag0={}(paired={}/unp={}) wrong_id={} tag_lock={} turn={}/{} bit_err={}",
+            " tag0={}(paired={}/unp={}) wrong_id={} tag_lock={} tag_blk={} turn={}/{} ramp_ir={} bit_err={}",
             pd.tag_id0_hits,
             pd.paired_hits,
             pd.unpaired_id0_hits,
             pd.wrong_tag_id_hits,
             pd.apriltag_lock_ticks,
+            pd.non_tag_blocked_by_requires_tag,
             if pd.paired_turn_used { "paired" } else { "-" },
             if pd.stripe_turn_used { "stripe" } else { "-" },
+            if pd.gated_ramp_entry_seen { "ok" } else { "-" },
             pd.max_tag_bit_errors,
         )
     } else {
@@ -2373,8 +2388,13 @@ mod tests {
             assert!(seeds.insert(cfg.seed), "duplicate seed {}", cfg.seed);
             let hw = cfg.hardware.as_ref().expect("paired hardware profile set");
             let tag = hw.paired_tag.expect("paired_tag set");
+            let rp = hw.ramp_model.as_ref().expect("ramp_model set");
             assert!(hw.imu_follows_head_pitch);
-            assert!(hw.ramp_model.is_some());
+            assert!(
+                rp.detailed_ir_zones && rp.lip_model.is_none(),
+                "paired_alcove seed {} must derive IR purely from physical locations via compute_ramp_cliffs",
+                cfg.seed
+            );
             if tag.contrast_scale < 0.75 && tag.extra_noise_amp >= 10.0 {
                 saw_low_contrast = true;
             }
@@ -2470,6 +2490,7 @@ mod tests {
                         r.seed, d.label, r.final_stage, r.last_log
                     );
                     assert!(pd.tag_id0_hits > 0 && pd.paired_hits > 0 && pd.apriltag_lock_ticks > 0);
+                    assert!(pd.gated_ramp_entry_seen, "seed {} should cross physical gated ramp entry", r.seed);
                     assert_eq!(pd.wrong_tag_id_hits, 0);
                     assert_eq!(r.retries, 0);
                 }
@@ -2480,6 +2501,7 @@ mod tests {
                         r.final_stage, r.last_log
                     );
                     assert!(pd.tag_id0_hits > 0 && pd.paired_hits > 0 && pd.apriltag_lock_ticks > 0);
+                    assert!(pd.gated_ramp_entry_seen, "1602 should cross physical gated ramp entry");
                     assert!(!d.tray_recognized, "1602 washed-out tray should stay unrecognized");
                     assert!(pd.paired_turn_used, "1602 should exercise Maneuver::PairedTurn");
                 }
@@ -2490,15 +2512,26 @@ mod tests {
                         r.final_stage, r.last_log
                     );
                     assert!(pd.tag_id0_hits > 0 && pd.paired_hits > 0 && pd.apriltag_lock_ticks > 0);
+                    assert!(pd.gated_ramp_entry_seen, "1603 should cross physical gated ramp entry");
                 }
                 1604 => {
-                    let ld = d.lip_diag.as_ref().expect("1604 lip_diag present");
-                    assert!(ld.reached && ld.lower_ramp_resumed && ld.second_shock_reached);
                     assert!(pd.paired_hits > 0 && pd.apriltag_lock_ticks > 0);
+                    assert!(pd.gated_ramp_entry_seen, "1604 should cross physical gated ramp entry");
                     assert!(
-                        r.docked && ld.second_shock_resumed && r.retries == 0,
-                        "1604 double-shock paired seat should dock on attempt 1: stage={} log={}",
-                        r.final_stage, r.last_log
+                        r.docked
+                            && d.lip_bumps_seen >= 1
+                            && d.ramp_roll_resumes >= 1
+                            && d.apron_settling_ticks >= 4
+                            && d.apron_seating_pulses >= 2
+                            && r.retries == 0,
+                        "1604 wood + lower-lip + upper-lip seat should dock on attempt 1: stage={} bumps={} resumes={} settle={} pulses={} retries={} log={}",
+                        r.final_stage,
+                        d.lip_bumps_seen,
+                        d.ramp_roll_resumes,
+                        d.apron_settling_ticks,
+                        d.apron_seating_pulses,
+                        r.retries,
+                        r.last_log
                     );
                 }
                 1605 => {
@@ -2511,12 +2544,19 @@ mod tests {
                     );
                 }
                 1606 => {
-                    let ld = d.lip_diag.as_ref().expect("1606 lip_diag present");
                     assert!(pd.paired_hits > 0 && pd.apriltag_lock_ticks > 0);
+                    assert!(!r.docked, "1606 adverse low-roll ramp twist must not false-dock");
                     assert!(
-                        r.docked && ld.reached && ld.floor_tof_cleared && ld.probe_bursts >= 1 && r.retries == 1,
-                        "1606 paired rail lip-probe should recover and dock on attempt 2: docked={} stage={} bursts={} retries={} log={}",
-                        r.docked, r.final_stage, ld.probe_bursts, r.retries, r.last_log
+                        d.one_wheel_rail_snags >= 1
+                            && d.right_rail_snags >= 1
+                            && d.ramp_twist_snags >= 1
+                            && r.retries >= 1,
+                        "1606 should snag -Y rail with low-roll ramp_twist: snags={} R={} tw={} retries={} log={}",
+                        d.one_wheel_rail_snags,
+                        d.right_rail_snags,
+                        d.ramp_twist_snags,
+                        r.retries,
+                        r.last_log
                     );
                 }
                 1607 => {
