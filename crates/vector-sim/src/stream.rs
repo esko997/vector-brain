@@ -14,6 +14,7 @@ pub struct Camera {
     pub drop_rad: f32,
     pub sensor: Sensor,
     pub require_tag: bool,
+    pub stack: bool,
 }
 
 /// Stress the JPEG input independently from motion, floor and lighting
@@ -84,6 +85,7 @@ pub fn suite() -> Vec<(World, SimConfig)> {
                 drop_rad,
                 sensor: Sensor::Full,
                 require_tag: false,
+                stack: false,
             });
             let tag = h.paired_tag.as_mut().unwrap();
             tag.offset_y_mm = 6.;
@@ -134,6 +136,7 @@ pub fn varied(batch: u32) -> Vec<(World, SimConfig)> {
             drop_rad: 0.067 + 0.035 * rng.signed(),
             sensor: Sensor::Full,
             require_tag: false,
+            stack: false,
         });
         hw.luma_cap = 7. + 3. * rng.signed();
         let tag = hw.paired_tag.as_mut().unwrap();
@@ -148,9 +151,70 @@ pub fn varied(batch: u32) -> Vec<(World, SimConfig)> {
     tests
 }
 
+#[derive(Default)]
+pub(crate) struct Burst {
+    pub stack: vector_brain::vision::FrameStacker,
+    previous: Option<([i32; 4], vector_proto::FlashlightMode)>,
+}
+
+impl Burst {
+    /// Approximate the controller's motion gate at JPEG delivery. The
+    /// simulator samples encoders every 100 ms and models only yaw rate.
+    pub fn still(
+        &mut self,
+        enc: [i32; 4],
+        light: vector_proto::FlashlightMode,
+        quiet: bool,
+        age_ms: u64,
+    ) -> bool {
+        let prev = self.previous.replace((enc, light));
+        quiet && age_ms < 350 && prev.is_some_and(|(before, l)| {
+            l == light && (0..4).all(|i| enc[i].abs_diff(before[i]) <= 2)
+        })
+    }
+}
+
+pub(crate) fn stamp(jpeg: &mut Vec<u8>, seq: u64, acquired_ms: u64) {
+    let header = vector_proto::camera_stamp::CameraStamp {
+        frame_id: seq as u32,
+        sensor_timestamp: acquired_ms,
+        acquired_ms,
+    };
+    jpeg.splice(2..2, [0xff, 0xef, 0, 26].into_iter().chain(header.encode()));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stacking_requires_quiet_encoders_a_recent_frame_and_the_same_light() {
+        use vector_proto::FlashlightMode::{Off, FullWhite};
+        let mut burst = Burst::default();
+        assert!(!burst.still([0; 4], Off, true, 200));
+        assert!(burst.still([0; 4], Off, true, 200));
+        assert!(!burst.still([0; 4], FullWhite, true, 200));
+        assert!(!burst.still([0, 0, 0, 5], FullWhite, true, 200));
+        assert!(!burst.still([0; 4], FullWhite, true, 200));
+        assert!(!burst.still([0; 4], FullWhite, true, 350));
+        assert!(!burst.still([0; 4], FullWhite, false, 200));
+        assert!(burst.still([0; 4], FullWhite, true, 300));
+    }
+
+    #[test]
+    fn a_gap_resets_the_same_production_stacker_used_for_camera_data() {
+        use vector_brain::vision::{analyze_jpeg_stacked, FrameStacker};
+        let image = encode(&vec![12; WIDTH * HEIGHT * 3]);
+        let mut stack = FrameStacker::default();
+        for (seq, ms, depth) in [(1, 0, 1), (2, 200, 2), (3, 400, 3), (4, 1000, 1)] {
+            let mut jpeg = image.clone();
+            stamp(&mut jpeg, seq, ms);
+            assert!(analyze_jpeg_stacked(&jpeg, 0., &[], Some(&mut stack), true).is_some());
+            assert_eq!(stack.depth(), depth);
+            assert!(analyze_jpeg_stacked(&jpeg, 0., &[], Some(&mut stack), true).is_none());
+        }
+    }
+
 
     #[test]
     fn sensor_changes_with_exposure_but_never_with_thread_order() {

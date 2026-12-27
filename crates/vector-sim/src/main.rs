@@ -1906,6 +1906,15 @@ fn main() {
         }
         eprintln!("Require printed ID 0 from first search");
     }
+    let stack = args.iter().any(|s| s == "--stack");
+    if stack {
+        for (_, cfg) in &mut suite {
+            let cam = cfg.hardware.as_mut().and_then(|h| h.camera_stream.as_mut())
+                .expect("--stack requires --stream-approach or --varied-approach");
+            cam.stack = true;
+        }
+        eprintln!("Stack stationary JPEGs with camera timestamps");
+    }
     let wheel_stalls = args.iter().any(|s| s == "--wheel-stalls");
     let locked = args.iter().any(|s| s == "--fixed-treads");
     if locked {
@@ -2004,6 +2013,7 @@ fn main() {
             "table_batch": table_batch,
             "varied_batch": batch,
             "sensor": args.iter().find_map(|s| s.strip_prefix("--sensor=")),
+            "stack": stack,
             "require_tag": args.iter().any(|s| s == "--require-tag"),
             "trials": results,
         });

@@ -386,6 +386,8 @@ pub struct HardwareDiagnostics {
     pub wheelbase_mm: f32,
     pub provisional_clearance_mm: f32,
     pub frames_delivered: u32,
+    pub stacked_frames: u32,
+    pub max_stack_depth: usize,
     pub repeated_frame_ticks: u32,
     pub max_frame_gap_ms: u64,
     pub floor_imu_shocks: u32,
@@ -1353,6 +1355,7 @@ pub fn run_trial(world: &World, cfg: &SimConfig, wheels: WheelModel) -> TrialRes
     let mut upper_lip_osc_tick: Option<u32> = None;
     let mut post_pulse_bounce_ticks: u8 = 0;
     let mut lip_rt = LipRuntime::default();
+    let mut burst = crate::stream::Burst::default();
     let mut prev_enc_pos: Option<[i32; 4]> = None;
     let mut saw_prior_bright_all4 = false;
     let mut hw_contact = HardwareContactTracker::default();
@@ -1763,6 +1766,17 @@ pub fn run_trial(world: &World, cfg: &SimConfig, wheels: WheelModel) -> TrialRes
         // Capture synthetic camera into a latency ring buffer:
         // - Legacy suites: 5 Hz (every 2 ticks); `--direct-alcove` adds periodic gaps & 11.0 luma cap.
         // - Hardware suite: 3-4 Hz with deterministic 300-600ms repeated-frame intervals.
+        let head_enc_pos = if lip_profile.is_some() {
+            head_pitch_to_enc(head_pitch)
+        } else {
+            (head_pitch * 500.0) as i32
+        };
+        let enc_pos = [
+            enc_l.round() as i32,
+            -(enc_r.round() as i32),
+            (lift * 300.0) as i32,
+            head_enc_pos,
+        ];
         let stream = hw.and_then(|h| h.camera_stream);
         let cam_pitch = head_pitch - stream.map_or(0.20, |s| s.drop_rad);
         let mut cam_luma = world.ambient_luma;
@@ -1844,19 +1858,32 @@ pub fn run_trial(world: &World, cfg: &SimConfig, wheels: WheelModel) -> TrialRes
                 last_frame_deliver_ms = Some(now_ms);
             }
             cam_luma = luma;
-            let vres = if stream.is_some() {
-                let jpeg = crate::stream::encode(&rgb);
+            let vres = if let Some(camera) = stream {
+                let mut jpeg = crate::stream::encode(&rgb);
+                let quiet = !wheels_moving_this_tick && last_yaw_dps.abs() < 4.5;
+                let stationary = if camera.stack {
+                    crate::stream::stamp(&mut jpeg, vis.frame_seq, vis.frame_ms);
+                    burst.still(enc_pos, flashlight, quiet && prev_enc_pos == Some(enc_pos),
+                        now_ms.saturating_sub(vis.frame_ms))
+                } else {
+                    quiet
+                };
                 if let Some(path) = hw.and_then(|h| h.image_dir.as_ref()) {
                     let name = format!("{:06}-{:09}.jpg", vis.frame_seq, vis.frame_ms);
                     std::fs::write(path.join(&name), &jpeg).expect("write synthetic JPEG");
                     println!("JPEG {name} pitch={frame_pitch} delivered={now_ms} luma={luma:.2}");
                 }
-                vision::analyze_docking_jpeg(
-                    &jpeg, frame_pitch, &map.charger_keyframes, None,
-                    !wheels_moving_this_tick && last_yaw_dps.abs() < 4.5,
+                let view = vision::analyze_docking_jpeg(
+                    &jpeg, frame_pitch, &map.charger_keyframes,
+                    camera.stack.then_some(&mut burst.stack), stationary,
                     docking.dim_retry(now_ms),
-                )
-                    .expect("synthetic JPEG should decode")
+                ).expect("synthetic JPEG should decode");
+                if let Some(d) = hw_diag.as_mut().filter(|_| camera.stack) {
+                    let n = burst.stack.depth();
+                    d.stacked_frames += u32::from(n > 1);
+                    d.max_stack_depth = d.max_stack_depth.max(n);
+                }
+                view
             } else {
                 vision::analyze_rgb_gray(
                     &rgb, &gray, SIM_W, SIM_H, frame_pitch, &map.charger_keyframes,
@@ -1945,12 +1972,6 @@ pub fn run_trial(world: &World, cfg: &SimConfig, wheels: WheelModel) -> TrialRes
             FlashlightMode::Visor
         } else {
             FlashlightMode::Off
-        };
-
-        let head_enc_pos = if lip_profile.is_some() {
-            head_pitch_to_enc(head_pitch)
-        } else {
-            (head_pitch * 500.0) as i32
         };
 
         let (cliffs, cliff_mask, imu, tof_mm, tof_signal_mcps, tof_spad_count) = if let Some(h) = hw {
@@ -2363,12 +2384,6 @@ pub fn run_trial(world: &World, cfg: &SimConfig, wheels: WheelModel) -> TrialRes
             }
         }
 
-        let enc_pos = [
-            enc_l.round() as i32,
-            -(enc_r.round() as i32),
-            (lift * 300.0) as i32,
-            head_enc_pos,
-        ];
         let enc_delta = if lip_profile.is_some() {
             match prev_enc_pos {
                 Some(prev) => [
