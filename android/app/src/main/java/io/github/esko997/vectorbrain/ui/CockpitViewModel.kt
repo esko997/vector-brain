@@ -344,8 +344,15 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
 
     private suspend fun refreshMapOnce(url: String) {
         api.fetchMap(url).onSuccess { summary ->
+            if (_ui.value.serverUrl != url) return@onSuccess
             val bmp = withContext(Dispatchers.Default) { buildOccupancyBitmap(summary) }
             _ui.update { it.copy(map = summary, mapBitmap = bmp) }
+            if (mapRoutesVisible &&
+                _ui.value.capabilities.features.mapRoutes &&
+                MapRoutesLogic.isMapJournalEpochMismatch(summary, _ui.value.journal)
+            ) {
+                refreshJournalOnce(url, _ui.value.journalWindow)
+            }
         }
     }
 
@@ -701,8 +708,11 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
 
     fun refreshJournalNow() {
         val url = _ui.value.serverUrl.ifBlank { return }
-        if (_ui.value.capabilities.features.mapRoutes) {
-            viewModelScope.launch { refreshJournalOnce(url, _ui.value.journalWindow) }
+        viewModelScope.launch {
+            refreshMapOnce(url)
+            if (_ui.value.capabilities.features.mapRoutes) {
+                refreshJournalOnce(url, _ui.value.journalWindow)
+            }
         }
     }
 
@@ -711,6 +721,13 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun addRoutePoint(xMm: Float, yMm: Float) {
+        if (MapRoutesLogic.isMapJournalEpochMismatch(_ui.value.map, _ui.value.journal)) {
+            _ui.update {
+                it.copy(journalError = "Map and journal epochs differ — syncing before adding waypoints")
+            }
+            refreshJournalNow()
+            return
+        }
         if (_ui.value.routeDraft.points.size >= MapRoutesLogic.MAX_ROUTE_POINTS) {
             showToast("Max ${MapRoutesLogic.MAX_ROUTE_POINTS} waypoints reached")
             return
@@ -905,7 +922,12 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
      * and visibly previewed on the map. Otherwise loads & previews it first (never auto-starts).
      */
     fun requestConfirmStartRoute(route: SavedRoute) {
-        val blocker = MapRoutesLogic.computeBlockedReason(_ui.value.serverReachable, _ui.value.status)
+        val blocker = MapRoutesLogic.computeBlockedReason(
+            serverReachable = _ui.value.serverReachable,
+            status = _ui.value.status,
+            journal = _ui.value.journal,
+            map = _ui.value.map,
+        )
         if (blocker != null) {
             _ui.update { it.copy(journalError = blocker) }
             return
@@ -937,7 +959,12 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
 
     fun startConfirmedSavedRoute(route: SavedRoute) {
         val url = _ui.value.serverUrl.ifBlank { return }
-        val blocker = MapRoutesLogic.computeBlockedReason(_ui.value.serverReachable, _ui.value.status)
+        val blocker = MapRoutesLogic.computeBlockedReason(
+            serverReachable = _ui.value.serverReachable,
+            status = _ui.value.status,
+            journal = _ui.value.journal,
+            map = _ui.value.map,
+        )
         if (blocker != null) {
             _ui.update { it.copy(journalError = blocker) }
             return
@@ -1085,6 +1112,16 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
 
     fun pinLandmarkAt(xMm: Float, yMm: Float) {
         val id = _ui.value.pinningLandmarkId ?: return
+        if (MapRoutesLogic.isMapJournalEpochMismatch(_ui.value.map, _ui.value.journal)) {
+            _ui.update {
+                it.copy(
+                    pinningLandmarkId = null,
+                    journalError = "Map and journal epochs differ — syncing before pinning landmark",
+                )
+            }
+            refreshJournalNow()
+            return
+        }
         val url = _ui.value.serverUrl.ifBlank { return }
         val epoch = currentJournalEpoch()
         _ui.update { it.copy(pinningLandmarkId = null, routeMutationInFlight = true, journalError = null) }

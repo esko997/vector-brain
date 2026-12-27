@@ -80,10 +80,14 @@ class VectorModelsTest {
             }
         """.trimIndent()
         val map = VectorJson.decodeFromString<MapSummary>(raw)
+        assertNull(map.epoch)
         assertEquals(1, map.keepoutLines.size)
         assertEquals("Stairs", map.keepoutLines[0].label)
         assertEquals(320f to -160f, map.activeFrontierPoint())
         assertEquals(4, map.cells.size)
+
+        val mapWithEpoch = VectorJson.decodeFromString<MapSummary>("""{"epoch":5,"width_cells":2,"height_cells":2,"cell_mm":40.0}""")
+        assertEquals(5, mapWithEpoch.epoch)
     }
 
     @Test
@@ -150,14 +154,17 @@ class VectorModelsTest {
               "events":[{"at_ms":123,"x_mm":100,"y_mm":40,"kind":"stall","detail":"wheel slip"}],
               "stats":{"travel_mm":1200,"stuck":1,"dock_attempts":4,"dock_successes":2,"since_ms":123},
               "landmarks":[
-                {"id":"hall","label":"Hallway","at_s":26,"x":0.4,"y":0.2,"kind":"place","x_mm":null,"y_mm":null},
-                {"id":"dock","label":"Dock","at_s":0,"x":0.1,"y":0.9,"kind":"dock","x_mm":0,"y_mm":0}
+                {"id":"hall","label":"Hallway","at_s":26,"x":0.4,"y":0.2,"kind":"place","x_mm":null,"y_mm":null,"note":"Narrow turn","links":["dock"]},
+                {"id":"dock","label":"Dock","at_s":0,"x":0.1,"y":0.9,"kind":"dock","x_mm":0,"y_mm":0,"links":["hall"]},
+                {"id":"drop","label":"Steps","at_s":35,"x":0.8,"y":0.4,"kind":"hazard","note":"Watch stair lip","links":["hall"]}
               ],
               "routes":[
                 {"id":1,"revision":4,"name":"Window","points":[{"x_mm":300,"y_mm":100}],"return_home":true},
                 {"id":2,"name":"LegacyNoRev","points":[{"x_mm":100,"y_mm":50}],"return_home":false}
               ],
-              "active":{"id":1,"name":"Window","index":0,"total":2,"phase":"following"}
+              "active":{"id":1,"name":"Window","index":0,"total":2,"phase":"following"},
+              "storage_error":"journal disk read-only",
+              "live":{"connected":true,"anchored":true,"age_ms":120,"quiet":false,"mode":"idle","on_charger":true,"blocked":"quiet_hours"}
             }
         """.trimIndent()
         val journal = VectorJson.decodeFromString<JournalResponse>(journalJson)
@@ -171,10 +178,19 @@ class VectorModelsTest {
         assertEquals(1, journal.events.size)
         assertEquals("stall", journal.events[0].kind)
         assertEquals(1200f, journal.stats.travelMm, 1e-3f)
-        assertEquals(2, journal.landmarks.size)
+        assertEquals(3, journal.landmarks.size)
         assertFalse(journal.landmarks[0].isMapped)
+        assertEquals("Narrow turn", journal.landmarks[0].note)
+        assertEquals(listOf("dock"), journal.landmarks[0].links)
         assertTrue(journal.landmarks[1].isMapped)
         assertTrue(journal.landmarks[1].isDock)
+        assertTrue(journal.landmarks[2].isHazard)
+        assertEquals("Watch stair lip", journal.landmarks[2].note)
+        assertEquals("journal disk read-only", journal.storageError)
+        assertTrue(journal.live?.connected == true)
+        assertTrue(journal.live?.anchored == true)
+        assertEquals(120L, journal.live?.ageMs)
+        assertEquals("quiet_hours", journal.live?.blocked)
         assertEquals(2, journal.routes.size)
         assertEquals("Window", journal.routes[0].name)
         assertEquals(4, journal.routes[0].revision)

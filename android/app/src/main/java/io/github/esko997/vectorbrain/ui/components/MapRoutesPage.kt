@@ -89,10 +89,18 @@ fun MapRoutesPage(
     var showMappedLandmarks by rememberSaveable { mutableStateOf(true) }
     var rightTab by rememberSaveable { mutableIntStateOf(0) } // 0=Routes, 1=Landmarks, 2=Activity
 
-    val blockedReason = MapRoutesLogic.computeBlockedReason(state.serverReachable, state.status)
-    val mapRoutesSupported = state.capabilities.features.mapRoutes && !state.journalUnsupported
     val journal = state.journal
+    val epochMismatch = MapRoutesLogic.isMapJournalEpochMismatch(state.map, journal)
+    val blockedReason = MapRoutesLogic.computeBlockedReason(
+        serverReachable = state.serverReachable,
+        status = state.status,
+        journal = journal,
+        map = state.map,
+    )
+    val mapRoutesSupported = state.capabilities.features.mapRoutes && !state.journalUnsupported
     val effectiveActive = journal?.active ?: state.lastKnownActiveRoute
+    val storageError = journal?.storageError?.trim()?.takeIf { it.isNotEmpty() }
+    val liveBlocked = journal?.live?.blocked?.trim()?.takeIf { it.isNotEmpty() }
 
     Column(
         modifier = modifier,
@@ -107,11 +115,40 @@ fun MapRoutesPage(
             )
         }
 
-        // Link / blocked warning banner
-        if (blockedReason != null) {
+        // Server journal storage_error banner (blocks Start; saves & STOP stay available)
+        if (storageError != null) {
+            NoticeBanner(
+                title = "Journal storage error",
+                detail = "$storageError — Route start is blocked; saving and STOP remain available.",
+                tone = PillTone.Bad,
+            )
+        }
+
+        // Server live.blocked banner (blocks Start; saves & STOP stay available)
+        if (liveBlocked != null) {
+            NoticeBanner(
+                title = "Robot start blocked: $liveBlocked",
+                detail = "Route start is blocked until cleared; saving and STOP remain available.",
+                tone = PillTone.Warn,
+            )
+        }
+
+        // Map vs Journal epoch mismatch banner (prevents joining mismatched grid & journal)
+        if (epochMismatch) {
+            NoticeBanner(
+                title = "Map/journal epoch mismatch (map #${state.map?.epoch} vs journal #${journal?.epoch})",
+                detail = "Journal overlays are paused until map and journal epochs match.",
+                tone = PillTone.Warn,
+                actionText = "Sync",
+                onAction = viewModel::refreshJournalNow,
+            )
+        }
+
+        // Link / battery / safety blocked warning banner (when not already shown above)
+        if (blockedReason != null && storageError == null && liveBlocked == null && !epochMismatch) {
             NoticeBanner(
                 title = blockedReason,
-                detail = "Route start is disabled until Vector is connected and clear of safety/battery blocks.",
+                detail = "Route start is disabled until clear; saving and STOP remain available.",
                 tone = PillTone.Warn,
             )
         }
@@ -166,6 +203,7 @@ fun MapRoutesPage(
                         map = state.map,
                         mapBitmap = state.mapBitmap,
                         journal = journal,
+                        epochMismatch = epochMismatch,
                         routeDraft = state.routeDraft,
                         pinningLandmarkId = state.pinningLandmarkId,
                         mapRoutesSupported = mapRoutesSupported,
@@ -211,6 +249,8 @@ fun MapRoutesPage(
                             draft = state.routeDraft,
                             savedRoutes = journal?.routes.orEmpty(),
                             activeRoute = effectiveActive,
+                            journal = journal,
+                            map = state.map,
                             journalRefreshFailed = state.journalRefreshFailed,
                             mapRoutesSupported = mapRoutesSupported,
                             inFlight = state.routeMutationInFlight,
@@ -259,6 +299,7 @@ fun MapRoutesPage(
                     map = state.map,
                     mapBitmap = state.mapBitmap,
                     journal = journal,
+                    epochMismatch = epochMismatch,
                     routeDraft = state.routeDraft,
                     pinningLandmarkId = state.pinningLandmarkId,
                     mapRoutesSupported = mapRoutesSupported,
@@ -297,6 +338,8 @@ fun MapRoutesPage(
                         draft = state.routeDraft,
                         savedRoutes = journal?.routes.orEmpty(),
                         activeRoute = effectiveActive,
+                        journal = journal,
+                        map = state.map,
                         journalRefreshFailed = state.journalRefreshFailed,
                         mapRoutesSupported = mapRoutesSupported,
                         inFlight = state.routeMutationInFlight,
@@ -340,6 +383,7 @@ fun MapRoutesPage(
         } else {
             null
         }
+        val summaryLines = MapRoutesLogic.confirmStartSummaryLines(route, previewLen)
         AlertDialog(
             onDismissRequest = viewModel::dismissConfirmStartRoute,
             containerColor = CockpitColors.Panel,
@@ -352,32 +396,20 @@ fun MapRoutesPage(
             },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(
-                        text = "Start saved route \"${route.name}\" (#${route.id} · rev ${route.revision})?",
-                        color = CockpitColors.Text,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Medium,
-                    )
-                    val returnText = if (route.returnHome) "Yes (returns to dock)" else "No (stops at final waypoint)"
-                    Text(
-                        text = "Waypoints: ${route.points.size} · Return home: $returnText",
-                        color = CockpitColors.Muted,
-                        fontSize = 12.sp,
-                        fontFamily = FontFamily.Monospace,
-                    )
-                    if (previewLen != null) {
+                    summaryLines.forEachIndexed { idx, line ->
                         Text(
-                            text = "Previewed path distance: ${MapRoutesLogic.formatDistance(previewLen)}",
-                            color = CockpitColors.Accent,
-                            fontSize = 12.sp,
-                            fontFamily = FontFamily.Monospace,
+                            text = line,
+                            color = when {
+                                idx == 0 -> CockpitColors.Text
+                                line.startsWith("Previewed path") -> CockpitColors.Accent
+                                idx == summaryLines.lastIndex -> CockpitColors.Warn
+                                else -> CockpitColors.Muted
+                            },
+                            fontSize = if (idx == 0) 13.sp else 12.sp,
+                            fontWeight = if (idx == 0 || idx == summaryLines.lastIndex) FontWeight.Medium else FontWeight.Normal,
+                            fontFamily = if (idx == 1 || line.startsWith("Previewed path")) FontFamily.Monospace else FontFamily.Default,
                         )
                     }
-                    Text(
-                        text = "Server will verify rev ${route.revision} and recheck path planning & local safety before moving.",
-                        color = CockpitColors.Muted,
-                        fontSize = 11.sp,
-                    )
                 }
             },
             confirmButton = {
@@ -569,6 +601,7 @@ private fun StoredMapRoutesCanvasCard(
     map: MapSummary?,
     mapBitmap: ImageBitmap?,
     journal: JournalResponse?,
+    epochMismatch: Boolean,
     routeDraft: RouteDraftState,
     pinningLandmarkId: String?,
     mapRoutesSupported: Boolean,
@@ -596,6 +629,7 @@ private fun StoredMapRoutesCanvasCard(
     }
 
     val heading = when {
+        epochMismatch -> "MAP / JOURNAL EPOCH MISMATCH — OVERLAYS PAUSED"
         pinningLandmarkId != null -> "TAP MAP TO PIN LANDMARK '$pinningLandmarkId'"
         mapRoutesSupported -> "STORED MAP (TAP TO ADD WAYPOINTS · PINCH TO ZOOM)"
         else -> "STORED MAP (PINCH TO ZOOM / DRAG TO PAN)"
@@ -664,13 +698,14 @@ private fun StoredMapRoutesCanvasCard(
                     .aspectRatio(1f)
                     .clip(RoundedCornerShape(8.dp))
                     .background(Color(0xFF070B10))
-                    .pointerInput(map, zoom, pan, pinningLandmarkId, mapRoutesSupported) {
+                    .pointerInput(map, zoom, pan, pinningLandmarkId, mapRoutesSupported, epochMismatch) {
                         detectTapGestures(
                             onDoubleTap = {
                                 zoom = 1f
                                 pan = Offset.Zero
                             },
                             onTap = { offset ->
+                                if (epochMismatch) return@detectTapGestures
                                 val m = map ?: return@detectTapGestures
                                 val w = this.size.width.toFloat().coerceAtLeast(1f)
                                 val h = this.size.height.toFloat().coerceAtLeast(1f)
@@ -744,8 +779,8 @@ private fun StoredMapRoutesCanvasCard(
 
                         val pxPerMm = (w / (map.widthCells * map.cellMm)) * zoom
 
-                        // Travel & Stuck Heatmaps
-                        if (journal != null && journal.cells.isNotEmpty()) {
+                        // Travel & Stuck Heatmaps (skipped when map and journal epochs differ)
+                        if (!epochMismatch && journal != null && journal.cells.isNotEmpty()) {
                             val cellPx = maxOf(4f, journal.cellMm * pxPerMm)
                             val maxTravel = MapRoutesLogic.maxTravelMetric(journal.cells)
                             val maxStuck = MapRoutesLogic.maxStuckCount(journal.cells).toFloat()
@@ -778,8 +813,8 @@ private fun StoredMapRoutesCanvasCard(
                             }
                         }
 
-                        // Journal Trail polyline (skip connecting line into each break_before point)
-                        if (showTrail && journal != null && journal.trail.isNotEmpty()) {
+                        // Journal Trail polyline (skip connecting line into each break_before point; skip on epoch mismatch)
+                        if (!epochMismatch && showTrail && journal != null && journal.trail.isNotEmpty()) {
                             for (segment in MapRoutesLogic.splitTrailSegments(journal.trail)) {
                                 if (segment.size < 2) continue
                                 val trailPath = Path()
@@ -817,8 +852,8 @@ private fun StoredMapRoutesCanvasCard(
                             size = Size(10.dp.toPx(), 10.dp.toPx()),
                         )
 
-                        // Measured-only Walkthrough Landmarks (NEVER schematic normalized x,y!)
-                        if (showMappedLandmarks && journal != null) {
+                        // Measured-only Walkthrough Landmarks (NEVER schematic normalized x,y; skip on epoch mismatch)
+                        if (!epochMismatch && showMappedLandmarks && journal != null) {
                             val lmPaint = android.graphics.Paint().apply {
                                 textSize = 10.sp.toPx()
                                 isFakeBoldText = true
@@ -989,6 +1024,8 @@ private fun RoutesEditorAndListCard(
     draft: RouteDraftState,
     savedRoutes: List<SavedRoute>,
     activeRoute: ActiveRouteStatus?,
+    journal: JournalResponse?,
+    map: MapSummary?,
     journalRefreshFailed: Boolean,
     mapRoutesSupported: Boolean,
     inFlight: Boolean,
@@ -1009,7 +1046,7 @@ private fun RoutesEditorAndListCard(
         it.id == draft.editingRouteId && it.revision == draft.editingRouteRevision
     }
     val canRunCurrent = mapRoutesSupported &&
-        MapRoutesLogic.canStartSavedRoute(loadedSavedRoute, draft, serverReachable, status)
+        MapRoutesLogic.canStartSavedRoute(loadedSavedRoute, draft, serverReachable, status, journal, map)
 
     Surface(
         shape = RoundedCornerShape(12.dp),
@@ -1125,7 +1162,7 @@ private fun RoutesEditorAndListCard(
                     enabled = !inFlight && canRunCurrent,
                     onClick = { loadedSavedRoute?.let(onRequestRunRoute) },
                 )
-                if (activeRoute != null || journalRefreshFailed) {
+                if (mapRoutesSupported || activeRoute != null || journalRefreshFailed) {
                     CockpitActionButton(
                         text = "Stop",
                         danger = true,
@@ -1171,7 +1208,7 @@ private fun RoutesEditorAndListCard(
                         val isPreviewed = draft.hasVisiblePreviewFor(route)
                         val isRunning = activeRoute?.id == route.id
                         val canRunItem = mapRoutesSupported &&
-                            MapRoutesLogic.canStartSavedRoute(route, draft, serverReachable, status)
+                            MapRoutesLogic.canStartSavedRoute(route, draft, serverReachable, status, journal, map)
                         Surface(
                             shape = RoundedCornerShape(8.dp),
                             color = CockpitColors.PanelInner,
@@ -1297,21 +1334,21 @@ private fun WalkthroughLandmarksCard(
                         val pad = 18.dp.toPx()
                         val drawW = (size.width - pad * 2).coerceAtLeast(1f)
                         val drawH = (size.height - pad * 2).coerceAtLeast(1f)
-                        val pts = ordered.map { lm ->
-                            Offset(
+                        val posById = ordered.associate { lm ->
+                            lm.id to Offset(
                                 pad + lm.x.coerceIn(0f, 1f) * drawW,
                                 pad + lm.y.coerceIn(0f, 1f) * drawH,
                             )
                         }
-                        if (pts.size >= 2) {
-                            val p = Path().apply {
-                                moveTo(pts[0].x, pts[0].y)
-                                for (i in 1 until pts.size) lineTo(pts[i].x, pts[i].y)
-                            }
-                            drawPath(
-                                path = p,
-                                color = CockpitColors.Border,
-                                style = Stroke(width = 2.dp.toPx()),
+                        // Draw schematic graph strictly using landmark links; NEVER visually connect to a hazard
+                        for ((src, dst) in MapRoutesLogic.schematicLinkPairs(ordered)) {
+                            val p1 = posById[src.id] ?: continue
+                            val p2 = posById[dst.id] ?: continue
+                            drawLine(
+                                color = CockpitColors.Blue.copy(alpha = 0.6f),
+                                start = p1,
+                                end = p2,
+                                strokeWidth = 2.dp.toPx(),
                             )
                         }
                         val paint = android.graphics.Paint().apply {
@@ -1319,11 +1356,11 @@ private fun WalkthroughLandmarksCard(
                             textSize = 9.5.sp.toPx()
                             isAntiAlias = true
                         }
-                        ordered.forEachIndexed { idx, lm ->
-                            val pt = pts[idx]
+                        for (lm in ordered) {
+                            val pt = posById[lm.id] ?: continue
                             val col = landmarkKindColor(lm.kind)
                             drawCircle(color = col, radius = 5.dp.toPx(), center = pt)
-                            if (lm.isMapped) {
+                            if (lm.isMapped || lm.isDock) {
                                 drawCircle(
                                     color = Color.White,
                                     radius = 7.dp.toPx(),
@@ -1395,6 +1432,14 @@ private fun WalkthroughLandmarksCard(
                                         fontSize = 11.sp,
                                         fontFamily = FontFamily.Monospace,
                                     )
+                                    val noteText = lm.note?.trim().orEmpty()
+                                    if (noteText.isNotEmpty()) {
+                                        Text(
+                                            text = noteText,
+                                            color = if (lm.isHazard) CockpitColors.Warn else CockpitColors.Text,
+                                            fontSize = 11.sp,
+                                        )
+                                    }
                                 }
                                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                     if (lm.isDock) {
@@ -1466,7 +1511,19 @@ private fun ActivityDiagnosticsCard(
                 DiagTile("Dock OK", "${stats?.dockSuccesses ?: 0}/${stats?.dockAttempts ?: 0}", Modifier.weight(1f))
             }
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                DiagTile("Epoch", "${journal?.epoch ?: "--"}", Modifier.weight(1f))
+                val epochLabel = when {
+                    state.map?.epoch != null && journal != null && state.map.epoch != journal.epoch ->
+                        "M${state.map.epoch}/J${journal.epoch}"
+                    journal != null -> "${journal.epoch}"
+                    state.map?.epoch != null -> "${state.map.epoch}"
+                    else -> "--"
+                }
+                DiagTile(
+                    "Epoch",
+                    epochLabel,
+                    Modifier.weight(1f),
+                    warn = MapRoutesLogic.isMapJournalEpochMismatch(state.map, journal),
+                )
                 DiagTile("Window", journal?.window ?: state.journalWindow, Modifier.weight(1f))
                 DiagTile(
                     "Link",
@@ -1478,6 +1535,37 @@ private fun ActivityDiagnosticsCard(
                     },
                     Modifier.weight(1f),
                     warn = blockedReason != null,
+                )
+            }
+
+            journal?.live?.let { live ->
+                val ageText = live.ageMs?.let { "${it}ms" } ?: "--"
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    DiagTile("Anchored", if (live.anchored) "Yes" else "No", Modifier.weight(1f), warn = !live.anchored)
+                    DiagTile("Live Age", ageText, Modifier.weight(1f))
+                    DiagTile(
+                        "Live Mode",
+                        live.mode.ifBlank { "--" } + if (live.quiet) " (Q)" else "",
+                        Modifier.weight(1f),
+                        warn = !live.blocked.isNullOrBlank(),
+                    )
+                }
+            }
+
+            journal?.storageError?.trim()?.takeIf { it.isNotEmpty() }?.let { err ->
+                Text(
+                    text = "Storage error: $err",
+                    color = CockpitColors.Danger,
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                )
+            }
+            journal?.live?.blocked?.trim()?.takeIf { it.isNotEmpty() }?.let { blk ->
+                Text(
+                    text = "Live blocked: $blk",
+                    color = CockpitColors.Warn,
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
                 )
             }
 

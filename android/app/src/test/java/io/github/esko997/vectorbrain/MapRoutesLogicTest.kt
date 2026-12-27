@@ -4,7 +4,9 @@ import io.github.esko997.vectorbrain.data.MapRoutesLogic
 import io.github.esko997.vectorbrain.data.RouteDraftState
 import io.github.esko997.vectorbrain.protocol.BatteryStatus
 import io.github.esko997.vectorbrain.protocol.JournalCell
+import io.github.esko997.vectorbrain.protocol.JournalLiveStatus
 import io.github.esko997.vectorbrain.protocol.JournalResponse
+import io.github.esko997.vectorbrain.protocol.MapSummary
 import io.github.esko997.vectorbrain.protocol.RobotInfo
 import io.github.esko997.vectorbrain.protocol.SavedRoute
 import io.github.esko997.vectorbrain.protocol.StatusResponse
@@ -110,6 +112,66 @@ class MapRoutesLogicTest {
 
         val overheat = onlineClear.copy(battery = BatteryStatus(volts = 4.0f, reading = "held", warning = "overheat"))
         assertTrue(MapRoutesLogic.computeBlockedReason(true, overheat)!!.contains("overheat"))
+
+        // Low battery warning must ALSO block Start (while saves remain allowed)
+        val lowBatt = onlineClear.copy(battery = BatteryStatus(volts = 3.65f, reading = "held", warning = "low"))
+        assertTrue(MapRoutesLogic.computeBlockedReason(true, lowBatt)!!.contains("low"))
+        assertFalse(MapRoutesLogic.canStartSavedRoute(saved, previewed, true, lowBatt))
+        assertTrue(previewed.canSave)
+
+        // Server storage_error and live.blocked must block Start (while saves remain allowed)
+        val storageErrJournal = JournalResponse(epoch = 2, storageError = "disk full")
+        assertTrue(MapRoutesLogic.computeBlockedReason(true, onlineClear, storageErrJournal)!!.contains("disk full"))
+        assertFalse(MapRoutesLogic.canStartSavedRoute(saved, previewed, true, onlineClear, storageErrJournal))
+
+        val liveBlockedJournal = JournalResponse(
+            epoch = 2,
+            live = JournalLiveStatus(connected = true, anchored = false, blocked = "unanchored"),
+        )
+        assertTrue(MapRoutesLogic.computeBlockedReason(true, onlineClear, liveBlockedJournal)!!.contains("unanchored"))
+        assertFalse(MapRoutesLogic.canStartSavedRoute(saved, previewed, true, onlineClear, liveBlockedJournal))
+
+        // Map vs Journal epoch mismatch blocks Start and prevents joining; null map.epoch (legacy) is allowed
+        val mapEpoch1 = MapSummary(epoch = 1)
+        val mapEpoch2 = MapSummary(epoch = 2)
+        val mapLegacy = MapSummary(epoch = null)
+        val journalEpoch2 = JournalResponse(epoch = 2, live = JournalLiveStatus(connected = true, anchored = true))
+        assertTrue(MapRoutesLogic.isMapJournalEpochMismatch(mapEpoch1, journalEpoch2))
+        assertFalse(MapRoutesLogic.isMapJournalEpochMismatch(mapEpoch2, journalEpoch2))
+        assertFalse(MapRoutesLogic.isMapJournalEpochMismatch(mapLegacy, journalEpoch2))
+        assertFalse(MapRoutesLogic.canStartSavedRoute(saved, previewed, true, onlineClear, journalEpoch2, mapEpoch1))
+        assertTrue(MapRoutesLogic.canStartSavedRoute(saved, previewed, true, onlineClear, journalEpoch2, mapEpoch2))
+        assertTrue(MapRoutesLogic.canStartSavedRoute(saved, previewed, true, onlineClear, journalEpoch2, mapLegacy))
+    }
+
+    @Test
+    fun schematicLinksExcludeHazardsAndDeduplicate() {
+        val dock = WalkthroughLandmark(id = "dock", label = "Dock", atS = 0f, x = 0.1f, y = 0.8f, kind = "dock", links = listOf("hall", "stairs"))
+        val hall = WalkthroughLandmark(id = "hall", label = "Hall", atS = 15f, x = 0.4f, y = 0.5f, kind = "place", links = listOf("dock", "desk", "stairs"))
+        val desk = WalkthroughLandmark(id = "desk", label = "Desk", atS = 30f, x = 0.7f, y = 0.3f, kind = "place", links = listOf("hall"))
+        val stairs = WalkthroughLandmark(id = "stairs", label = "Stairs", atS = 20f, x = 0.6f, y = 0.8f, kind = "hazard", note = "Drop-off edge", links = listOf("hall", "dock"))
+
+        val pairs = MapRoutesLogic.schematicLinkPairs(listOf(dock, hall, desk, stairs))
+        val pairIds = pairs.map { it.first.id to it.second.id }
+        assertEquals(2, pairIds.size)
+        assertTrue(pairIds.all { it.first != "stairs" && it.second != "stairs" })
+        assertTrue(pairIds.contains("dock" to "hall") || pairIds.contains("hall" to "dock"))
+        assertTrue(pairIds.contains("hall" to "desk") || pairIds.contains("desk" to "hall"))
+    }
+
+    @Test
+    fun confirmStartSummaryMentionsMeasuredLegsWatchAndDockingOnlyWhenReturnHome() {
+        val withReturn = SavedRoute(id = 1, revision = 2, name = "Patrol", points = listOf(WorldPoint(300f, 100f)), returnHome = true)
+        val textReturn = MapRoutesLogic.confirmStartSummaryLines(withReturn, 1200f).joinToString("\n").lowercase()
+        assertTrue(textReturn.contains("direct measured legs"))
+        assertTrue(textReturn.contains("visual docking handoff"))
+        assertTrue(textReturn.contains("watch") && textReturn.contains("keep the area clear"))
+
+        val noReturn = withReturn.copy(returnHome = false)
+        val textNoReturn = MapRoutesLogic.confirmStartSummaryLines(noReturn, 800f).joinToString("\n").lowercase()
+        assertTrue(textNoReturn.contains("direct measured legs"))
+        assertFalse(textNoReturn.contains("visual docking handoff"))
+        assertTrue(textNoReturn.contains("watch") && textNoReturn.contains("keep the area clear"))
     }
 
     @Test

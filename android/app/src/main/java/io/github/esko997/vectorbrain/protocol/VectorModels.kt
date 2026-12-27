@@ -288,6 +288,7 @@ data class KeyframeSummary(
 
 @Serializable
 data class MapSummary(
+    val epoch: Int? = null,
     @SerialName("width_cells") val widthCells: Int = 200,
     @SerialName("height_cells") val heightCells: Int = 200,
     @SerialName("cell_mm") val cellMm: Float = 40f,
@@ -383,10 +384,14 @@ data class WalkthroughLandmark(
     val kind: String = "place",
     @SerialName("x_mm") val xMm: Float? = null,
     @SerialName("y_mm") val yMm: Float? = null,
+    val note: String? = null,
+    val links: List<String> = emptyList(),
 ) {
     val isMapped: Boolean get() = xMm != null && yMm != null
     val isDock: Boolean
         get() = kind.equals("dock", ignoreCase = true) || id.equals("dock", ignoreCase = true)
+    val isHazard: Boolean
+        get() = kind.equals("hazard", ignoreCase = true)
 }
 
 @Serializable
@@ -408,6 +413,17 @@ data class ActiveRouteStatus(
 )
 
 @Serializable
+data class JournalLiveStatus(
+    val connected: Boolean = false,
+    val anchored: Boolean = false,
+    @SerialName("age_ms") val ageMs: Long? = null,
+    val quiet: Boolean = false,
+    val mode: String = "",
+    @SerialName("on_charger") val onCharger: Boolean = false,
+    val blocked: String? = null,
+)
+
+@Serializable
 data class JournalResponse(
     val version: Int = 1,
     val epoch: Int = 1,
@@ -420,6 +436,8 @@ data class JournalResponse(
     val landmarks: List<WalkthroughLandmark> = emptyList(),
     val routes: List<SavedRoute> = emptyList(),
     val active: ActiveRouteStatus? = null,
+    @SerialName("storage_error") val storageError: String? = null,
+    val live: JournalLiveStatus? = null,
 )
 
 @Serializable

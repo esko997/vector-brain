@@ -2,6 +2,7 @@ package io.github.esko997.vectorbrain.data
 
 import io.github.esko997.vectorbrain.protocol.JournalCell
 import io.github.esko997.vectorbrain.protocol.JournalResponse
+import io.github.esko997.vectorbrain.protocol.MapSummary
 import io.github.esko997.vectorbrain.protocol.SavedRoute
 import io.github.esko997.vectorbrain.protocol.StatusResponse
 import io.github.esko997.vectorbrain.protocol.WalkthroughLandmark
@@ -155,6 +156,43 @@ object MapRoutesLogic {
         landmark.isMapped && !landmark.isDock
 
     /**
+     * Resolves unique undirected schematic link edges from `WalkthroughLandmark.links`,
+     * strictly excluding any edge that connects to or from a hazard landmark.
+     */
+    fun schematicLinkPairs(
+        landmarks: List<WalkthroughLandmark>,
+    ): List<Pair<WalkthroughLandmark, WalkthroughLandmark>> {
+        if (landmarks.isEmpty()) return emptyList()
+        val byId = landmarks.associateBy { it.id }
+        val seen = mutableSetOf<Pair<String, String>>()
+        val result = mutableListOf<Pair<WalkthroughLandmark, WalkthroughLandmark>>()
+        for (src in landmarks) {
+            if (src.id.isBlank() || src.isHazard) continue
+            for (targetId in src.links) {
+                if (targetId.isBlank() || targetId == src.id) continue
+                val dst = byId[targetId] ?: continue
+                if (dst.isHazard) continue
+                val key = if (src.id <= dst.id) src.id to dst.id else dst.id to src.id
+                if (seen.add(key)) {
+                    result.add(src to dst)
+                }
+            }
+        }
+        return result
+    }
+
+    /**
+     * Returns true when both MapSummary and JournalResponse report an epoch and they differ,
+     * preventing mismatched occupancy-grid and journal overlays from being joined.
+     * Older servers omitting MapSummary.epoch (null) are treated as compatible (false).
+     */
+    fun isMapJournalEpochMismatch(map: MapSummary?, journal: JournalResponse?): Boolean {
+        val mapEpoch = map?.epoch ?: return false
+        val journalEpoch = journal?.epoch ?: return false
+        return mapEpoch != journalEpoch
+    }
+
+    /**
      * Splits a trail into contiguous polyline segments, skipping the connecting line into any
      * point marked with `breakBefore = true`.
      */
@@ -278,20 +316,37 @@ object MapRoutesLogic {
 
     /**
      * Returns a human-readable blocker if Vector should not start a saved route right now,
-     * or null if link and safety checks look clear. (Server still rechecks plan & safety on start.)
+     * or null if link, storage, epoch, and safety checks look clear. (Server still rechecks plan & safety on start.)
+     * Note: saves and STOP remain available regardless of start blockers.
      */
     fun computeBlockedReason(
         serverReachable: Boolean,
         status: StatusResponse,
+        journal: JournalResponse? = null,
+        map: MapSummary? = null,
     ): String? {
         if (!serverReachable) return "Server unreachable"
         if (!status.robot.connected) return "Vector offline"
+        val storageErr = journal?.storageError?.trim()?.takeIf { it.isNotEmpty() }
+        if (storageErr != null) {
+            return "Blocked: storage error ($storageErr)"
+        }
+        val liveBlocked = journal?.live?.blocked?.trim()?.takeIf { it.isNotEmpty() }
+        if (liveBlocked != null) {
+            return "Blocked: $liveBlocked"
+        }
+        if (journal?.live != null && !journal.live.connected) {
+            return "Blocked: robot not connected to journal"
+        }
+        if (isMapJournalEpochMismatch(map, journal)) {
+            return "Blocked: map epoch (${map?.epoch}) differs from journal epoch (${journal?.epoch})"
+        }
         val trip = status.telemetry.safetyTrip.trim().lowercase(Locale.US)
         if (trip.isNotEmpty() && trip != "none") {
             return "Blocked: safety trip ($trip)"
         }
         val warn = status.battery?.warning?.trim()?.lowercase(Locale.US)?.takeIf { it.isNotEmpty() }
-        if (warn != null && warn != "low") {
+        if (warn != null) {
             return "Blocked: battery warning ($warn)"
         }
         return null
@@ -299,17 +354,41 @@ object MapRoutesLogic {
 
     /**
      * Requires the exact saved route (id + revision) to be loaded cleanly, visibly previewed on
-     * the map, and clear of link/safety blocks before confirmation can proceed.
+     * the map, and clear of link/storage/epoch/safety/battery blocks before confirmation can proceed.
      */
     fun canStartSavedRoute(
         route: SavedRoute?,
         draft: RouteDraftState,
         serverReachable: Boolean,
         status: StatusResponse,
+        journal: JournalResponse? = null,
+        map: MapSummary? = null,
     ): Boolean {
         if (route == null || route.id <= 0 || route.points.isEmpty()) return false
-        if (computeBlockedReason(serverReachable, status) != null) return false
+        if (computeBlockedReason(serverReachable, status, journal, map) != null) return false
         return draft.hasVisiblePreviewFor(route)
+    }
+
+    /**
+     * Builds operator confirmation lines for starting a saved route: mentions direct measured legs,
+     * mentions visual docking handoff ONLY when `returnHome` is true, and asks the operator to
+     * watch Vector and keep the area clear.
+     */
+    fun confirmStartSummaryLines(route: SavedRoute, previewLengthMm: Float?): List<String> {
+        val lines = mutableListOf<String>()
+        lines.add("Start saved route \"${route.name}\" (#${route.id} · rev ${route.revision})?")
+        val returnText = if (route.returnHome) "Yes" else "No"
+        lines.add("Waypoints: ${route.points.size} · Return home: $returnText")
+        if (previewLengthMm != null) {
+            lines.add("Previewed path distance: ${formatDistance(previewLengthMm)}")
+        }
+        if (route.returnHome) {
+            lines.add("Vector will drive direct measured legs between waypoints, then return with visual docking handoff.")
+        } else {
+            lines.add("Vector will drive direct measured legs between waypoints and stop at the final point.")
+        }
+        lines.add("Please watch Vector during the run and keep the area clear. Server verifies rev ${route.revision} and rechecks planning and safety.")
+        return lines
     }
 
     fun formatDistance(mm: Float): String {
