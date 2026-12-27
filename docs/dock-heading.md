@@ -42,7 +42,7 @@ Repeated starts, correlated errors and incomplete models of wheel slip and illum
 
 ## Same-exposure checks in the dim stream
 
-A tag-free candidate needs two nearby detections from distinct, increasing exposure times less than a second apart. A valid ID 0 can confirm directly. Lighting checks match between the simulator and the brain. Once a charger has been identified by ID, a later unlabelled crop cannot steer that attempt. The filter suppresses charger guidance on power, during the final spin, during reverse and on a retry pullout. It still passes through the underlying images for motion estimation.
+A tag-free candidate needs two nearby detections from distinct, increasing exposure times less than a second apart. A valid ID 0 can confirm directly. Lighting checks match between the simulator and the brain. Once a charger has been identified by ID, a later unlabelled crop cannot steer that attempt. The filter suppresses charger guidance on power, during the guarded straight exit, the final spin, reverse and a retry pullout. Each blocked tick clears pending evidence, even between camera deliveries. The next search ignores frames captured through the last blocked tick. Optical flow and obstacle checks still receive the underlying images.
 
 A second sample of the same image can resolve an alias at the edge of the print. When the original image already has an outlined factory house at 165–330 mm and at most 1.35 pixels of reprojection error, sample at pixel centres. Require an exact ID 0, its own square pose, size and placement consistent with that house. At forward distance up to 246 mm, require agreement in the direction of the two squares as well. Every check uses the current exposure. The retry supplies identity to the original physical pose.
 

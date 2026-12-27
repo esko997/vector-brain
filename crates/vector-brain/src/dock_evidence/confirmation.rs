@@ -8,6 +8,7 @@ use vector_proto::FlashlightMode;
 #[derive(Default)]
 pub struct ChargerFilter {
     candidate: Option<(u64, f32)>,
+    blocked_through: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -30,6 +31,14 @@ impl DockingController {
 }
 
 impl ChargerFilter {
+    /// Call on every tick in which the dock cannot be ahead, including
+    /// ticks with no image. A delayed JPEG must not start the next search.
+    /// Use the same clock as the exposure time passed to observe().
+    pub fn block_through(&mut self, now_ms: u64) {
+        self.candidate = None;
+        self.blocked_through = Some(now_ms);
+    }
+
     /// A marked survey never accepts an ambiguous print for guidance,
     /// even before the first successful search.
     pub fn weak_print(view: &VisionResult) -> bool {
@@ -58,6 +67,7 @@ impl ChargerFilter {
             && lit
             && !rejected_by_id
             && !blocked
+            && self.blocked_through.is_none_or(|end| exposure_ms > end)
             && (-1.0..=1.0).contains(&cx);
         let confirmed = self.accept(glimpse, marker, exposure_ms, cx);
         Observation {
@@ -110,6 +120,33 @@ mod tests {
         assert!(ctrl.using_outward_view());
         ctrl.stage = DockStage::BackingOntoDock;
         assert!(ctrl.using_outward_view());
+    }
+
+    #[test]
+    fn a_rollout_breaks_the_streak_even_between_frames_and_excludes_late_images() {
+        let gray = vec![0; 320 * 240];
+        let mut view =
+            crate::vision::analyze_rgb_gray(&vec![0; gray.len() * 3], &gray, 320, 240, 0., &[]);
+        view.charger_detected = true;
+        view.charger_source = "charger_cnn";
+        let mut f = ChargerFilter::default();
+        let read = |f: &mut ChargerFilter, ms: u64, v: &VisionResult| {
+            f.observe(v, ms, 21., FlashlightMode::Off, false, false)
+        };
+        assert!(read(&mut f, 100, &view).glimpse);
+        f.block_through(300);
+        assert!(!read(&mut f, 450, &view).confirmed);
+        f.block_through(500);
+        f.block_through(800);
+        assert!(!read(&mut f, 620, &view).glimpse);
+        view.charger_source = "apriltag";
+        assert!(!read(&mut f, 800, &view).confirmed);
+        view.charger_source = "charger_cnn";
+        assert!(!read(&mut f, 810, &view).confirmed);
+        assert!(read(&mut f, 990, &view).confirmed);
+        view.charger_source = "apriltag";
+        f.block_through(1000);
+        assert!(read(&mut f, 1040, &view).confirmed);
     }
 
     #[test]

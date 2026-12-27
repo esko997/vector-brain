@@ -198,6 +198,13 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
         };
         head_pitch_filt = Some(head_pitch_rad);
 
+        // A straight guarded exit faces the room. Do not carry a room
+        // crop into a scan if its JPEG finishes after the rollout.
+        let outward = telem.on_charger || departure.is_some() || docking.using_outward_view();
+        if outward {
+            charger_confirm.block_through(now_ms());
+        }
+
         // 1. Run local pure-Rust vision pipeline on new JPEGs (decoded on the blocking pool, one
         //    frame at a time, so a slow decode can never stall this loop):
         //    - Tag-free VisualFingerprint extraction + relocalization
@@ -269,7 +276,7 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                     let weak_id = marked && crate::dock_evidence::ChargerFilter::weak_print(&vres);
                     let observation = charger_confirm.observe(
                         &vres, sample_ms, telem.cam_luma, telem.flashlight, marked || docking.requires_tag(),
-                        telem.on_charger || points_away || docking.using_outward_view() || weak_id,
+                        outward || points_away || weak_id,
                     );
                     let confirmed_charger = observation.confirmed;
                     latest_fp = Some(vres.fingerprint);

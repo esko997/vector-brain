@@ -1747,6 +1747,9 @@ pub fn run_trial(world: &World, cfg: &SimConfig, wheels: WheelModel) -> TrialRes
             world.dock.contact_state(true_x, true_y, true_yaw)
         };
         let on_charger = contact == DockContact::Full;
+        if on_charger || docking.using_outward_view() {
+            charger_confirm.block_through(now_ms);
+        }
         let charger_volts = match contact {
             DockContact::Full => 5.0,
             DockContact::Partial => 2.2,
