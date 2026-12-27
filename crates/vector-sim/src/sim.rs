@@ -1297,6 +1297,10 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
     trajectory.push((true_x, true_y));
 
     let hw = cfg.hardware.as_ref();
+    let marked = hw.and_then(|h| h.camera_stream).is_some_and(|cam| cam.require_tag);
+    if marked {
+        docking.require_printed_id();
+    }
     let lip_profile = hw
         .and_then(|h| h.ramp_model.as_ref())
         .and_then(|rp| rp.lip_model.as_ref());
@@ -1802,7 +1806,8 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
             };
             let observation = charger_confirm.observe(
                 &vres, vis.frame_ms, cam_luma, flashlight, docking.requires_tag(),
-                on_charger || docking.using_outward_view(),
+                on_charger || docking.using_outward_view()
+                    || (marked && vector_brain::dock_evidence::ChargerFilter::weak_print(&vres)),
             );
             if observation.rejected_by_id {
                 if let Some(pd) = hw_diag.as_mut().and_then(|d| d.paired_diag.as_mut()) {
@@ -2613,6 +2618,9 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
             if next != mode {
                 if next == AutonomyMode::VisualDocking {
                     docking.reset();
+                    if marked {
+                        docking.require_printed_id();
+                    }
                 }
                 mode = next;
             }

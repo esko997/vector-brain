@@ -1888,6 +1888,14 @@ fn main() {
         }
         eprintln!("JPEG sensor profile {sensor:?}");
     }
+    if args.iter().any(|s| s == "--require-tag") {
+        for (_, cfg) in &mut suite {
+            let cam = cfg.hardware.as_mut().and_then(|h| h.camera_stream.as_mut())
+                .expect("--require-tag requires --stream-approach or --varied-approach");
+            cam.require_tag = true;
+        }
+        eprintln!("Require printed ID 0 from first search");
+    }
     let image_dir = args.iter().position(|a| a == "--trace-images").map(|i| {
         assert!(args.windows(2).any(|w| w[0] == "--trace-seed"),
             "--trace-images requires --trace-seed");

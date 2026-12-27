@@ -269,8 +269,7 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
 
                     let sample_ms = ts.saturating_sub(frame_at.elapsed().as_millis() as u64);
                     let marked = short_require_tag && scheduled_run_deadline.is_some();
-                    let weak_id = marked && vres.charger_source == "apriltag"
-                        && !vres.tags.iter().any(|t| t.id == 0 && t.bit_errors <= 1);
+                    let weak_id = marked && crate::dock_evidence::ChargerFilter::weak_print(&vres);
                     let observation = charger_confirm.observe(
                         &vres, sample_ms, telem.cam_luma, telem.flashlight, marked || docking.requires_tag(),
                         telem.on_charger || points_away || docking.using_outward_view() || weak_id,

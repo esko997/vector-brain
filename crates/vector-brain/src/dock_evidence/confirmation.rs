@@ -30,6 +30,13 @@ impl DockingController {
 }
 
 impl ChargerFilter {
+    /// A marked survey never accepts an ambiguous print for guidance,
+    /// even before the first successful search.
+    pub fn weak_print(view: &VisionResult) -> bool {
+        view.charger_source == "apriltag"
+            && !view.tags.iter().any(|t| t.id == 0 && t.bit_errors <= 1)
+    }
+
     pub fn observe(
         &mut self,
         view: &VisionResult,

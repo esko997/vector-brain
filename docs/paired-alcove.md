@@ -45,10 +45,10 @@ A single overall percentage mixes intentional stops, different sensing paths and
 
 ## Stressing the camera with less light
 
-The stream and varied suites accept `--sensor=full`, `--sensor=half`, `--sensor=third` or `--sensor=quarter`. The default stream uses full signal. The [loopback service test](short-survey.md) also accepts these options. Choose one to render at the body's 400 × 300 pixels. Omitting it in loopback preserves the original 320 × 240 fixture.
+The stream and varied suites accept `--sensor=full`, `--sensor=half`, `--sensor=third` or `--sensor=quarter`. The default stream uses full signal. Add `--require-tag` to enforce the same ID 0 acquisition rule as a marked short survey at every light level. The [loopback service test](short-survey.md) also accepts these options. Choose one to render at the body's 400 × 300 pixels. Omitting it in loopback preserves the original 320 × 240 fixture.
 
 ```sh
-target/release/vector-sim --stream-approach --sensor=half --report half.json
+target/release/vector-sim --stream-approach --sensor=half --require-tag --report half.json
 node scripts/test-dock-cycles.mjs target/release/vector-brain target/release/vector-sim --short-survey --require-tag --field-tray --no-stripe --sensor=half --trace
 ```
 

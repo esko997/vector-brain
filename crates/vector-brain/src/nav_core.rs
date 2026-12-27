@@ -514,7 +514,7 @@ impl DockingController {
 
     /// Pin identity from the first observation of a marked short survey.
     /// A camera frame must still supply the marker and the physical plaque.
-    pub(crate) fn require_printed_id(&mut self) {
+    pub fn require_printed_id(&mut self) {
         self.printed_id_required = true;
     }
 

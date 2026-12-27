@@ -13,6 +13,7 @@ pub struct Camera {
     /// observed image height, not a calibration of the physical head.
     pub drop_rad: f32,
     pub sensor: Sensor,
+    pub require_tag: bool,
 }
 
 /// Stress the JPEG input independently from motion, floor and lighting
@@ -82,6 +83,7 @@ pub fn suite() -> Vec<(World, SimConfig)> {
             h.camera_stream = Some(Camera {
                 drop_rad,
                 sensor: Sensor::Full,
+                require_tag: false,
             });
             let tag = h.paired_tag.as_mut().unwrap();
             tag.offset_y_mm = 6.;
@@ -131,6 +133,7 @@ pub fn varied(batch: u32) -> Vec<(World, SimConfig)> {
         hw.camera_stream = Some(Camera {
             drop_rad: 0.067 + 0.035 * rng.signed(),
             sensor: Sensor::Full,
+            require_tag: false,
         });
         hw.luma_cap = 7. + 3. * rng.signed();
         let tag = hw.paired_tag.as_mut().unwrap();
