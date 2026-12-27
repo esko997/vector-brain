@@ -723,13 +723,163 @@ fn hardware_alcove_suite() -> Vec<(World, SimConfig)> {
         .collect()
 }
 
+/// Opt-in tray-stripe and head-settling alcove stress suite (`--stripe-alcove`):
+/// 7 deterministic standoff seeds (`1200..=1206`) on top of the hardware alcove physics
+/// (34 mm lens lever arm, measured R/L tread asymmetry, 3-4 Hz repeated frames, dim luma cap),
+/// adding projected dock tray-stripe geometry (`PROVISIONAL_STRIPE_WIDTH_MM`), measured head
+/// motor pulse speed (`~8.2 rad/s` at 1.0 PWM, ~0.256 rad over 65 ms at 0.48 PWM), and
+/// IMU-pitch coupling. Not active for legacy, `--direct-alcove`, or `--hardware-alcove` suites.
+/// Simulation geometry is provisional and not hardware ground truth.
+fn stripe_alcove_suite() -> Vec<(World, SimConfig)> {
+    struct StripeSeed {
+        seed: u64,
+        label: &'static str,
+        x_mm: f32,
+        y_mm: f32,
+        yaw_deg: f32,
+        start_head_pitch_rad: f32,
+        tray_contrast_scale: f32,
+        intervals: [u64; 8],
+    }
+
+    let specs = [
+        StripeSeed {
+            seed: 1200,
+            label: "stripe_head_on",
+            x_mm: 215.0,
+            y_mm: 0.0,
+            yaw_deg: 180.0,
+            start_head_pitch_rad: -0.082,
+            tray_contrast_scale: 1.0,
+            intervals: [3, 3, 3, 4, 3, 5, 3, 4],
+        },
+        StripeSeed {
+            seed: 1201,
+            label: "stripe_offset_pos15",
+            x_mm: 216.0,
+            y_mm: 15.0,
+            yaw_deg: -176.0,
+            start_head_pitch_rad: -0.25,
+            tray_contrast_scale: 1.0,
+            intervals: [3, 3, 4, 3, 5, 3, 4, 5],
+        },
+        StripeSeed {
+            seed: 1202,
+            label: "stripe_offset_neg15",
+            x_mm: 216.0,
+            y_mm: -15.0,
+            yaw_deg: 176.0,
+            start_head_pitch_rad: 0.42,
+            tray_contrast_scale: 1.0,
+            intervals: [3, 4, 3, 3, 5, 3, 4, 5],
+        },
+        StripeSeed {
+            seed: 1203,
+            label: "stripe_offset_pos30",
+            x_mm: 220.0,
+            y_mm: 30.0,
+            yaw_deg: -174.0,
+            start_head_pitch_rad: -0.082,
+            tray_contrast_scale: 1.0,
+            intervals: [3, 3, 3, 4, 3, 5, 3, 6],
+        },
+        StripeSeed {
+            seed: 1204,
+            label: "stripe_offset_neg30",
+            x_mm: 220.0,
+            y_mm: -30.0,
+            yaw_deg: 174.0,
+            start_head_pitch_rad: -0.082,
+            tray_contrast_scale: 1.0,
+            intervals: [3, 3, 3, 4, 3, 5, 3, 6],
+        },
+        StripeSeed {
+            seed: 1205,
+            label: "stripe_clipped_close",
+            x_mm: 80.0,
+            y_mm: 8.0,
+            yaw_deg: -176.0,
+            start_head_pitch_rad: -0.082,
+            tray_contrast_scale: 1.0,
+            intervals: [3, 3, 4, 3, 4, 3, 5, 3],
+        },
+        StripeSeed {
+            seed: 1206,
+            label: "stripe_low_contrast_neg",
+            x_mm: 215.0,
+            y_mm: 12.0,
+            yaw_deg: -177.0,
+            start_head_pitch_rad: -0.082,
+            tray_contrast_scale: 0.04,
+            intervals: [3, 3, 3, 4, 3, 5, 3, 4],
+        },
+    ];
+
+    specs
+        .into_iter()
+        .map(|s| {
+            let hw = HardwareProfile {
+                label: s.label,
+                frame_intervals_ticks: s.intervals,
+                render_tray_stripe: true,
+                tray_contrast_scale: s.tray_contrast_scale,
+                head_speed_rad_s: 8.2,
+                imu_follows_head_pitch: true,
+                ..HardwareProfile::default()
+            };
+            let cfg = SimConfig {
+                scenario: "stripe_alcove".to_string(),
+                seed: s.seed,
+                start_x_mm: s.x_mm,
+                start_y_mm: s.y_mm,
+                start_yaw_rad: s.yaw_deg.to_radians(),
+                odom_err_x_mm: 0.0,
+                odom_err_y_mm: 0.0,
+                odom_err_yaw_rad: 0.0,
+                left_wheel_scale: 0.91,
+                right_wheel_scale: 1.09,
+                gyro_bias_dps: if s.seed % 2 == 0 { 0.35 } else { -0.35 },
+                start_head_pitch_rad: s.start_head_pitch_rad,
+                start_lift: 0.10,
+                breadcrumbs: Vec::new(),
+                max_sim_secs: 115.0,
+                camera_delay_ticks: 2,
+                battery_volts: 3.84,
+                one_wheel_stiction: 0.36,
+                tof_lift_crosstalk: true,
+                tread_slip_on_collision: true,
+                direct_dock: true,
+                trace: false,
+                hardware: Some(hw),
+            };
+            (World::alcove_4leg_table(8.0), cfg)
+        })
+        .collect()
+}
+
 fn format_hardware_diag(r: &TrialResult) -> Option<String> {
     let d = r.hw_diag.as_ref()?;
+    let tray_str = if d.tray_recognized {
+        let lat = d
+            .first_tray_lat_mm
+            .map_or_else(|| "-".to_string(), |v| format!("{:+.1}mm", v));
+        let yaw = d
+            .last_tray_yaw_deg
+            .map_or_else(|| "-".to_string(), |v| format!("{:+.1}deg", v));
+        format!(
+            "yes(hits={}/pose={},lat0={},yaw={})",
+            d.tray_hits, d.tray_pose_hits, lat, yaw
+        )
+    } else {
+        "no(0)".to_string()
+    };
     Some(format!(
-        "seed={} [{}] docked={} t={:.1}s stage={} pos=({:.0},{:+.0}) yaw={:+.0}deg ±10mm={} R/L={:.2} wb={:.0}mm frames={} rep={} max_gap={}ms shocks={} brakes={} ramp={} snags={}(L{}/R{}) bounces={} partial={} spins={} retries={} loss={} fail={}",
+        "seed={} [{}] docked={} tray={} head={:+.2}rad t={:.1}s stage={} pos=({:.0},{:+.0}) yaw={:+.0}deg ±10mm={} R/L={:.2} wb={:.0}mm frames={} rep={} max_gap={}ms shocks={} brakes={} ramp={} snags={}(L{}/R{}) bounces={} partial={} spins={} retries={} loss={} fail={}",
         r.seed,
         d.label,
         r.docked,
+        tray_str,
+        d.final_head_pitch_rad,
         r.sim_secs,
         r.final_stage,
         r.final_x_mm,
@@ -846,7 +996,9 @@ fn main() {
         .find(|w| w[0] == "--svg")
         .map(|w| w[1].clone());
 
-    let suite = if args.iter().any(|s| s == "--hardware-alcove") {
+    let suite = if args.iter().any(|s| s == "--stripe-alcove") {
+        stripe_alcove_suite()
+    } else if args.iter().any(|s| s == "--hardware-alcove") {
         hardware_alcove_suite()
     } else if args.iter().any(|s| s == "--direct-alcove") {
         direct_alcove_suite()
@@ -939,6 +1091,7 @@ fn main() {
         "high_latency_slip",
         "direct_dim_alcove",
         "hardware_alcove",
+        "stripe_alcove",
     ] {
         let sub: Vec<&TrialResult> = results.iter().filter(|r| r.scenario == name).collect();
         if sub.is_empty() { continue; }
@@ -949,7 +1102,18 @@ fn main() {
             0.0
         };
         println!("  {:20}: {}/{} docked ({:5.1}%) | avg {:.1}s", name, ok, sub.len(), (ok as f32 / sub.len() as f32) * 100.0, avg);
-        if name == "hardware_alcove" {
+        if name == "hardware_alcove" || name == "stripe_alcove" {
+            if name == "stripe_alcove" {
+                let tray_ok = sub
+                    .iter()
+                    .filter(|r| r.hw_diag.as_ref().is_some_and(|d| d.tray_recognized))
+                    .count();
+                println!(
+                    "    tray recognized: {}/{} trials (tracked separately from controller docking)",
+                    tray_ok,
+                    sub.len()
+                );
+            }
             for r in &sub {
                 if let Some(line) = format_hardware_diag(r) {
                     println!("    {}", line);
@@ -1007,6 +1171,9 @@ mod tests {
             assert!(cfg.direct_dock && cfg.breadcrumbs.is_empty());
             assert!(seeds.insert(cfg.seed), "duplicate seed {}", cfg.seed);
             let hw = cfg.hardware.as_ref().expect("hardware profile set");
+            assert!(!hw.render_tray_stripe);
+            assert!(!hw.imu_follows_head_pitch);
+            assert!((hw.head_speed_rad_s - 1.4).abs() < 1e-4);
             let ratio = cfg.right_wheel_scale / cfg.left_wheel_scale;
             assert!((1.15..=1.25).contains(&ratio), "unexpected R/L ratio {}", ratio);
             assert!(!world.collides_hardware(
@@ -1026,6 +1193,51 @@ mod tests {
                 world::DockContact::None
             );
         }
+    }
+
+    #[test]
+    fn stripe_alcove_cases_are_separate_deterministic_and_start_clear() {
+        let suite = stripe_alcove_suite();
+        assert_eq!(suite.len(), 7);
+        let mut seeds = std::collections::HashSet::new();
+        let mut saw_pos30 = false;
+        let mut saw_neg30 = false;
+        let mut saw_low_contrast = false;
+        for (world, cfg) in suite {
+            assert_eq!(cfg.scenario, "stripe_alcove");
+            assert!(cfg.direct_dock && cfg.breadcrumbs.is_empty());
+            assert!(seeds.insert(cfg.seed), "duplicate seed {}", cfg.seed);
+            let hw = cfg.hardware.as_ref().expect("stripe hardware profile set");
+            assert!(hw.render_tray_stripe);
+            assert!(hw.imu_follows_head_pitch);
+            assert!(hw.head_speed_rad_s > 7.0);
+            if cfg.start_y_mm >= 30.0 {
+                saw_pos30 = true;
+            }
+            if cfg.start_y_mm <= -30.0 {
+                saw_neg30 = true;
+            }
+            if hw.tray_contrast_scale < 0.1 {
+                saw_low_contrast = true;
+            }
+            assert!(!world.collides_hardware(
+                cfg.start_x_mm,
+                cfg.start_y_mm,
+                cfg.start_yaw_rad,
+                hw.rail_clearance_mm,
+            ));
+            assert_eq!(
+                world.dock.hardware_contact_state(
+                    cfg.start_x_mm,
+                    cfg.start_y_mm,
+                    cfg.start_yaw_rad,
+                    hw.rail_clearance_mm,
+                    hw.partial_clearance_mm,
+                ),
+                world::DockContact::None
+            );
+        }
+        assert!(saw_pos30 && saw_neg30 && saw_low_contrast);
     }
 
     #[test]

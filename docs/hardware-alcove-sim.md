@@ -85,5 +85,51 @@ Each hardware trial prints and serializes (`hw_diag` in `--report` JSON) its
 `frames_delivered`, `repeated_frame_ticks`, `max_frame_gap_ms`,
 `floor_imu_shocks`, `roll_brakes_seen`, `ramp_entries`,
 `one_wheel_rail_snags` (`left_rail_snags` / `right_rail_snags`),
-`momentary_contact_bounces`, `partial_contact_ticks`, `failed_reason`, and
+`momentary_contact_bounces`, `partial_contact_ticks`, `tray_recognized`,
+`tray_hits`, `tray_pose_hits`, `first_tray_lat_mm`, `last_tray_lat_mm`,
+`last_tray_yaw_deg`, `final_head_pitch_rad`, `failed_reason`, and
 `within_provisional_10mm`.
+
+## Tray-stripe and head-settling alcove suite (`--stripe-alcove`)
+
+`--stripe-alcove` is a separate opt-in 7-seed stress suite (`seeds 1200..=1206`)
+layered on top of the hardware alcove model (`34 mm` lens lever arm, measured
+wheel asymmetry, `3-4 Hz` repeated frames, dim luma cap). It does **not** alter
+the 54 legacy benchmark seeds, `--direct-alcove`, or `--hardware-alcove`.
+
+```bash
+target/release/vector-sim --stripe-alcove
+target/release/vector-sim --cnn "$MODEL" --stripe-alcove --report "$OUT/stripe-cnn.json"
+target/release/vector-sim --stripe-alcove --trace-seed 1203
+```
+
+### Additional modeled mechanisms
+
+- **Projected dock tray and center stripe:** Renders the matte-black dock base
+  and centered matte-gray stripe (`PROVISIONAL_STRIPE_WIDTH_MM = 32 mm`) on a
+  provisional `10 deg` sloped ramp plane ahead of the backplate, leaving a dark
+  recessed pin-bay gap (`x = -48..-24 mm`) so the stripe never bridges into the
+  white backplate square. All tray dimensions are provisional approximations and
+  are not hardware ground truth.
+- **Measured head motor speed and IMU pitch coupling:** Models head angular rate
+  at `8.2 rad/s` per `1.0 PWM` (matching the measured `0.256 rad` step over
+  `65 ms` at `0.48 PWM` from `-0.082` to `+0.175 rad`, vs. legacy `1.4 rad/s`).
+  BMI160 `accel_g[2]` tracks `sin(head_pitch)` on flat floor (minus `0.12 rad`
+  pitch drop on the ramp) and feeds the low-passed gravity pitch filter matching
+  `autonomy.rs`.
+- **Separate tray recognition reporting:** Per-trial diagnostics report whether
+  the tray stripe was recognized at least once (`tray_recognized`, `tray_hits`,
+  `tray_pose_hits`, `first_tray_lat_mm`, `last_tray_yaw_deg`,
+  `final_head_pitch_rad`) separately from controller docking (`docked`).
+
+### Seed table (`1200..=1206`)
+
+| Seed | Label | Start `(x, y, yaw)` | Start head pitch | Focus |
+| --- | --- | --- | --- | --- |
+| `1200` | `stripe_head_on` | `(215, 0, 180°)` | `-0.082 rad` | Clean standoff head-on + single-pulse head settle |
+| `1201` | `stripe_offset_pos15` | `(216, +15, -176°)` | `-0.25 rad` | Moderate `+Y` standoff + 2-pulse head settle |
+| `1202` | `stripe_offset_neg15` | `(216, -15, +176°)` | `+0.42 rad` | Moderate `-Y` standoff + downward head settle |
+| `1203` | `stripe_offset_pos30` | `(220, +30, -174°)` | `-0.082 rad` | `+30 mm` right standoff off-axis |
+| `1204` | `stripe_offset_neg30` | `(220, -30, +174°)` | `-0.082 rad` | `-30 mm` left standoff off-axis |
+| `1205` | `stripe_clipped_close` | `(80, +8, -176°)` | `-0.082 rad` | Close-up clipped tray + standoff backup |
+| `1206` | `stripe_low_contrast_neg` | `(215, +12, -177°)` | `-0.082 rad` | Low-contrast (`0.04x`) negative control (no false tray lock) |
