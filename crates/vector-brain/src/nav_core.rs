@@ -1100,9 +1100,7 @@ impl DockingController {
                 if !spin_candidate {
                     self.standoff = StandoffViews::default();
                 }
-                let aim = fresh_pose_3d.and_then(rail_aim);
-                if spin_candidate && ((fresh_pose_3d.is_some() && aim.is_none())
-                    || (self.rejected_since.is_some() && fresh_pose_3d.is_none())) {
+                if spin_candidate && fresh_pose_3d.and_then(rail_aim).is_none() {
                     self.standoff = StandoffViews::default();
                     let start = *self.rejected_since.get_or_insert(now_ms);
                     if now_ms.saturating_sub(start) >= 1200 {
@@ -1118,42 +1116,40 @@ impl DockingController {
                     return act;
                 }
                 self.rejected_since = None;
-                if spin_candidate {
-                    let sight = if let Some(p) = fresh_pose_3d {
-                        let motion = if stripe.is_some() {
-                            Maneuver::StripeTurn
-                        } else if paired {
-                            Maneuver::PairedTurn
-                        } else {
-                            Maneuver::PlaqueTurn
-                        };
-                        let Some(pair) = self.standoff.accept(vis, p, motion) else {
-                            act.stop_motors = true;
-                            act.dock_stage = Some("confirming_standoff");
-                            return act;
-                        };
-                        Some(pair)
+                if let Some(p) = fresh_pose_3d.filter(|_| spin_candidate) {
+                    let motion = if stripe.is_some() {
+                        Maneuver::StripeTurn
+                    } else if paired {
+                        Maneuver::PairedTurn
                     } else {
-                        None
+                        Maneuver::PlaqueTurn
                     };
-                    // The paired marker identifies the backplate, not the
-                    // tray. Require a separate floor transition during this
-                    // reverse before attempting individual seating pulses.
-                    self.confirmed_tray = sight.is_some() && stripe.is_some();
-                    self.paired_turn = sight.is_some() && stripe.is_none() && paired;
-                    self.turn_aim = sight.and_then(|p| TurnAim::from_plaque(
-                        (pose.x_mm, pose.y_mm), pose.yaw_rad, p, p.reproj_err_px <= 1.6,
-                    ));
-                    if self.turn_aim.is_none() {
+                    let Some(pair) = self.standoff.accept(vis, p, motion) else {
+                        act.stop_motors = true;
+                        act.dock_stage = Some("confirming_standoff");
+                        return act;
+                    };
+                    // The paired marker identifies the backplate. Without
+                    // a stripe, require a separate floor transition before
+                    // attempting individual seating pulses.
+                    let origin = (pose.x_mm, pose.y_mm);
+                    let Some(aim) = TurnAim::from_plaque(
+                        origin, pose.yaw_rad, pair, pair.reproj_err_px <= 1.6,
+                    ) else {
                         act.stop_motors = true;
                         return act;
-                    }
+                    };
+                    let Some(target) = aim.outward_yaw(origin.0, origin.1) else {
+                        self.reset();
+                        return failed_stop("off_axis");
+                    };
+                    self.confirmed_tray = motion == Maneuver::StripeTurn;
+                    self.paired_turn = motion == Maneuver::PairedTurn;
+                    self.turn_aim = Some(aim);
                     if let Some(fp) = latest_fp {
                         map.save_charger_template(fp.clone());
                     }
-                    let bearing = -(cx * (crate::charger_pose::POSE_HFOV_RAD * 0.5).tan()).atan();
-                    self.spin_target_yaw = self.turn_aim.and_then(|a| a.outward_yaw(pose.x_mm, pose.y_mm))
-                        .unwrap_or_else(|| normalize_angle(pose.yaw_rad + bearing + std::f32::consts::PI));
+                    self.spin_target_yaw = target;
                     self.settle_after_ms = 0;
                     self.still_at = None;
                     act.stop_motors = true;
