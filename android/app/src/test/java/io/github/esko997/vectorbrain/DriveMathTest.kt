@@ -2,6 +2,7 @@ package io.github.esko997.vectorbrain
 
 import io.github.esko997.vectorbrain.data.DriveMath
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -44,5 +45,36 @@ class DriveMathTest {
         assertEquals("http://192.168.1.50:8765", DriveMath.normalizeServerUrl("192.168.1.50:8765/"))
         assertEquals("ws://192.168.1.50:8765/ws/cockpit", DriveMath.httpToWsUrl("http://192.168.1.50:8765/", "/ws/cockpit"))
         assertEquals("wss://vector.example.com/ws/cockpit", DriveMath.httpToWsUrl("https://vector.example.com", "/ws/cockpit"))
+    }
+
+    @Test
+    fun buildWebMapUrlPreservesBasePathAndRejectsUnsafeInputs() {
+        assertEquals("http://192.168.1.50:8765/map", DriveMath.buildWebMapUrl("http://192.168.1.50:8765"))
+        assertEquals("http://192.168.1.50:8765/map", DriveMath.buildWebMapUrl("http://192.168.1.50:8765/"))
+        assertEquals("https://vector.example.com/map", DriveMath.buildWebMapUrl("HTTPS://vector.example.com"))
+        assertEquals("https://vector.example.com/brain/map", DriveMath.buildWebMapUrl("https://vector.example.com/brain"))
+        assertEquals("https://vector.example.com/brain/map", DriveMath.buildWebMapUrl("https://vector.example.com/brain/"))
+        assertEquals("https://vector.example.com/brain/map", DriveMath.buildWebMapUrl("https://vector.example.com/brain/map"))
+        assertEquals("http://[::1]:8765/sub/map", DriveMath.buildWebMapUrl("http://[::1]:8765/sub/"))
+
+        // Reject credentials in URL
+        assertNull(DriveMath.buildWebMapUrl("http://user:pass@192.168.1.50:8765"))
+        assertNull(DriveMath.buildWebMapUrl("https://token@vector.example.com/brain"))
+        assertNull(DriveMath.buildWebMapUrl("http://@vector.example.com"))
+
+        // Reject missing/non-http(s) schemes, blank hosts, queries, fragments, and traversal
+        assertNull(DriveMath.buildWebMapUrl(""))
+        assertNull(DriveMath.buildWebMapUrl("   "))
+        assertNull(DriveMath.buildWebMapUrl("192.168.1.50:8765"))
+        assertNull(DriveMath.buildWebMapUrl("http://"))
+        assertNull(DriveMath.buildWebMapUrl("javascript:alert(1)"))
+        assertNull(DriveMath.buildWebMapUrl("file:///etc/passwd"))
+        assertNull(DriveMath.buildWebMapUrl("intent://scan/#Intent"))
+        assertNull(DriveMath.buildWebMapUrl("ftp://vector.example.com/brain"))
+        assertNull(DriveMath.buildWebMapUrl("http://vector.example.com/brain/../admin"))
+        assertNull(DriveMath.buildWebMapUrl("http://vector.example.com/%2e%2e/admin"))
+        assertNull(DriveMath.buildWebMapUrl("http://vector.example.com:8765?debug=1"))
+        assertNull(DriveMath.buildWebMapUrl("http://vector.example.com:8765#top"))
+        assertNull(DriveMath.buildWebMapUrl("http://vector.example.com:99999"))
     }
 }
