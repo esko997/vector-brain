@@ -58,6 +58,7 @@ import androidx.compose.ui.unit.sp
 import io.github.esko997.vectorbrain.data.BatteryDisplayFormatter
 import io.github.esko997.vectorbrain.data.BatterySeverity
 import io.github.esko997.vectorbrain.data.MapRoutesLogic
+import io.github.esko997.vectorbrain.data.ScheduleLogic
 import io.github.esko997.vectorbrain.ui.components.AutonomyAndVoiceCard
 import io.github.esko997.vectorbrain.ui.components.CameraCard
 import io.github.esko997.vectorbrain.ui.components.CockpitActionButton
@@ -525,6 +526,7 @@ private fun ExpandedFoldCockpit(
                     capabilities = state.capabilities,
                     schedule = state.status.schedule,
                     dockStats = state.status.dockStats,
+                    rechargeDisplay = ScheduleLogic.formatRechargeStatus(state.status),
                     askingInFlight = state.askingInFlight,
                     lastReply = state.lastReply,
                     onSetMode = viewModel::setMode,
@@ -609,6 +611,7 @@ private fun CompactCoverCockpit(
                     capabilities = state.capabilities,
                     schedule = state.status.schedule,
                     dockStats = state.status.dockStats,
+                    rechargeDisplay = ScheduleLogic.formatRechargeStatus(state.status),
                     askingInFlight = state.askingInFlight,
                     lastReply = state.lastReply,
                     onSetMode = viewModel::setMode,
@@ -624,6 +627,7 @@ private fun CompactCoverCockpit(
                     capabilities = state.capabilities,
                     schedule = state.status.schedule,
                     dockStats = state.status.dockStats,
+                    rechargeDisplay = ScheduleLogic.formatRechargeStatus(state.status),
                     askingInFlight = state.askingInFlight,
                     lastReply = state.lastReply,
                     onSetMode = viewModel::setMode,

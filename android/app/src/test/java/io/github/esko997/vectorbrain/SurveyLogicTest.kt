@@ -1,0 +1,158 @@
+package io.github.esko997.vectorbrain
+
+import io.github.esko997.vectorbrain.data.SurveyLogic
+import io.github.esko997.vectorbrain.data.TripReturnState
+import io.github.esko997.vectorbrain.protocol.JournalResponse
+import io.github.esko997.vectorbrain.protocol.SurveyData
+import io.github.esko997.vectorbrain.protocol.SurveyResidual
+import io.github.esko997.vectorbrain.protocol.SurveyResponse
+import io.github.esko997.vectorbrain.protocol.SurveyStatusMark
+import io.github.esko997.vectorbrain.protocol.SurveyTrip
+import io.github.esko997.vectorbrain.protocol.SurveyTripStatus
+import io.github.esko997.vectorbrain.protocol.SurveyView
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class SurveyLogicTest {
+    @Test
+    fun matchesJournalByEpochWindowSinceAndVersion() {
+        val journal = JournalResponse(version = 1, epoch = 4, window = "7d", sinceMs = 1_700_000_000_000L)
+        val matching = SurveyResponse(version = 1, epoch = 4, window = "7d", sinceMs = 1_700_000_000_000L)
+
+        assertTrue(SurveyLogic.isSurveyMatchingJournal(matching, journal, "7d"))
+        assertFalse(SurveyLogic.isSurveyMatchingJournal(matching, journal, "24h"))
+        assertFalse(SurveyLogic.isSurveyMatchingJournal(matching.copy(epoch = 5), journal, "7d"))
+        assertFalse(SurveyLogic.isSurveyMatchingJournal(matching.copy(window = "all"), journal, "7d"))
+        assertFalse(SurveyLogic.isSurveyMatchingJournal(matching.copy(sinceMs = 1_700_000_003_600L), journal, "7d"))
+        assertFalse(SurveyLogic.isSurveyMatchingJournal(matching.copy(version = 2), journal, "7d"))
+        assertFalse(SurveyLogic.isSurveyMatchingJournal(null, journal, "7d"))
+        assertFalse(SurveyLogic.isSurveyMatchingJournal(matching, null, "7d"))
+    }
+
+    @Test
+    fun projectsRangeEndpointsCountsDistinctTripsWithin30MmAndAppliesDisplayOffset() {
+        // Trip 1 has two views near (400, 0): both must count as a single trip vote
+        val trip1 = SurveyTrip(
+            id = 1,
+            views = listOf(
+                SurveyView(atMs = 1000, xMm = 100f, yMm = 0f, yawRad = 0f, rangeMm = 300, samples = 3, spreadMm = 4),
+                SurveyView(atMs = 1100, xMm = 105f, yMm = 5f, yawRad = 0f, rangeMm = 300, samples = 2, spreadMm = 2),
+                // Isolated view far away
+                SurveyView(atMs = 1200, xMm = 0f, yMm = 500f, yawRad = 0f, rangeMm = 200, samples = 1, spreadMm = 0),
+                // Invalid non-finite / zero range views ignored
+                SurveyView(atMs = 1300, xMm = Float.NaN, yMm = 0f, yawRad = 0f, rangeMm = 200),
+                SurveyView(atMs = 1400, xMm = 0f, yMm = 0f, yawRad = 0f, rangeMm = 0),
+            ),
+        )
+        // Trip 2 hits (415, 10) -> within 30 mm of trip 1's (400, 0) & (405, 5)
+        val trip2 = SurveyTrip(
+            id = 2,
+            views = listOf(
+                SurveyView(atMs = 2000, xMm = 115f, yMm = 10f, yawRad = 0f, rangeMm = 300, samples = 4, spreadMm = 6),
+            ),
+        )
+
+        val allPoints = SurveyLogic.projectEndpoints(listOf(trip1, trip2), forwardOffsetMm = 0f, onlyRepeated = false)
+        assertEquals(4, allPoints.size)
+        val t1v0 = allPoints.first { it.id == "1/0" }
+        assertEquals(400f, t1v0.endpointXMm, 1e-3f)
+        assertEquals(0f, t1v0.endpointYMm, 1e-3f)
+        assertEquals(2, t1v0.tripsWithin30Mm) // trip 1 + trip 2, NOT 3!
+
+        val isolated = allPoints.first { it.id == "1/2" }
+        assertEquals(1, isolated.tripsWithin30Mm)
+
+        // Only repeated points excludes the isolated single-trip view
+        val repeated = SurveyLogic.projectEndpoints(listOf(trip1, trip2), forwardOffsetMm = 0f, onlyRepeated = true)
+        assertEquals(3, repeated.size)
+        assertTrue(repeated.all { it.tripsWithin30Mm >= 2 })
+
+        // Forward offset shifts endpoint along yaw without altering raw view range
+        val shifted = SurveyLogic.projectEndpoints(listOf(trip1), forwardOffsetMm = 25f, onlyRepeated = false)
+        val shiftedV0 = shifted.first { it.id == "1/0" }
+        assertEquals(425f, shiftedV0.endpointXMm, 1e-3f)
+        assertEquals(300, shiftedV0.view.rangeMm)
+    }
+
+    @Test
+    fun summarizesOptionalTripStatusMeasuredInterruptedPendingAndUnknownWithoutImplyingVerification() {
+        // 1. Measured pre-snap residual (c45fa23 shape)
+        val measuredTrip = SurveyTrip(
+            id = 10,
+            views = listOf(SurveyView(rangeMm = 200)),
+            status = SurveyTripStatus(
+                departedMs = 1_700_000_000_000L,
+                samplingEnd = SurveyStatusMark(atMs = 1_700_000_020_000L, reason = "docking_turn"),
+                returnCheck = SurveyStatusMark(
+                    atMs = 1_700_000_035_000L,
+                    reason = "settled_contact",
+                    residual = SurveyResidual(
+                        contactMs = 1_700_000_033_000L,
+                        dxMm = -84f,
+                        dyMm = 73f,
+                        dyawRad = Math.toRadians(3.0).toFloat(),
+                    ),
+                ),
+            ),
+        )
+        val measured = SurveyLogic.summarizeTrip(measuredTrip)
+        assertEquals(TripReturnState.Measured, measured.state)
+        assertNotNull(measured.magnitudeMm)
+        assertEquals(111.288f, measured.magnitudeMm!!, 0.1f)
+        assertEquals(-84f, measured.dxMm!!, 1e-3f)
+        assertEquals(73f, measured.dyMm!!, 1e-3f)
+        assertEquals(3.0f, measured.dyawDeg!!, 0.05f)
+        assertTrue(measured.headline.contains("111 mm"))
+        assertTrue(measured.headline.contains("-84"))
+        assertTrue(measured.headline.contains("+73"))
+        assertTrue(measured.headline.contains("+3.0°"))
+        assertFalse(measured.headline.lowercase().contains("verified"))
+        assertTrue(measured.detail.lowercase().contains("not verification"))
+
+        // 2. Interrupted trip (return_check without residual)
+        val interruptedTrip = SurveyTrip(
+            id = 11,
+            views = listOf(SurveyView(rangeMm = 200)),
+            status = SurveyTripStatus(
+                departedMs = 1_700_000_100_000L,
+                samplingEnd = SurveyStatusMark(atMs = 1_700_000_115_000L, reason = "tread_slowdown"),
+                returnCheck = SurveyStatusMark(atMs = 1_700_000_115_000L, reason = "tread_slowdown", residual = null),
+            ),
+        )
+        val interrupted = SurveyLogic.summarizeTrip(interruptedTrip)
+        assertEquals(TripReturnState.Interrupted, interrupted.state)
+        assertNull(interrupted.magnitudeMm)
+        assertTrue(interrupted.headline.lowercase().contains("interrupted"))
+        assertTrue(interrupted.headline.lowercase().contains("tread slowdown"))
+
+        // 3. Pending trip (status present, return_check absent)
+        val pendingTrip = SurveyTrip(
+            id = 12,
+            views = listOf(SurveyView(rangeMm = 200)),
+            status = SurveyTripStatus(
+                departedMs = 1_700_000_200_000L,
+                samplingEnd = SurveyStatusMark(atMs = 1_700_000_220_000L, reason = "docking_turn"),
+                returnCheck = null,
+            ),
+        )
+        val pending = SurveyLogic.summarizeTrip(pendingTrip)
+        assertEquals(TripReturnState.Pending, pending.state)
+        assertNull(pending.magnitudeMm)
+        assertTrue(pending.headline.lowercase().contains("pending"))
+
+        // 4. Unknown (older server / archive without trip.status)
+        val unknownTrip = SurveyTrip(
+            id = 13,
+            views = listOf(SurveyView(rangeMm = 200)),
+            status = null,
+        )
+        val unknown = SurveyLogic.summarizeTrip(unknownTrip)
+        assertEquals(TripReturnState.Unknown, unknown.state)
+        assertNull(unknown.magnitudeMm)
+        assertTrue(unknown.headline.lowercase().contains("unknown"))
+    }
+}

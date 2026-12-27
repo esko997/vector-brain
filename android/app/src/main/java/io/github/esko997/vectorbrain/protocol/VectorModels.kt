@@ -107,6 +107,7 @@ data class MappingSchedule(
     @SerialName("min_launch_volts") val minLaunchVolts: Float = 4.0f,
     @SerialName("silent_night_mode") val silentNightMode: Boolean = true,
     @SerialName("short_survey") val shortSurvey: Boolean? = null,
+    @SerialName("short_require_tag") val shortRequireTag: Boolean? = null,
     @SerialName("last_run_ms") val lastRunMs: Long = 0,
     @SerialName("consecutive_dock_failures") val consecutiveDockFailures: Int = 0,
     @SerialName("completed_runs") val completedRuns: Int = 0,
@@ -114,6 +115,8 @@ data class MappingSchedule(
     val isPaused: Boolean get() = consecutiveDockFailures >= 2
     val supportsShortSurvey: Boolean get() = shortSurvey != null
     val isShortSurveyEnabled: Boolean get() = shortSurvey == true
+    val supportsShortRequireTag: Boolean get() = shortRequireTag != null
+    val isShortRequireTagEnabled: Boolean get() = shortRequireTag == true
 }
 
 @Serializable
@@ -139,12 +142,24 @@ data class BatteryStatus(
 )
 
 @Serializable
+data class ChargeProgress(
+    val phase: String = "",
+    @SerialName("high_s") val highS: Long = 0L,
+    @SerialName("high_required_s") val highRequiredS: Long = 0L,
+    @SerialName("since_cutoff_s") val sinceCutoffS: Long? = null,
+    @SerialName("settle_required_s") val settleRequiredS: Long = 0L,
+    @SerialName("remaining_s") val remainingS: Long? = null,
+    @SerialName("expires_before_interval") val expiresBeforeInterval: Boolean = false,
+)
+
+@Serializable
 data class StatusResponse(
     val robot: RobotInfo = RobotInfo(),
     val mode: String = "idle",
     val pose: Pose2D = Pose2D(),
     val telemetry: TelemetryFrame = TelemetryFrame(),
     val battery: BatteryStatus? = null,
+    @SerialName("charge_progress") val chargeProgress: ChargeProgress? = null,
     val vision: VisionOverlay = VisionOverlay(),
     @SerialName("flashlight_policy") val flashlightPolicy: String = "auto",
     @SerialName("quiet_enabled") val quietEnabled: Boolean = false,
@@ -182,10 +197,12 @@ data class FeatureFlags(
     @SerialName("clear_hazards") val clearHazards: Boolean = true,
     @SerialName("quiet_hours") val quietHours: Boolean = true,
     @SerialName("scheduled_mapping") val scheduledMapping: Boolean = true,
+    @SerialName("short_require_tag") val shortRequireTag: Boolean = false,
     @SerialName("dock_stats") val dockStats: Boolean = true,
     @SerialName("battery_gauge") val batteryGauge: Boolean = true,
     @SerialName("map_reset") val mapReset: Boolean = true,
     @SerialName("map_routes") val mapRoutes: Boolean = false,
+    @SerialName("range_survey") val rangeSurvey: Boolean = false,
     val ask: Boolean = true,
     val say: Boolean = true,
 )
@@ -465,6 +482,67 @@ data class RoutePreviewResponse(
     val path: List<WorldPoint> = emptyList(),
     @SerialName("length_mm") val lengthMm: Float = 0f,
     val error: String? = null,
+)
+
+@Serializable
+data class SurveyResidual(
+    @SerialName("contact_ms") val contactMs: Long = 0L,
+    @SerialName("dx_mm") val dxMm: Float = 0f,
+    @SerialName("dy_mm") val dyMm: Float = 0f,
+    @SerialName("dyaw_rad") val dyawRad: Float = 0f,
+)
+
+@Serializable
+data class SurveyStatusMark(
+    @SerialName("at_ms") val atMs: Long = 0L,
+    val reason: String = "",
+    val residual: SurveyResidual? = null,
+)
+
+@Serializable
+data class SurveyTripStatus(
+    @SerialName("departed_ms") val departedMs: Long = 0L,
+    @SerialName("sampling_end") val samplingEnd: SurveyStatusMark? = null,
+    @SerialName("return_check") val returnCheck: SurveyStatusMark? = null,
+)
+
+@Serializable
+data class SurveyView(
+    @SerialName("at_ms") val atMs: Long = 0L,
+    @SerialName("stamp_ms") val stampMs: Long = 0L,
+    @SerialName("x_mm") val xMm: Float = 0f,
+    @SerialName("y_mm") val yMm: Float = 0f,
+    @SerialName("yaw_rad") val yawRad: Float = 0f,
+    @SerialName("range_mm") val rangeMm: Int = 0,
+    @SerialName("signal_rate_mcps") val signalRateMcps: Int = 0,
+    @SerialName("spad_count") val spadCount: Int = 0,
+    val ambient: Int = 0,
+    @SerialName("sigma_mm") val sigmaMm: Int = 0,
+    val samples: Int = 1,
+    @SerialName("spread_mm") val spreadMm: Int = 0,
+)
+
+@Serializable
+data class SurveyTrip(
+    val id: Long = 0L,
+    val views: List<SurveyView> = emptyList(),
+    val status: SurveyTripStatus? = null,
+)
+
+@Serializable
+data class SurveyData(
+    val trips: List<SurveyTrip> = emptyList(),
+)
+
+@Serializable
+data class SurveyResponse(
+    val version: Int = 1,
+    val epoch: Int = 1,
+    val window: String = "all",
+    @SerialName("since_ms") val sinceMs: Long = 0L,
+    @SerialName("now_ms") val nowMs: Long = 0L,
+    val survey: SurveyData = SurveyData(),
+    @SerialName("storage_error") val storageError: String? = null,
 )
 
 @Serializable

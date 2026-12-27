@@ -10,6 +10,7 @@ import io.github.esko997.vectorbrain.protocol.RoutePreviewResponse
 import io.github.esko997.vectorbrain.protocol.RouteSaveResponse
 import io.github.esko997.vectorbrain.protocol.ScheduleResponse
 import io.github.esko997.vectorbrain.protocol.StatusResponse
+import io.github.esko997.vectorbrain.protocol.SurveyResponse
 import io.github.esko997.vectorbrain.protocol.VectorJson
 import io.github.esko997.vectorbrain.protocol.WorldPoint
 import kotlinx.coroutines.Dispatchers
@@ -47,6 +48,14 @@ class VectorApiClient(
             else -> "all"
         }
         return getJson(baseUrl, "/api/journal?window=$safeWindow")
+    }
+
+    suspend fun fetchSurvey(baseUrl: String, window: String = "all"): Result<SurveyResponse> {
+        val safeWindow = when (window) {
+            "24h", "7d", "all" -> window
+            else -> "all"
+        }
+        return getJson(baseUrl, "/api/survey?window=$safeWindow")
     }
 
     suspend fun anchorLandmark(
@@ -347,6 +356,7 @@ class VectorApiClient(
         minLaunchVolts: Float? = null,
         silentNightMode: Boolean? = null,
         shortSurvey: Boolean? = null,
+        shortRequireTag: Boolean? = null,
         resetFailures: Boolean = false,
     ): Result<ScheduleResponse> = postJson(
         baseUrl,
@@ -360,6 +370,7 @@ class VectorApiClient(
             minLaunchVolts?.let { put("min_launch_volts", JsonPrimitive(it.coerceIn(3.85f, 4.20f))) }
             silentNightMode?.let { put("silent_night_mode", JsonPrimitive(it)) }
             shortSurvey?.let { put("short_survey", JsonPrimitive(it)) }
+            shortRequireTag?.let { put("short_require_tag", JsonPrimitive(it)) }
             if (resetFailures) put("reset_failures", JsonPrimitive(true))
         },
     )

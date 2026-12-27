@@ -41,6 +41,8 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import io.github.esko997.vectorbrain.data.RechargeDisplay
+import io.github.esko997.vectorbrain.data.RechargeTone
 import io.github.esko997.vectorbrain.data.ScheduleLogic
 import io.github.esko997.vectorbrain.protocol.CapabilitiesResponse
 import io.github.esko997.vectorbrain.protocol.DockStats
@@ -58,11 +60,12 @@ fun AutonomyAndVoiceCard(
     capabilities: CapabilitiesResponse,
     schedule: MappingSchedule,
     dockStats: DockStats,
+    rechargeDisplay: RechargeDisplay? = null,
     askingInFlight: Boolean,
     lastReply: String?,
     onSetMode: (String) -> Unit,
     onToggleSchedule: () -> Unit,
-    onSaveSchedule: (startHour: Int, endHour: Int, intervalMins: Int, maxRunMins: Int, silentNightMode: Boolean, shortSurvey: Boolean?) -> Unit,
+    onSaveSchedule: (startHour: Int, endHour: Int, intervalMins: Int, maxRunMins: Int, silentNightMode: Boolean, shortSurvey: Boolean?, shortRequireTag: Boolean?) -> Unit,
     onAsk: (String) -> Unit,
     onSay: (String) -> Unit,
     modifier: Modifier = Modifier,
@@ -75,6 +78,7 @@ fun AutonomyAndVoiceCard(
     var maxRunDraft by remember { mutableStateOf(schedule.maxRunMins.toString()) }
     var silentDraft by remember { mutableStateOf(schedule.silentNightMode) }
     var shortSurveyDraft by remember { mutableStateOf(schedule.isShortSurveyEnabled) }
+    var shortRequireTagDraft by remember { mutableStateOf(schedule.isShortRequireTagEnabled) }
 
     // Keep editor drafts hydrated with server state whenever the editor isn't actively open
     LaunchedEffect(schedule, editScheduleExpanded) {
@@ -85,6 +89,7 @@ fun AutonomyAndVoiceCard(
             maxRunDraft = schedule.maxRunMins.toString()
             silentDraft = schedule.silentNightMode
             shortSurveyDraft = schedule.isShortSurveyEnabled
+            shortRequireTagDraft = schedule.isShortRequireTagEnabled
         }
     }
 
@@ -170,6 +175,12 @@ fun AutonomyAndVoiceCard(
                             text = "Short Survey (~44cm)",
                             tone = PillTone.Ok,
                         )
+                        if (schedule.isShortRequireTagEnabled) {
+                            StatusPill(
+                                text = "Tag 0 Req",
+                                tone = PillTone.Warn,
+                            )
+                        }
                     }
                 }
 
@@ -179,6 +190,37 @@ fun AutonomyAndVoiceCard(
                     fontFamily = FontFamily.Monospace,
                     color = if (dockStats.activeRunScheduled) CockpitColors.Accent else CockpitColors.Muted,
                 )
+
+                rechargeDisplay?.let { rc ->
+                    Surface(
+                        shape = RoundedCornerShape(7.dp),
+                        color = when (rc.tone) {
+                            RechargeTone.Warn -> CockpitColors.WarnContainer
+                            RechargeTone.Ok -> CockpitColors.AccentContainer
+                            RechargeTone.Neutral -> CockpitColors.PanelInner
+                        },
+                        border = BorderStroke(
+                            1.dp,
+                            when (rc.tone) {
+                                RechargeTone.Warn -> CockpitColors.Warn
+                                RechargeTone.Ok -> CockpitColors.AccentBorder
+                                RechargeTone.Neutral -> CockpitColors.BorderSubtle
+                            },
+                        ),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = rc.message,
+                            color = when (rc.tone) {
+                                RechargeTone.Warn -> CockpitColors.Warn
+                                RechargeTone.Ok -> CockpitColors.Accent
+                                RechargeTone.Neutral -> CockpitColors.Text
+                            },
+                            fontSize = 11.sp,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                        )
+                    }
+                }
 
                 if (editScheduleExpanded) {
                     Surface(
@@ -226,6 +268,34 @@ fun AutonomyAndVoiceCard(
                                     )
                                 }
                             }
+                            if (ScheduleLogic.shouldShowShortRequireTagOption(schedule, capabilities, shortSurveyDraft)) {
+                                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Checkbox(
+                                            checked = shortRequireTagDraft,
+                                            onCheckedChange = { shortRequireTagDraft = it },
+                                            colors = CheckboxDefaults.colors(
+                                                checkedColor = CockpitColors.Warn,
+                                                uncheckedColor = CockpitColors.Muted,
+                                                checkmarkColor = CockpitColors.Bg,
+                                            ),
+                                        )
+                                        Text(
+                                            text = "Require charger tag 0",
+                                            color = CockpitColors.Text,
+                                            fontSize = 12.sp,
+                                        )
+                                    }
+                                    if (shortRequireTagDraft) {
+                                        Text(
+                                            text = "Short surveys only. Mount ID 0 above the charger. If a scan misses the tag, Vector stops away from power. Changes apply at the next launch.",
+                                            color = CockpitColors.Warn,
+                                            fontSize = 11.sp,
+                                            modifier = Modifier.padding(start = 12.dp),
+                                        )
+                                    }
+                                }
+                            }
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -256,7 +326,8 @@ fun AutonomyAndVoiceCard(
                                         val iv = (intervalDraft.toIntOrNull() ?: schedule.intervalMins).coerceIn(20, 720)
                                         val mr = (maxRunDraft.toIntOrNull() ?: schedule.maxRunMins).coerceIn(2, 25)
                                         val ss = ScheduleLogic.shortSurveyValueToSave(schedule, shortSurveyDraft)
-                                        onSaveSchedule(sh, eh, iv, mr, silentDraft, ss)
+                                        val srt = ScheduleLogic.shortRequireTagValueToSave(schedule, capabilities, shortRequireTagDraft)
+                                        onSaveSchedule(sh, eh, iv, mr, silentDraft, ss, srt)
                                         editScheduleExpanded = false
                                     },
                                 )

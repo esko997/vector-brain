@@ -8,6 +8,7 @@ import io.github.esko997.vectorbrain.protocol.MapSummary
 import io.github.esko997.vectorbrain.protocol.RoutePreviewResponse
 import io.github.esko997.vectorbrain.protocol.RouteSaveResponse
 import io.github.esko997.vectorbrain.protocol.StatusResponse
+import io.github.esko997.vectorbrain.protocol.SurveyResponse
 import io.github.esko997.vectorbrain.protocol.VectorJson
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -61,6 +62,9 @@ class VectorModelsTest {
         assertNull(parsed.schedule.shortSurvey)
         assertFalse(parsed.schedule.supportsShortSurvey)
         assertFalse(parsed.schedule.isShortSurveyEnabled)
+        assertNull(parsed.schedule.shortRequireTag)
+        assertFalse(parsed.schedule.supportsShortRequireTag)
+        assertNull(parsed.chargeProgress)
         assertEquals(6, parsed.dockStats.attempts)
         assertEquals("docked", parsed.dockStats.lastStage)
         assertTrue(parsed.dockStats.activeRunScheduled)
@@ -251,5 +255,79 @@ class VectorModelsTest {
         assertTrue(prevResp.ok)
         assertEquals(2, prevResp.path.size)
         assertEquals(1234f, prevResp.lengthMm, 1e-3f)
+    }
+
+    @Test
+    fun decodesChargeProgressShortRequireTagAndSurveyWithOptionalTripStatus() {
+        val statusWithCharge = VectorJson.decodeFromString<StatusResponse>(
+            """
+            {
+              "robot": {"connected": true, "esn": "deadbeef"},
+              "mode": "charging",
+              "telemetry": {"on_charger": true, "battery_volts": 4.12},
+              "battery": {"volts": 4.12, "reading": "charging", "warning": null, "on_charger": true},
+              "charge_progress": {
+                "phase": "high",
+                "high_s": 140,
+                "high_required_s": 285,
+                "since_cutoff_s": null,
+                "settle_required_s": 30,
+                "remaining_s": null,
+                "expires_before_interval": false
+              },
+              "schedule": {"enabled": true, "short_survey": true, "short_require_tag": true}
+            }
+            """.trimIndent(),
+        )
+        assertEquals("high", statusWithCharge.chargeProgress?.phase)
+        assertEquals(140L, statusWithCharge.chargeProgress?.highS)
+        assertEquals(285L, statusWithCharge.chargeProgress?.highRequiredS)
+        assertTrue(statusWithCharge.schedule.isShortSurveyEnabled)
+        assertTrue(statusWithCharge.schedule.isShortRequireTagEnabled)
+
+        val surveyJson = """
+            {
+              "version": 1,
+              "epoch": 3,
+              "window": "7d",
+              "since_ms": 1700000000000,
+              "now_ms": 1700000500000,
+              "storage_error": null,
+              "survey": {
+                "trips": [
+                  {
+                    "id": 1,
+                    "views": [
+                      {"at_ms": 1700000100000, "stamp_ms": 5000, "x_mm": 120.0, "y_mm": -10.0, "yaw_rad": 0.25, "range_mm": 310, "signal_rate_mcps": 18, "spad_count": 42, "ambient": 3, "sigma_mm": 2, "samples": 5, "spread_mm": 4}
+                    ]
+                  },
+                  {
+                    "id": 2,
+                    "views": [],
+                    "status": {
+                      "departed_ms": 1700000200000,
+                      "sampling_end": {"at_ms": 1700000220000, "reason": "docking_turn"},
+                      "return_check": {
+                        "at_ms": 1700000235000,
+                        "reason": "settled_contact",
+                        "residual": {"contact_ms": 1700000233000, "dx_mm": -84.0, "dy_mm": 73.0, "dyaw_rad": 0.05236}
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+        """.trimIndent()
+        val survey = VectorJson.decodeFromString<SurveyResponse>(surveyJson)
+        assertEquals(1, survey.version)
+        assertEquals(3, survey.epoch)
+        assertEquals("7d", survey.window)
+        assertEquals(1700000000000L, survey.sinceMs)
+        assertEquals(2, survey.survey.trips.size)
+        assertNull(survey.survey.trips[0].status)
+        assertEquals(310, survey.survey.trips[0].views[0].rangeMm)
+        assertEquals("docking_turn", survey.survey.trips[1].status?.samplingEnd?.reason)
+        assertEquals("settled_contact", survey.survey.trips[1].status?.returnCheck?.reason)
+        assertEquals(-84f, survey.survey.trips[1].status?.returnCheck?.residual?.dxMm!!, 1e-3f)
     }
 }

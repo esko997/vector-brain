@@ -62,12 +62,16 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.esko997.vectorbrain.data.DriveMath
 import io.github.esko997.vectorbrain.data.MapRoutesLogic
+import io.github.esko997.vectorbrain.data.ProjectedRangePoint
 import io.github.esko997.vectorbrain.data.RouteDraftState
+import io.github.esko997.vectorbrain.data.SurveyLogic
+import io.github.esko997.vectorbrain.data.TripReturnState
 import io.github.esko997.vectorbrain.protocol.ActiveRouteStatus
 import io.github.esko997.vectorbrain.protocol.JournalResponse
 import io.github.esko997.vectorbrain.protocol.MapSummary
 import io.github.esko997.vectorbrain.protocol.SavedRoute
 import io.github.esko997.vectorbrain.protocol.StatusResponse
+import io.github.esko997.vectorbrain.protocol.SurveyResponse
 import io.github.esko997.vectorbrain.protocol.WalkthroughLandmark
 import io.github.esko997.vectorbrain.ui.CockpitUiState
 import io.github.esko997.vectorbrain.ui.CockpitViewModel
@@ -75,6 +79,7 @@ import io.github.esko997.vectorbrain.ui.theme.CockpitColors
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.hypot
 
 @Composable
 fun MapRoutesPage(
@@ -87,10 +92,35 @@ fun MapRoutesPage(
     var showStuckHeat by rememberSaveable { mutableStateOf(true) }
     var showTrail by rememberSaveable { mutableStateOf(true) }
     var showMappedLandmarks by rememberSaveable { mutableStateOf(true) }
-    var rightTab by rememberSaveable { mutableIntStateOf(0) } // 0=Routes, 1=Landmarks, 2=Activity
+    var rightTab by rememberSaveable { mutableIntStateOf(0) } // 0=Routes, 1=Landmarks, 2=Activity, 3=Survey
+
+    LaunchedEffect(rightTab) {
+        viewModel.setSurveyTabVisible(rightTab == 3)
+    }
 
     val journal = state.journal
     val epochMismatch = MapRoutesLogic.isMapJournalEpochMismatch(state.map, journal)
+    val rangeSurveySupported = state.capabilities.features.rangeSurvey && !state.surveyUnsupported
+    val matchingSurvey = if (!epochMismatch && SurveyLogic.isSurveyMatchingJournal(state.survey, journal, state.journalWindow)) {
+        state.survey
+    } else {
+        null
+    }
+    val surveyTrips = matchingSurvey?.survey?.trips.orEmpty()
+    val allProjectedRangePoints = remember(surveyTrips, state.surveyForwardOffsetMm) {
+        SurveyLogic.projectEndpoints(
+            trips = surveyTrips,
+            forwardOffsetMm = state.surveyForwardOffsetMm,
+            onlyRepeated = false,
+        )
+    }
+    val visibleProjectedRangePoints = remember(allProjectedRangePoints, state.surveyOnlyRepeated, state.selectedSurveyTripId) {
+        allProjectedRangePoints.filter { pt ->
+            (!state.surveyOnlyRepeated || pt.tripsWithin30Mm >= 2) &&
+                (state.selectedSurveyTripId == null || pt.tripId == state.selectedSurveyTripId)
+        }
+    }
+    val surveyInspectMode = rightTab == 3
     val blockedReason = MapRoutesLogic.computeBlockedReason(
         serverReachable = state.serverReachable,
         status = state.status,
@@ -230,6 +260,11 @@ fun MapRoutesPage(
                         routeDraft = state.routeDraft,
                         pinningLandmarkId = state.pinningLandmarkId,
                         mapRoutesSupported = mapRoutesSupported,
+                        rangeSurveySupported = rangeSurveySupported,
+                        surveyInspectMode = surveyInspectMode,
+                        showSurveyRanges = state.showSurveyRanges || surveyInspectMode,
+                        projectedRangePoints = visibleProjectedRangePoints,
+                        selectedSurveyPointId = state.selectedSurveyPointId,
                         journalWindow = state.journalWindow,
                         showTravelHeat = showTravelHeat,
                         showStuckHeat = showStuckHeat,
@@ -239,6 +274,8 @@ fun MapRoutesPage(
                         onToggleStuck = { showStuckHeat = !showStuckHeat },
                         onToggleTrail = { showTrail = !showTrail },
                         onToggleLandmarks = { showMappedLandmarks = !showMappedLandmarks },
+                        onToggleRanges = { viewModel.setShowSurveyRanges(!state.showSurveyRanges) },
+                        onSelectRangePoint = viewModel::selectSurveyPoint,
                         onSelectWindow = viewModel::setJournalWindow,
                         onTapWorld = { xMm, yMm ->
                             if (state.pinningLandmarkId != null) {
@@ -265,6 +302,8 @@ fun MapRoutesPage(
                         routesCount = journal?.routes?.size ?: 0,
                         landmarksCount = journal?.landmarks?.size ?: 0,
                         eventsCount = journal?.events?.size ?: 0,
+                        surveyTripsCount = surveyTrips.size,
+                        showSurveyTab = rangeSurveySupported || rightTab == 3,
                         onSelect = { rightTab = it },
                     )
                     when (rightTab) {
@@ -304,11 +343,31 @@ fun MapRoutesPage(
                             onCancelPin = viewModel::cancelPinLandmark,
                             onUnpin = viewModel::unpinLandmark,
                         )
-                        else -> ActivityDiagnosticsCard(
+                        2 -> ActivityDiagnosticsCard(
                             journal = journal,
                             state = state,
                             blockedReason = blockedReason,
                             onRefresh = viewModel::refreshJournalNow,
+                        )
+                        else -> RangeSurveyCard(
+                            survey = matchingSurvey,
+                            rangeSurveySupported = rangeSurveySupported,
+                            loading = state.surveyLoading,
+                            error = state.surveyError,
+                            showOnMap = state.showSurveyRanges,
+                            onlyRepeated = state.surveyOnlyRepeated,
+                            forwardOffsetMm = state.surveyForwardOffsetMm,
+                            allPointsCount = allProjectedRangePoints.size,
+                            visiblePoints = visibleProjectedRangePoints,
+                            selectedPointId = state.selectedSurveyPointId,
+                            selectedTripId = state.selectedSurveyTripId,
+                            onToggleShowOnMap = { viewModel.setShowSurveyRanges(!state.showSurveyRanges) },
+                            onRefresh = viewModel::refreshSurveyNow,
+                            onToggleOnlyRepeated = viewModel::setSurveyOnlyRepeated,
+                            onAdjustOffset = viewModel::adjustSurveyForwardOffset,
+                            onResetOffset = viewModel::resetSurveyForwardOffset,
+                            onStepPoint = { delta -> viewModel.stepSurveyPoint(delta, visibleProjectedRangePoints) },
+                            onSelectTrip = viewModel::selectSurveyTrip,
                         )
                     }
                 }
@@ -331,6 +390,11 @@ fun MapRoutesPage(
                     routeDraft = state.routeDraft,
                     pinningLandmarkId = state.pinningLandmarkId,
                     mapRoutesSupported = mapRoutesSupported,
+                    rangeSurveySupported = rangeSurveySupported,
+                    surveyInspectMode = surveyInspectMode,
+                    showSurveyRanges = state.showSurveyRanges || surveyInspectMode,
+                    projectedRangePoints = visibleProjectedRangePoints,
+                    selectedSurveyPointId = state.selectedSurveyPointId,
                     journalWindow = state.journalWindow,
                     showTravelHeat = showTravelHeat,
                     showStuckHeat = showStuckHeat,
@@ -340,6 +404,8 @@ fun MapRoutesPage(
                     onToggleStuck = { showStuckHeat = !showStuckHeat },
                     onToggleTrail = { showTrail = !showTrail },
                     onToggleLandmarks = { showMappedLandmarks = !showMappedLandmarks },
+                    onToggleRanges = { viewModel.setShowSurveyRanges(!state.showSurveyRanges) },
+                    onSelectRangePoint = viewModel::selectSurveyPoint,
                     onSelectWindow = viewModel::setJournalWindow,
                     onTapWorld = { xMm, yMm ->
                         if (state.pinningLandmarkId != null) {
@@ -358,6 +424,8 @@ fun MapRoutesPage(
                     routesCount = journal?.routes?.size ?: 0,
                     landmarksCount = journal?.landmarks?.size ?: 0,
                     eventsCount = journal?.events?.size ?: 0,
+                    surveyTripsCount = surveyTrips.size,
+                    showSurveyTab = rangeSurveySupported || rightTab == 3,
                     onSelect = { rightTab = it },
                 )
 
@@ -398,11 +466,31 @@ fun MapRoutesPage(
                         onCancelPin = viewModel::cancelPinLandmark,
                         onUnpin = viewModel::unpinLandmark,
                     )
-                    else -> ActivityDiagnosticsCard(
+                    2 -> ActivityDiagnosticsCard(
                         journal = journal,
                         state = state,
                         blockedReason = blockedReason,
                         onRefresh = viewModel::refreshJournalNow,
+                    )
+                    else -> RangeSurveyCard(
+                        survey = matchingSurvey,
+                        rangeSurveySupported = rangeSurveySupported,
+                        loading = state.surveyLoading,
+                        error = state.surveyError,
+                        showOnMap = state.showSurveyRanges,
+                        onlyRepeated = state.surveyOnlyRepeated,
+                        forwardOffsetMm = state.surveyForwardOffsetMm,
+                        allPointsCount = allProjectedRangePoints.size,
+                        visiblePoints = visibleProjectedRangePoints,
+                        selectedPointId = state.selectedSurveyPointId,
+                        selectedTripId = state.selectedSurveyTripId,
+                        onToggleShowOnMap = { viewModel.setShowSurveyRanges(!state.showSurveyRanges) },
+                        onRefresh = viewModel::refreshSurveyNow,
+                        onToggleOnlyRepeated = viewModel::setSurveyOnlyRepeated,
+                        onAdjustOffset = viewModel::adjustSurveyForwardOffset,
+                        onResetOffset = viewModel::resetSurveyForwardOffset,
+                        onStepPoint = { delta -> viewModel.stepSurveyPoint(delta, visibleProjectedRangePoints) },
+                        onSelectTrip = viewModel::selectSurveyTrip,
                     )
                 }
             }
@@ -609,6 +697,8 @@ private fun MapRoutesSubTabs(
     routesCount: Int,
     landmarksCount: Int,
     eventsCount: Int,
+    surveyTripsCount: Int,
+    showSurveyTab: Boolean,
     onSelect: (Int) -> Unit,
 ) {
     Row(
@@ -633,6 +723,14 @@ private fun MapRoutesSubTabs(
             onClick = { onSelect(2) },
             modifier = Modifier.weight(1f),
         )
+        if (showSurveyTab) {
+            CockpitActionButton(
+                text = "Survey ($surveyTripsCount)",
+                active = selected == 3,
+                onClick = { onSelect(3) },
+                modifier = Modifier.weight(1f),
+            )
+        }
     }
 }
 
@@ -647,6 +745,11 @@ private fun StoredMapRoutesCanvasCard(
     routeDraft: RouteDraftState,
     pinningLandmarkId: String?,
     mapRoutesSupported: Boolean,
+    rangeSurveySupported: Boolean,
+    surveyInspectMode: Boolean,
+    showSurveyRanges: Boolean,
+    projectedRangePoints: List<ProjectedRangePoint>,
+    selectedSurveyPointId: String?,
     journalWindow: String,
     showTravelHeat: Boolean,
     showStuckHeat: Boolean,
@@ -656,6 +759,8 @@ private fun StoredMapRoutesCanvasCard(
     onToggleStuck: () -> Unit,
     onToggleTrail: () -> Unit,
     onToggleLandmarks: () -> Unit,
+    onToggleRanges: () -> Unit,
+    onSelectRangePoint: (String?) -> Unit,
     onSelectWindow: (String) -> Unit,
     onTapWorld: (xMm: Float, yMm: Float) -> Unit,
     onUndoPoint: () -> Unit,
@@ -672,6 +777,7 @@ private fun StoredMapRoutesCanvasCard(
 
     val heading = when {
         epochMismatch -> "MAP / JOURNAL EPOCH MISMATCH — OVERLAYS PAUSED"
+        surveyInspectMode -> "STORED MAP — READ-ONLY RANGE SURVEY (TAP DOT TO INSPECT)"
         pinningLandmarkId != null -> "TAP MAP TO PIN LANDMARK '$pinningLandmarkId'"
         mapRoutesSupported -> "STORED MAP (TAP TO ADD WAYPOINTS · PINCH TO ZOOM)"
         else -> "STORED MAP (PINCH TO ZOOM / DRAG TO PAN)"
@@ -723,6 +829,9 @@ private fun StoredMapRoutesCanvasCard(
                     CockpitActionButton(text = "Stuck", active = showStuckHeat, danger = showStuckHeat, onClick = onToggleStuck)
                     CockpitActionButton(text = "Trail", active = showTrail, onClick = onToggleTrail)
                     CockpitActionButton(text = "Landmarks", active = showMappedLandmarks, onClick = onToggleLandmarks)
+                    if (rangeSurveySupported) {
+                        CockpitActionButton(text = "Ranges", active = showSurveyRanges, onClick = onToggleRanges)
+                    }
                     for (w in listOf("24h", "7d", "all")) {
                         CockpitActionButton(
                             text = w,
@@ -740,7 +849,16 @@ private fun StoredMapRoutesCanvasCard(
                     .aspectRatio(1f)
                     .clip(RoundedCornerShape(8.dp))
                     .background(Color(0xFF070B10))
-                    .pointerInput(map, zoom, pan, pinningLandmarkId, mapRoutesSupported, epochMismatch) {
+                    .pointerInput(
+                        map,
+                        zoom,
+                        pan,
+                        pinningLandmarkId,
+                        mapRoutesSupported,
+                        epochMismatch,
+                        surveyInspectMode,
+                        projectedRangePoints,
+                    ) {
                         detectTapGestures(
                             onDoubleTap = {
                                 zoom = 1f
@@ -753,6 +871,29 @@ private fun StoredMapRoutesCanvasCard(
                                 val h = this.size.height.toFloat().coerceAtLeast(1f)
                                 val cx = w / 2f
                                 val cy = h / 2f
+                                if (surveyInspectMode) {
+                                    // Strictly read-only inspection: never mix survey taps with route waypoints
+                                    var nearestId: String? = null
+                                    var bestPx = 28f * density
+                                    for (pt in projectedRangePoints) {
+                                        val (nx, ny) = DriveMath.worldMmToNormalized(
+                                            pt.endpointXMm,
+                                            pt.endpointYMm,
+                                            m.widthCells,
+                                            m.heightCells,
+                                            m.cellMm,
+                                        )
+                                        val sx = (nx * w - cx) * zoom + cx + pan.x
+                                        val sy = (ny * h - cy) * zoom + cy + pan.y
+                                        val dist = hypot(sx - offset.x, sy - offset.y)
+                                        if (dist < bestPx) {
+                                            bestPx = dist
+                                            nearestId = pt.id
+                                        }
+                                    }
+                                    onSelectRangePoint(nearestId)
+                                    return@detectTapGestures
+                                }
                                 val ux = (offset.x - cx - pan.x) / zoom + cx
                                 val uy = (offset.y - cy - pan.y) / zoom + cy
                                 val nx = (ux / w).coerceIn(0f, 1f)
@@ -872,6 +1013,58 @@ private fun StoredMapRoutesCanvasCard(
                             }
                         }
 
+                        // Read-only range survey endpoints (strictly separate from navigation/routes; skipped on epoch mismatch)
+                        if (!epochMismatch && showSurveyRanges && projectedRangePoints.isNotEmpty()) {
+                            val selectedPt = projectedRangePoints.firstOrNull { it.id == selectedSurveyPointId }
+                            if (selectedPt != null) {
+                                val origin = toScreen(selectedPt.view.xMm, selectedPt.view.yMm)
+                                val end = toScreen(selectedPt.endpointXMm, selectedPt.endpointYMm)
+                                drawLine(
+                                    color = CockpitColors.HazardPurple,
+                                    start = origin,
+                                    end = end,
+                                    strokeWidth = 2.dp.toPx(),
+                                )
+                                drawCircle(
+                                    color = Color.White,
+                                    radius = 3.5.dp.toPx(),
+                                    center = origin,
+                                )
+                                drawCircle(
+                                    color = CockpitColors.HazardPurple,
+                                    radius = 3.5.dp.toPx(),
+                                    center = origin,
+                                    style = Stroke(width = 1.4.dp.toPx()),
+                                )
+                                drawCircle(
+                                    color = CockpitColors.HazardPurple.copy(alpha = 0.7f),
+                                    radius = maxOf(6.dp.toPx(), SurveyLogic.COMPARISON_RADIUS_MM * pxPerMm),
+                                    center = end,
+                                    style = Stroke(width = 1.4.dp.toPx()),
+                                )
+                            }
+                            for (pt in projectedRangePoints) {
+                                val p = toScreen(pt.endpointXMm, pt.endpointYMm)
+                                val fill = if (pt.tripsWithin30Mm >= 2) CockpitColors.Accent else CockpitColors.ObjectAmber
+                                drawCircle(color = fill, radius = 3.5.dp.toPx(), center = p)
+                                drawCircle(
+                                    color = Color.White,
+                                    radius = 3.5.dp.toPx(),
+                                    center = p,
+                                    style = Stroke(width = 0.8.dp.toPx()),
+                                )
+                            }
+                            if (selectedPt != null) {
+                                val end = toScreen(selectedPt.endpointXMm, selectedPt.endpointYMm)
+                                drawCircle(
+                                    color = CockpitColors.HazardPurple,
+                                    radius = 7.dp.toPx(),
+                                    center = end,
+                                    style = Stroke(width = 2.dp.toPx()),
+                                )
+                            }
+                        }
+
                         // Existing keep-out lines
                         val dash = PathEffect.dashPathEffect(floatArrayOf(10f, 8f), 0f)
                         for (kl in map.keepoutLines) {
@@ -942,8 +1135,8 @@ private fun StoredMapRoutesCanvasCard(
                             )
                         }
 
-                        // Draft route waypoints & connecting guide segments
-                        if (routeDraft.points.isNotEmpty()) {
+                        // Draft route waypoints & connecting guide segments (hidden while inspecting read-only survey ranges)
+                        if (!surveyInspectMode && routeDraft.points.isNotEmpty()) {
                             val pts = routeDraft.points.map { toScreen(it.xMm, it.yMm) }
                             val wpDash = PathEffect.dashPathEffect(floatArrayOf(8f, 6f), 0f)
                             for (i in 0 until pts.size - 1) {
@@ -1805,4 +1998,290 @@ private fun landmarkKindColor(kind: String): Color = when (kind.lowercase(Locale
     "dock" -> CockpitColors.Accent
     "hazard" -> CockpitColors.Danger
     else -> CockpitColors.Blue
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun RangeSurveyCard(
+    survey: SurveyResponse?,
+    rangeSurveySupported: Boolean,
+    loading: Boolean,
+    error: String?,
+    showOnMap: Boolean,
+    onlyRepeated: Boolean,
+    forwardOffsetMm: Float,
+    allPointsCount: Int,
+    visiblePoints: List<ProjectedRangePoint>,
+    selectedPointId: String?,
+    selectedTripId: Long?,
+    onToggleShowOnMap: () -> Unit,
+    onRefresh: () -> Unit,
+    onToggleOnlyRepeated: (Boolean) -> Unit,
+    onAdjustOffset: (Float) -> Unit,
+    onResetOffset: () -> Unit,
+    onStepPoint: (Int) -> Unit,
+    onSelectTrip: (Long) -> Unit,
+) {
+    val timeFmt = remember { SimpleDateFormat("MM-dd HH:mm:ss", Locale.getDefault()) }
+    val trips = survey?.survey?.trips.orEmpty()
+    val selectedPoint = visiblePoints.firstOrNull { it.id == selectedPointId }
+
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = CockpitColors.Panel,
+        border = BorderStroke(1.dp, CockpitColors.Border),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "RANGE SURVEY (READ-ONLY)",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    letterSpacing = 0.8.sp,
+                    color = CockpitColors.Muted,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    CockpitActionButton(
+                        text = if (showOnMap) "Overlay: ON" else "Overlay: OFF",
+                        active = showOnMap,
+                        enabled = rangeSurveySupported,
+                        onClick = onToggleShowOnMap,
+                    )
+                    CockpitActionButton(
+                        text = if (loading) "..." else "Refresh",
+                        enabled = rangeSurveySupported && !loading,
+                        onClick = onRefresh,
+                    )
+                }
+            }
+
+            if (!rangeSurveySupported) {
+                Text(
+                    text = "This server does not advertise features.range_survey yet.",
+                    color = CockpitColors.Muted,
+                    fontSize = 12.sp,
+                )
+                return@Column
+            }
+
+            Text(
+                text = "Read-only proximity observations. Display offset and endpoints never modify routes, Go To, or the navigation grid.",
+                color = CockpitColors.Muted,
+                fontSize = 11.sp,
+            )
+
+            error?.let { err ->
+                Text(
+                    text = err,
+                    color = CockpitColors.Warn,
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                )
+            }
+
+            // Optional endpoint filter & display offset controls
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Checkbox(
+                    checked = onlyRepeated,
+                    onCheckedChange = onToggleOnlyRepeated,
+                    colors = CheckboxDefaults.colors(
+                        checkedColor = CockpitColors.Accent,
+                        uncheckedColor = CockpitColors.Muted,
+                        checkmarkColor = CockpitColors.Bg,
+                    ),
+                )
+                Text(
+                    text = "Only repeated points (≥2 trips within 30 mm)",
+                    color = CockpitColors.Text,
+                    fontSize = 12.sp,
+                )
+            }
+
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                StatusPill(
+                    text = "Display offset: ${forwardOffsetMm.toInt()} mm",
+                    tone = if (forwardOffsetMm != 0f) PillTone.Warn else PillTone.Neutral,
+                )
+                CockpitActionButton(text = "-10", onClick = { onAdjustOffset(-10f) })
+                CockpitActionButton(text = "0 mm", active = forwardOffsetMm == 0f, onClick = onResetOffset)
+                CockpitActionButton(text = "+10", onClick = { onAdjustOffset(10f) })
+                CockpitActionButton(
+                    text = "Prev",
+                    enabled = visiblePoints.isNotEmpty(),
+                    onClick = { onStepPoint(-1) },
+                )
+                CockpitActionButton(
+                    text = "Next",
+                    enabled = visiblePoints.isNotEmpty(),
+                    onClick = { onStepPoint(1) },
+                )
+            }
+
+            val summaryText = if (allPointsCount > 0) {
+                val tripLabel = if (trips.size == 1) "1 trip" else "${trips.size} trips"
+                val filterNote = if (selectedTripId != null) " · filtered to trip #$selectedTripId" else ""
+                "${visiblePoints.size} of $allPointsCount views · $tripLabel · epoch #${survey?.epoch ?: "--"} (${survey?.window ?: "--"})$filterNote"
+            } else {
+                "No qualifying ranges in this window. A trip needs a steady start on the charger."
+            }
+            Text(
+                text = summaryText,
+                color = CockpitColors.Muted,
+                fontSize = 11.sp,
+                fontFamily = FontFamily.Monospace,
+            )
+
+            // Selected range endpoint inspector
+            if (selectedPoint != null) {
+                val r = selectedPoint.view
+                val ts = if (r.atMs > 0L) timeFmt.format(Date(r.atMs)) else "--"
+                val tripPlural = if (selectedPoint.tripsWithin30Mm == 1) "trip" else "trips"
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = CockpitColors.PanelInner,
+                    border = BorderStroke(1.dp, CockpitColors.HazardPurple),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(3.dp),
+                    ) {
+                        Text(
+                            text = "SELECTED VIEW · Trip #${selectedPoint.tripId} · $ts",
+                            color = CockpitColors.Text,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            fontFamily = FontFamily.Monospace,
+                        )
+                        Text(
+                            text = "Measured ${r.rangeMm} mm · ${selectedPoint.tripsWithin30Mm} $tripPlural within 30 mm (comparison radius, not accuracy)",
+                            color = CockpitColors.Accent,
+                            fontSize = 11.sp,
+                        )
+                        Text(
+                            text = "Endpoint (${"%.2f".format(Locale.US, selectedPoint.endpointXMm / 1000f)}, ${"%.2f".format(Locale.US, selectedPoint.endpointYMm / 1000f)}) m · ${r.samples} samples · spread ${r.spreadMm} mm",
+                            color = CockpitColors.Muted,
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                        )
+                        Text(
+                            text = "Sensor: sigma ${r.sigmaMm} mm · sig ${r.signalRateMcps} mcps · spads ${r.spadCount} · amb ${r.ambient}",
+                            color = CockpitColors.Muted,
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace,
+                        )
+                    }
+                }
+            }
+
+            // Trips & Return Quality Inspection (supports optional c45fa23 trip.status)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "TRIPS & RETURN QUALITY (${trips.size})",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    letterSpacing = 0.8.sp,
+                    color = CockpitColors.Muted,
+                )
+                if (selectedTripId != null) {
+                    CockpitActionButton(
+                        text = "Show All Trips",
+                        onClick = { onSelectTrip(selectedTripId) },
+                    )
+                }
+            }
+
+            if (trips.isEmpty()) {
+                Text(
+                    text = "No retained survey trips in this window.",
+                    color = CockpitColors.Muted,
+                    fontSize = 12.sp,
+                )
+            } else {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    for (trip in trips.reversed()) {
+                        val summary = SurveyLogic.summarizeTrip(trip)
+                        val isSelected = selectedTripId == trip.id
+                        val badgeText = when (summary.state) {
+                            TripReturnState.Measured -> "MEASURED"
+                            TripReturnState.Interrupted -> "INTERRUPTED"
+                            TripReturnState.Pending -> "PENDING"
+                            TripReturnState.Unknown -> "UNKNOWN"
+                        }
+                        val badgeTone = when (summary.state) {
+                            TripReturnState.Measured -> PillTone.Neutral
+                            TripReturnState.Interrupted -> PillTone.Warn
+                            TripReturnState.Pending -> PillTone.Neutral
+                            TripReturnState.Unknown -> PillTone.Neutral
+                        }
+                        Surface(
+                            onClick = { onSelectTrip(trip.id) },
+                            shape = RoundedCornerShape(8.dp),
+                            color = CockpitColors.PanelInner,
+                            border = BorderStroke(
+                                1.dp,
+                                if (isSelected) CockpitColors.Blue else CockpitColors.BorderSubtle,
+                            ),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(3.dp),
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    val depText = summary.departedMs?.let { " · ${timeFmt.format(Date(it))}" } ?: ""
+                                    Text(
+                                        text = "Trip #${summary.tripId} (${summary.viewCount} views)$depText",
+                                        color = CockpitColors.Text,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontFamily = FontFamily.Monospace,
+                                    )
+                                    StatusPill(text = badgeText, tone = badgeTone)
+                                }
+                                Text(
+                                    text = summary.headline,
+                                    color = when (summary.state) {
+                                        TripReturnState.Interrupted -> CockpitColors.Warn
+                                        TripReturnState.Measured -> CockpitColors.Text
+                                        else -> CockpitColors.Muted
+                                    },
+                                    fontSize = 11.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                )
+                                Text(
+                                    text = summary.detail,
+                                    color = CockpitColors.Muted,
+                                    fontSize = 10.sp,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

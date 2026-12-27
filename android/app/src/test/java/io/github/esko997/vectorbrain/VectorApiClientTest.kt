@@ -294,5 +294,46 @@ class VectorApiClientTest {
         val toggleBody = toggleReq.body.readUtf8()
         assertTrue(toggleBody.contains("\"enabled\":true"))
         assertFalse(toggleBody.contains("\"short_survey\""))
+        assertFalse(toggleBody.contains("\"short_require_tag\""))
+
+        // 4. Saving short_require_tag independently omits enabled & reset_failures and preserves server state on partial saves
+        server.enqueue(
+            MockResponse()
+                .setHeader("Content-Type", "application/json")
+                .setBody("""{"ok":true,"schedule":{"enabled":false,"start_hour":23,"end_hour":6,"interval_mins":90,"max_run_mins":8,"silent_night_mode":true,"short_survey":true,"short_require_tag":true},"dock_stats":{"attempts":2,"successes":2}}"""),
+        )
+        val withTag = client.updateSchedule(
+            baseUrl = base,
+            enabled = null,
+            startHour = 23,
+            endHour = 6,
+            intervalMins = 90,
+            maxRunMins = 8,
+            silentNightMode = true,
+            shortSurvey = true,
+            shortRequireTag = true,
+            resetFailures = false,
+        ).getOrThrow()
+        assertTrue(withTag.schedule.isShortRequireTagEnabled)
+        assertFalse(withTag.schedule.enabled)
+        val tagBody = server.takeRequest().body.readUtf8()
+        assertTrue(tagBody.contains("\"short_require_tag\":true"))
+        assertFalse(tagBody.contains("\"enabled\""))
+    }
+
+    @Test
+    fun fetchSurveyPassesWindowAndDecodesTripsAndOptionalStatus() = runBlocking {
+        val base = server.url("").toString().trimEnd('/')
+        server.enqueue(
+            MockResponse()
+                .setHeader("Content-Type", "application/json")
+                .setBody("""{"version":1,"epoch":5,"window":"24h","since_ms":1700000000000,"now_ms":1700000100000,"survey":{"trips":[{"id":7,"views":[{"at_ms":1700000050000,"stamp_ms":2000,"x_mm":150,"y_mm":0,"yaw_rad":0,"range_mm":280,"signal_rate_mcps":10,"spad_count":20,"ambient":2,"sigma_mm":1,"samples":3,"spread_mm":5}],"status":{"departed_ms":1700000040000,"return_check":{"at_ms":1700000090000,"reason":"stall"}}}]}}"""),
+        )
+        val resp = client.fetchSurvey(base, "24h").getOrThrow()
+        assertEquals("/api/survey?window=24h", server.takeRequest().path)
+        assertEquals(5, resp.epoch)
+        assertEquals("24h", resp.window)
+        assertEquals(1, resp.survey.trips.size)
+        assertEquals("stall", resp.survey.trips[0].status?.returnCheck?.reason)
     }
 }

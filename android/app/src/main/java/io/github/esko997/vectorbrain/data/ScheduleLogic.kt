@@ -1,7 +1,20 @@
 package io.github.esko997.vectorbrain.data
 
+import io.github.esko997.vectorbrain.protocol.CapabilitiesResponse
 import io.github.esko997.vectorbrain.protocol.MappingSchedule
+import io.github.esko997.vectorbrain.protocol.StatusResponse
 import java.util.Locale
+
+enum class RechargeTone {
+    Neutral,
+    Ok,
+    Warn,
+}
+
+data class RechargeDisplay(
+    val message: String,
+    val tone: RechargeTone,
+)
 
 object ScheduleLogic {
     /**
@@ -12,11 +25,36 @@ object ScheduleLogic {
         schedule.supportsShortSurvey
 
     /**
+     * Only show the optional `short_require_tag` control when Short survey is checked
+     * and the server supports `short_require_tag` (via capability or schedule field).
+     */
+    fun supportsShortRequireTag(
+        schedule: MappingSchedule,
+        capabilities: CapabilitiesResponse,
+    ): Boolean = capabilities.features.shortRequireTag || schedule.supportsShortRequireTag
+
+    fun shouldShowShortRequireTagOption(
+        schedule: MappingSchedule,
+        capabilities: CapabilitiesResponse,
+        shortSurveyDraft: Boolean,
+    ): Boolean = shortSurveyDraft && supportsShortRequireTag(schedule, capabilities)
+
+    /**
      * Returns the boolean value to send for `short_survey` when saving schedule settings,
      * or `null` (omitted from JSON) for older servers that do not support `short_survey`.
      */
     fun shortSurveyValueToSave(schedule: MappingSchedule, draftChecked: Boolean): Boolean? =
         if (schedule.supportsShortSurvey) draftChecked else null
+
+    /**
+     * Returns the boolean value to send for `short_require_tag` independently of `short_survey`,
+     * or `null` (omitted from JSON) for older servers that do not support `short_require_tag`.
+     */
+    fun shortRequireTagValueToSave(
+        schedule: MappingSchedule,
+        capabilities: CapabilitiesResponse,
+        draftChecked: Boolean,
+    ): Boolean? = if (supportsShortRequireTag(schedule, capabilities)) draftChecked else null
 
     fun nextToggleEnabled(schedule: MappingSchedule): Boolean =
         if (schedule.isPaused) true else !schedule.enabled
@@ -25,7 +63,11 @@ object ScheduleLogic {
         val start = String.format(Locale.US, "%02d", schedule.startHour)
         val end = String.format(Locale.US, "%02d", schedule.endHour)
         val silentTag = if (schedule.silentNightMode) "Silent" else "Audible"
-        val surveyTag = if (schedule.isShortSurveyEnabled) " · Short survey (~44cm)" else ""
+        val surveyTag = when {
+            schedule.isShortSurveyEnabled && schedule.isShortRequireTagEnabled -> " · Short survey (~44cm, tag 0 req)"
+            schedule.isShortSurveyEnabled -> " · Short survey (~44cm)"
+            else -> ""
+        }
         val activeTag = if (activeRunScheduled) " · ACTIVE RUN" else ""
         return "$start:00–$end:00 · every ${schedule.intervalMins}m · max ${schedule.maxRunMins}m · $silentTag$surveyTag · runs: ${schedule.completedRuns}$activeTag"
     }
@@ -33,7 +75,46 @@ object ScheduleLogic {
     fun formatSaveToast(schedule: MappingSchedule): String {
         val start = String.format(Locale.US, "%02d", schedule.startHour)
         val end = String.format(Locale.US, "%02d", schedule.endHour)
-        val surveySuffix = if (schedule.isShortSurveyEnabled) ", short survey" else ""
+        val surveySuffix = when {
+            schedule.isShortSurveyEnabled && schedule.isShortRequireTagEnabled -> ", short survey + tag 0 req"
+            schedule.isShortSurveyEnabled -> ", short survey"
+            else -> ""
+        }
         return "Schedule saved ($start:00–$end:00, every ${schedule.intervalMins}m$surveySuffix)"
+    }
+
+    /**
+     * Formats read-only recharge evidence or waiting reason for an enabled Short survey
+     * while on the charger with no battery warnings, matching cockpit.html & docs/battery-status.md.
+     */
+    fun formatRechargeStatus(status: StatusResponse): RechargeDisplay? {
+        if (!status.robot.connected) return null
+        if (!status.schedule.enabled || !status.schedule.isShortSurveyEnabled) return null
+        if (!status.battery?.warning.isNullOrBlank()) return null
+        if (!status.telemetry.onCharger) return null
+
+        val p = status.chargeProgress
+        var tone = RechargeTone.Neutral
+        var message = when (p?.phase?.lowercase(Locale.US)) {
+            "high" -> "High charge voltage for ${p.highS} s of ${p.highRequiredS} s required before cutoff."
+            "charging" -> "Watching the recharge after this survey."
+            "settling" -> "Charge cutoff observed. Checking stable power for ${p.sinceCutoffS ?: 0} of ${p.settleRequiredS} s."
+            "observed" -> {
+                tone = RechargeTone.Ok
+                "Recharge verified. Evidence expires in ${p.remainingS ?: 0} s. Schedule and safety checks still apply."
+            }
+            else -> if (status.battery?.reading == "full_float") {
+                tone = RechargeTone.Warn
+                "Waiting for measured charge. Dock power alone cannot start a survey."
+            } else {
+                ""
+            }
+        }
+        if (message.isEmpty()) return null
+        if (p?.expiresBeforeInterval == true) {
+            tone = RechargeTone.Warn
+            message += " This evidence expires before the next scheduled interval."
+        }
+        return RechargeDisplay(message = message, tone = tone)
     }
 }

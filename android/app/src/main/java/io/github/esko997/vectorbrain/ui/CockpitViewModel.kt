@@ -10,9 +10,11 @@ import androidx.lifecycle.viewModelScope
 import io.github.esko997.vectorbrain.data.DriveMath
 import io.github.esko997.vectorbrain.data.MapRoutesLogic
 import io.github.esko997.vectorbrain.data.PendingGotoTarget
+import io.github.esko997.vectorbrain.data.ProjectedRangePoint
 import io.github.esko997.vectorbrain.data.RouteDraftState
 import io.github.esko997.vectorbrain.data.ScheduleLogic
 import io.github.esko997.vectorbrain.data.ServerPrefs
+import io.github.esko997.vectorbrain.data.SurveyLogic
 import io.github.esko997.vectorbrain.data.VectorApiClient
 import io.github.esko997.vectorbrain.protocol.ActiveRouteStatus
 import io.github.esko997.vectorbrain.protocol.CapabilitiesResponse
@@ -22,6 +24,7 @@ import io.github.esko997.vectorbrain.protocol.LogEntry
 import io.github.esko997.vectorbrain.protocol.MapSummary
 import io.github.esko997.vectorbrain.protocol.SavedRoute
 import io.github.esko997.vectorbrain.protocol.StatusResponse
+import io.github.esko997.vectorbrain.protocol.SurveyResponse
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -34,6 +37,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.WebSocket
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 data class CockpitUiState(
     val serverUrl: String = "",
@@ -70,6 +74,16 @@ data class CockpitUiState(
     val pendingConfirmStartRoute: SavedRoute? = null,
     val pendingDeleteRoute: SavedRoute? = null,
     val routeMutationInFlight: Boolean = false,
+    // Read-only range survey state (never mixed with routes/navigation)
+    val survey: SurveyResponse? = null,
+    val surveyUnsupported: Boolean = false,
+    val surveyLoading: Boolean = false,
+    val surveyError: String? = null,
+    val showSurveyRanges: Boolean = false,
+    val surveyOnlyRepeated: Boolean = false,
+    val surveyForwardOffsetMm: Float = 0f,
+    val selectedSurveyPointId: String? = null,
+    val selectedSurveyTripId: Long? = null,
 )
 
 class CockpitViewModel(application: Application) : AndroidViewModel(application) {
@@ -87,6 +101,7 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
 
     private var foreground = false
     private var mapRoutesVisible = false
+    private var surveyTabVisible = false
     private var statusJob: Job? = null
     private var camJob: Job? = null
     private var mapJob: Job? = null
@@ -100,6 +115,7 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
     private var capabilitiesLoadedForUrl: String? = null
     private var startSentAtMs: Long = 0L
     private val logsBootstrapped = AtomicBoolean(false)
+    private val surveyRequestToken = AtomicLong(0L)
 
     @Volatile private var curLeft: Float = 0f
     @Volatile private var curRight: Float = 0f
@@ -123,6 +139,13 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
                 pinningLandmarkId = null,
                 pendingConfirmStartRoute = null,
                 pendingDeleteRoute = null,
+                survey = null,
+                surveyUnsupported = false,
+                surveyLoading = false,
+                surveyError = null,
+                showSurveyRanges = false,
+                selectedSurveyPointId = null,
+                selectedSurveyTripId = null,
             )
         }
     }
@@ -138,6 +161,7 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
     fun saveServerUrl(rawUrl: String) {
         val normalized = prefs.setServerUrl(rawUrl)
         logsBootstrapped.set(false)
+        surveyRequestToken.incrementAndGet()
         lastKnownMapRevision = -1L
         lastKnownJournalEpoch = null
         capabilitiesLoadedForUrl = null
@@ -166,6 +190,13 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
                 pinningLandmarkId = null,
                 pendingConfirmStartRoute = null,
                 pendingDeleteRoute = null,
+                survey = null,
+                surveyUnsupported = false,
+                surveyLoading = false,
+                surveyError = null,
+                showSurveyRanges = false,
+                selectedSurveyPointId = null,
+                selectedSurveyTripId = null,
             )
         }
         stopLoops()
@@ -567,6 +598,7 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
         maxRunMins: Int,
         silentNightMode: Boolean,
         shortSurvey: Boolean?,
+        shortRequireTag: Boolean?,
     ) {
         val url = _ui.value.serverUrl.ifBlank { return }
         viewModelScope.launch {
@@ -579,6 +611,7 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
                 maxRunMins = maxRunMins,
                 silentNightMode = silentNightMode,
                 shortSurvey = shortSurvey,
+                shortRequireTag = shortRequireTag,
                 resetFailures = false,
             ).onSuccess { resp ->
                 if (_ui.value.serverUrl != url) return@onSuccess
@@ -648,6 +681,7 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
             api.resetMap(url, scope).onSuccess {
                 if (_ui.value.serverUrl != url) return@onSuccess
                 if (scope == "full") {
+                    surveyRequestToken.incrementAndGet()
                     _ui.update {
                         it.copy(
                             lastGotoTargetMm = null,
@@ -656,6 +690,10 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
                             pinningLandmarkId = null,
                             pendingConfirmStartRoute = null,
                             pendingDeleteRoute = null,
+                            survey = null,
+                            surveyError = null,
+                            selectedSurveyPointId = null,
+                            selectedSurveyTripId = null,
                         )
                     }
                 }
@@ -791,10 +829,88 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
 
     fun setJournalWindow(window: String) {
         if (window !in listOf("24h", "7d", "all")) return
-        _ui.update { it.copy(journalWindow = window) }
+        surveyRequestToken.incrementAndGet()
+        _ui.update {
+            it.copy(
+                journalWindow = window,
+                survey = null,
+                surveyError = null,
+                selectedSurveyPointId = null,
+                selectedSurveyTripId = null,
+            )
+        }
         val url = _ui.value.serverUrl.ifBlank { return }
         if (_ui.value.capabilities.features.mapRoutes && !_ui.value.journalUnsupported) {
             viewModelScope.launch { refreshJournalOnce(url, window) }
+        }
+    }
+
+    fun setSurveyTabVisible(visible: Boolean) {
+        if (surveyTabVisible == visible) return
+        surveyTabVisible = visible
+        if (visible) {
+            refreshSurveyNow()
+        }
+    }
+
+    fun setShowSurveyRanges(show: Boolean) {
+        _ui.update {
+            it.copy(
+                showSurveyRanges = show,
+                selectedSurveyPointId = if (show) it.selectedSurveyPointId else null,
+            )
+        }
+        if (show) {
+            refreshSurveyNow()
+        }
+    }
+
+    fun setSurveyOnlyRepeated(onlyRepeated: Boolean) {
+        _ui.update { it.copy(surveyOnlyRepeated = onlyRepeated) }
+    }
+
+    fun adjustSurveyForwardOffset(deltaMm: Float) {
+        _ui.update { cur ->
+            val next = (cur.surveyForwardOffsetMm + deltaMm)
+                .coerceIn(SurveyLogic.MIN_OFFSET_MM, SurveyLogic.MAX_OFFSET_MM)
+            cur.copy(surveyForwardOffsetMm = next)
+        }
+    }
+
+    fun resetSurveyForwardOffset() {
+        _ui.update { it.copy(surveyForwardOffsetMm = 0f) }
+    }
+
+    fun selectSurveyPoint(pointId: String?) {
+        _ui.update { it.copy(selectedSurveyPointId = pointId) }
+    }
+
+    fun selectSurveyTrip(tripId: Long?) {
+        _ui.update { cur ->
+            val next = if (cur.selectedSurveyTripId == tripId) null else tripId
+            cur.copy(selectedSurveyTripId = next)
+        }
+    }
+
+    fun stepSurveyPoint(delta: Int, points: List<ProjectedRangePoint>) {
+        if (points.isEmpty()) return
+        val curId = _ui.value.selectedSurveyPointId
+        val idx = points.indexOfFirst { it.id == curId }
+        val base = if (idx < 0 && delta < 0) 0 else idx
+        val nextIdx = ((base + delta) % points.size + points.size) % points.size
+        _ui.update { it.copy(selectedSurveyPointId = points[nextIdx].id) }
+    }
+
+    fun refreshSurveyNow() {
+        val cur = _ui.value
+        val url = cur.serverUrl.ifBlank { return }
+        if (!cur.capabilities.features.rangeSurvey || cur.surveyUnsupported) return
+        viewModelScope.launch {
+            if (cur.journal == null && cur.capabilities.features.mapRoutes && !cur.journalUnsupported) {
+                refreshJournalOnce(url, cur.journalWindow)
+            } else {
+                refreshSurveyOnce(url, cur.journalWindow)
+            }
         }
     }
 
@@ -1336,6 +1452,7 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
                     it.copy(
                         capabilities = caps,
                         journalUnsupported = !caps.features.mapRoutes,
+                        surveyUnsupported = !caps.features.rangeSurvey,
                     )
                 }
                 if (caps.features.mapRoutes && mapRoutesVisible && foreground && journalJob?.isActive != true) {
@@ -1364,6 +1481,7 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
                 val nowMs = System.currentTimeMillis()
                 val settledUncertain = resp.active != null ||
                     (!cur.routeMutationInFlight && cur.routeStartUncertain && nowMs - startSentAtMs > 6000L)
+                val surveyStillMatches = SurveyLogic.isSurveyMatchingJournal(cur.survey, resp, window)
                 cur.copy(
                     journal = resp,
                     journalUnsupported = false,
@@ -1375,7 +1493,19 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
                     pendingDeleteRoute = reconciled.pendingDelete,
                     pinningLandmarkId = reconciled.pinningLandmarkId,
                     journalError = reconciled.staleNotice ?: cur.journalError,
+                    survey = if (surveyStillMatches) cur.survey else null,
+                    selectedSurveyPointId = if (surveyStillMatches) cur.selectedSurveyPointId else null,
+                    selectedSurveyTripId = if (surveyStillMatches) cur.selectedSurveyTripId else null,
                 )
+            }
+            val after = _ui.value
+            if (after.serverUrl == url &&
+                after.journalWindow == window &&
+                after.capabilities.features.rangeSurvey &&
+                !after.surveyUnsupported &&
+                (after.showSurveyRanges || surveyTabVisible)
+            ) {
+                refreshSurveyOnce(url, window)
             }
         }.onFailure { err ->
             if (_ui.value.serverUrl != url) return@onFailure
@@ -1396,6 +1526,59 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
                         journalRefreshFailed = true,
                         pendingConfirmStartRoute = null,
                     )
+                }
+            }
+        }
+    }
+
+    private suspend fun refreshSurveyOnce(url: String, window: String) {
+        val token = surveyRequestToken.incrementAndGet()
+        _ui.update { cur ->
+            if (cur.serverUrl != url || cur.journalWindow != window) cur else cur.copy(surveyLoading = true)
+        }
+        api.fetchSurvey(url, window).onSuccess { resp ->
+            _ui.update { cur ->
+                if (token != surveyRequestToken.get() || cur.serverUrl != url || cur.journalWindow != window) {
+                    cur
+                } else if (!SurveyLogic.isSurveyMatchingJournal(resp, cur.journal, window)) {
+                    cur.copy(
+                        survey = null,
+                        surveyLoading = false,
+                        surveyError = "Waiting for matching map and range survey (epoch/window/since mismatch).",
+                        selectedSurveyPointId = null,
+                        selectedSurveyTripId = null,
+                    )
+                } else {
+                    val validTripIds = resp.survey.trips.map { it.id }.toSet()
+                    val keptTrip = cur.selectedSurveyTripId?.takeIf { it in validTripIds }
+                    cur.copy(
+                        survey = resp,
+                        surveyUnsupported = false,
+                        surveyLoading = false,
+                        surveyError = resp.storageError?.trim()?.takeIf { it.isNotEmpty() },
+                        selectedSurveyTripId = keptTrip,
+                    )
+                }
+            }
+        }.onFailure { err ->
+            _ui.update { cur ->
+                if (token != surveyRequestToken.get() || cur.serverUrl != url || cur.journalWindow != window) {
+                    cur
+                } else {
+                    val msg = err.message.orEmpty()
+                    if (msg.contains("HTTP 404") || msg.contains("HTTP 405")) {
+                        cur.copy(
+                            survey = null,
+                            surveyUnsupported = true,
+                            surveyLoading = false,
+                            surveyError = null,
+                        )
+                    } else {
+                        cur.copy(
+                            surveyLoading = false,
+                            surveyError = "Range survey unavailable: ${err.message ?: "request failed"}",
+                        )
+                    }
                 }
             }
         }
