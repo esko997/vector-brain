@@ -709,6 +709,14 @@ impl DockingController {
 
                 if charger_seen {
                     act.stop_motors = true;
+                    // A move to the staging point can outlast a previous
+                    // rail rejection. A newly paired exposure from this
+                    // search starts a fresh stationary verification window.
+                    // Keep the tag-only brake and never extend on a repeat.
+                    if self.rejected_since.is_some() && paired
+                        && fresh_pose_3d.is_some() && vis.frame_ms >= self.stage_since_ms {
+                        self.rejected_since = Some(now_ms);
+                    }
                     self.stage = DockStage::Approaching;
                     self.stage_since_ms = now_ms;
                     self.approach_lost_since_ms = None;

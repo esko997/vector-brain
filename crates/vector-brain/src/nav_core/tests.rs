@@ -1604,3 +1604,56 @@ fn hard_floor_shock_needs_clear_ir_and_two_independent_stationary_packets() {
 }
 
 mod paired;
+
+#[test]
+fn an_axis_rejection_before_staging_cannot_expire_a_new_paired_check() {
+    for case in ["fresh", "old", "unpaired", "times_out"] {
+        let mut c = DockingController {
+            active: true,
+            stage: DockStage::Searching,
+            stage_since_ms: 3000,
+            rejected_since: Some(1100),
+            tagged: true,
+            ..Default::default()
+        };
+        let t = TelemetryFrame::default();
+        let mut m = SpatialMap::default();
+        m.pose.yaw_rad = std::f32::consts::PI;
+        let mut v = image(42, if case == "old" { 2900 } else { 3100 }, 0.);
+        v.charger_pose_3d.as_mut().unwrap().tz_mm = 200.;
+        v.charger_source = "apriltag".into();
+        v.detected_tags.push(crate::state::DetectedTagUi {
+            id: 0, bit_errors: 0, paired: case != "unpaired", exposures: 1, contrast_recovered: false,
+            cx_norm: 0., cy_norm: -0.2, dist_mm: 220., quad: None,
+        });
+        let step = |c: &mut DockingController, m: &mut SpatialMap, ms, view: &VisionOverlay| {
+            c.step(ms, &t, view, true, 0.2, None, m)
+        };
+        let lock = step(&mut c, &mut m, 3200, &v);
+        assert!(lock.stop_motors && lock.motors.is_none());
+        assert_eq!(c.stage, DockStage::Approaching);
+        let blank = VisionOverlay::default();
+        let lost = step(&mut c, &mut m, 3400, &blank);
+        assert!(lost.stop_motors && lost.motors.is_none());
+        if matches!(case, "old" | "unpaired") {
+            assert_eq!(lost.dock_failed_reason, Some("tag_pose_missing"));
+            continue;
+        }
+        assert!(lost.dock_failed_reason.is_none());
+        if case == "times_out" {
+            for ms in [3500, 4000, 4400, 4500] {
+                let a = step(&mut c, &mut m, ms, &blank);
+                assert!(a.stop_motors && a.motors.is_none());
+                assert_eq!(a.dock_failed_reason, (ms > 4400).then_some("tag_pose_missing"));
+            }
+        } else {
+            for seq in [43, 43, 44] {
+                v.frame_ms = 3500 + (seq - 43) * 200;
+                v.frame_seq = seq;
+                let a = step(&mut c, &mut m, v.frame_ms + 25, &v);
+                assert!(a.stop_motors && a.motors.is_none());
+                assert_eq!(c.stage, if seq == 43 { DockStage::Approaching } else { DockStage::Spinning180 });
+            }
+        }
+    }
+}
