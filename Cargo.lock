@@ -1668,6 +1668,7 @@ dependencies = [
 name = "vector-sim"
 version = "0.1.0"
 dependencies = [
+ "jpeg-encoder",
  "serde",
  "serde_json",
  "vector-brain",

@@ -6,6 +6,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+jpeg-encoder = "0.6"
 vector-proto = { path = "../vector-proto" }
 vector-brain = { path = "../vector-brain" }
 serde = { workspace = true }

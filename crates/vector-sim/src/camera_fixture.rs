@@ -1,0 +1,96 @@
+//! Camera side of the loopback body fixture. This process only reads stdin
+//! and writes framed JPEGs to stdout. It has no device or network endpoint.
+use crate::render::{
+    render_camera_with_options, PairedTagRender, SimpleRng, TrayStripeRender, SIM_H, SIM_W,
+};
+use crate::world::World;
+use jpeg_encoder::{ColorType, Encoder};
+use std::io::{self, BufRead, Write};
+use vector_proto::{camera_stamp::CameraStamp, FlashlightMode};
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Sample {
+    x: f32,
+    y: f32,
+    yaw: f32,
+    pitch: f32,
+    omega: f32,
+    frame: u32,
+    acquired_ms: u64,
+    light: FlashlightMode,
+    stripe: bool,
+}
+
+fn snap(world: &World, sample: Sample) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let mut rng = SimpleRng::new(sample.frame as u64 + 1600);
+    let stripe = TrayStripeRender {
+        enabled: true,
+        contrast_scale: if sample.stripe { 1. } else { 0.04 },
+    };
+    let (rgb, _, _) = render_camera_with_options(
+        world,
+        sample.x,
+        sample.y,
+        sample.yaw,
+        sample.pitch,
+        0.1,
+        sample.omega,
+        sample.light,
+        Some(9.),
+        Some(stripe),
+        Some(PairedTagRender::id0_dim_mount()),
+        &mut rng,
+    );
+    let stamp = CameraStamp {
+        frame_id: sample.frame,
+        sensor_timestamp: sample.acquired_ms,
+        acquired_ms: sample.acquired_ms,
+    };
+    let mut out = Vec::new();
+    let mut enc = Encoder::new(&mut out, 62);
+    enc.add_app_segment(15, &stamp.encode())?;
+    enc.encode(&rgb, SIM_W as u16, SIM_H as u16, ColorType::Rgb)?;
+    Ok(out)
+}
+
+pub(super) fn serve() -> Result<(), Box<dyn std::error::Error>> {
+    let world = World::alcove_4leg_table(7.0);
+    let mut out = io::stdout().lock();
+    for line in io::stdin().lock().lines() {
+        let image = snap(&world, serde_json::from_str(&line?)?)?;
+        out.write_all(&(image.len() as u32).to_le_bytes())?;
+        out.write_all(&image)?;
+        out.flush()?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delayed_body_frame_is_a_decodable_tag_with_its_original_timestamp() {
+        let bytes = snap(
+            &World::alcove_4leg_table(7.),
+            Sample {
+                x: 210.,
+                y: 0.,
+                yaw: std::f32::consts::PI,
+                pitch: 0.17,
+                omega: 0.,
+                frame: 13,
+                acquired_ms: 2489,
+                light: FlashlightMode::FullWhite,
+                stripe: false,
+            },
+        )
+        .unwrap();
+        let stamp = CameraStamp::from_jpeg(&bytes).unwrap();
+        assert_eq!((stamp.frame_id, stamp.acquired_ms), (13, 2489));
+        let (rgb, gray) = vector_brain::vision::decode_jpeg_320x240(&bytes).unwrap();
+        let v = vector_brain::vision::analyze_rgb_gray(&rgb, &gray, SIM_W, SIM_H, 0.17, &[]);
+        assert!(v.tags.iter().any(|t| t.id == 0 && t.paired));
+    }
+}

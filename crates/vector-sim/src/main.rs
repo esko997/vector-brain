@@ -2,6 +2,7 @@
 //!
 //! Run: `cargo run --release -p vector-sim -- --svg /tmp/vector-sim-report.svg`
 
+mod camera_fixture;
 mod render;
 mod sim;
 mod train_cnn;
@@ -1679,6 +1680,10 @@ fn format_hardware_diag(r: &TrialResult) -> Option<String> {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.len() == 2 && args[1] == "--camera-stdio" {
+        camera_fixture::serve().expect("camera fixture");
+        return;
+    }
 
     // Optional pure-Rust ChargerCnn trainer: `vector-sim --train-cnn <manifest.json> <out.json>`
     if let Some(pos) = args.iter().position(|a| a == "--train-cnn") {
