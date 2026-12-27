@@ -6,6 +6,7 @@ mod camera_fixture;
 mod field_tray;
 mod render;
 mod sim;
+mod stream;
 mod train_cnn;
 mod world;
 
@@ -1827,7 +1828,9 @@ fn main() {
             .windows(2)
             .any(|w| w[0] == "--suite" && (w[1] == "paired" || w[1] == "paired-alcove"));
 
-    let suite = if args.iter().any(|s| s == "--offset-approach") {
+    let suite = if args.iter().any(|s| s == "--stream-approach") {
+        stream::suite()
+    } else if args.iter().any(|s| s == "--offset-approach") {
         field_tray::offset_suite()
     } else if args.iter().any(|s| s == "--field-approach") {
         field_tray::suite()

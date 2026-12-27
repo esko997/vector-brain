@@ -111,6 +111,9 @@ pub struct HardwareProfile {
     /// Opt-in printed 48 mm `tag36h11` marker above the charger backplate (`--paired-alcove` /
     /// `--suite paired` only). `None` for all prior suites.
     pub paired_tag: Option<PairedTagRender>,
+    /// Render the body JPEG at sensor output size with a separate
+    /// optical elevation and pose-solver pitch.
+    pub camera_stream: Option<crate::stream::Camera>,
 }
 
 /// Opt-in ramp-transition sensor & dynamics profile for `--ramp-alcove` stress tests.
@@ -309,6 +312,7 @@ impl Default for HardwareProfile {
             imu_follows_head_pitch: false,
             ramp_model: None,
             paired_tag: None,
+            camera_stream: None,
         }
     }
 }
@@ -1709,7 +1713,8 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
         // Capture synthetic camera into a latency ring buffer:
         // - Legacy suites: 5 Hz (every 2 ticks); `--direct-alcove` adds periodic gaps & 11.0 luma cap.
         // - Hardware suite: 3-4 Hz with deterministic 300-600ms repeated-frame intervals.
-        let cam_pitch = head_pitch - 0.20;
+        let stream = hw.and_then(|h| h.camera_stream);
+        let cam_pitch = head_pitch - stream.map_or(0.20, |s| s.drop_rad);
         let mut cam_luma = world.ambient_luma;
         let should_capture = if let Some(h) = hw {
             if tick == next_capture_tick {
@@ -1735,8 +1740,13 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
             let paired_render = hw.and_then(|h| h.paired_tag);
             let cam_x = true_x + lens_offset * true_yaw.cos();
             let cam_y = true_y + lens_offset * true_yaw.sin();
-            let (rgb, gray, luma) = if tray_render.is_some() || paired_render.is_some() {
-                render_camera_with_options(
+            let (rgb, gray, luma) = if tray_render.is_some() || paired_render.is_some() || stream.is_some() {
+                let render = if stream.is_some() {
+                    crate::render::render_at::<{crate::stream::WIDTH}, {crate::stream::HEIGHT}>
+                } else {
+                    render_camera_with_options
+                };
+                render(
                     world,
                     cam_x,
                     cam_y,
@@ -1764,7 +1774,8 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
                     &mut rng,
                 )
             };
-            cam_queue.push_back((tick + cfg.camera_delay_ticks as u64, rgb, gray, luma, cam_pitch));
+            let fit_pitch = if stream.is_some() { head_pitch } else { cam_pitch };
+            cam_queue.push_back((tick + cfg.camera_delay_ticks as u64, rgb, gray, luma, fit_pitch));
         }
 
         if cam_queue.front().map_or(false, |f| f.0 <= tick) {
@@ -1780,14 +1791,15 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
                 last_frame_deliver_ms = Some(now_ms);
             }
             cam_luma = luma;
-            let vres = vision::analyze_rgb_gray(
-                &rgb,
-                &gray,
-                SIM_W,
-                SIM_H,
-                frame_pitch,
-                &map.charger_keyframes,
-            );
+            let vres = if stream.is_some() {
+                let jpeg = crate::stream::encode(&rgb);
+                vision::analyze_jpeg(&jpeg, frame_pitch, &map.charger_keyframes)
+                    .expect("synthetic JPEG should decode")
+            } else {
+                vision::analyze_rgb_gray(
+                    &rgb, &gray, SIM_W, SIM_H, frame_pitch, &map.charger_keyframes,
+                )
+            };
             let (eligible, dark_noisy, tag_gated) = charger_detection_eligible(
                 vres.charger_detected,
                 vres.charger_source,

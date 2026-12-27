@@ -198,8 +198,29 @@ pub fn render_camera_with_options(
     paired_tag: Option<PairedTagRender>,
     rng: &mut SimpleRng,
 ) -> (Vec<u8>, Vec<u8>, f32) {
-    let w = SIM_W;
-    let h = SIM_H;
+    render_at::<SIM_W, SIM_H>(
+        world, x_mm, y_mm, yaw_rad, head_pitch_rad, lift_height, omega_rad_s,
+        flashlight, luma_cap, tray_stripe, paired_tag, rng,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_at<const W: usize, const H: usize>(
+    world: &World,
+    x_mm: f32,
+    y_mm: f32,
+    yaw_rad: f32,
+    head_pitch_rad: f32,
+    lift_height: f32,
+    omega_rad_s: f32,
+    flashlight: FlashlightMode,
+    luma_cap: Option<f32>,
+    tray_stripe: Option<TrayStripeRender>,
+    paired_tag: Option<PairedTagRender>,
+    rng: &mut SimpleRng,
+) -> (Vec<u8>, Vec<u8>, f32) {
+    let w = W;
+    let h = H;
     let mut rgb = vec![0u8; w * h * 3];
     let mut gray = vec![0u8; w * h];
 
@@ -224,8 +245,8 @@ pub fn render_camera_with_options(
     // Effective camera brightness gain (models auto-exposure hitting its ceiling in pitch dark)
     let light_scale = (raw_luma / 75.0).clamp(0.18, 1.25);
 
-    // 1. Render 2.5D raycasted walls, furniture legs & hardwood floor across 320 columns
-    let mut col_dists = [4500.0f32; SIM_W];
+    // 1. Render 2.5D raycasted walls, furniture legs & hardwood floor across camera columns
+    let mut col_dists = [4500.0f32; W];
     for col in 0..w {
         let bearing = -((col as f32 + 0.5 - cx) / fx).atan();
         let ray_ang = yaw_rad + bearing;

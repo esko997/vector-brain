@@ -1,0 +1,85 @@
+//! Opt-in camera benchmark. Existing uncompressed renderings stay fixed.
+//! Render at the body output size, compress once, then go through the
+//! production JPEG decoder, sampling and single-exposure fallback paths.
+use crate::{sim::SimConfig, world::World};
+use jpeg_encoder::{ColorType, Encoder};
+
+pub const WIDTH: usize = 400;
+pub const HEIGHT: usize = 300;
+
+#[derive(Debug, Clone, Copy)]
+pub struct Camera {
+    /// Difference between the rendering and fit pitches. This models
+    /// observed image height, not a calibration of the physical head.
+    pub drop_rad: f32,
+}
+
+pub fn encode(rgb: &[u8]) -> Vec<u8> {
+    assert_eq!(rgb.len(), WIDTH * HEIGHT * 3);
+    let mut jpeg = Vec::new();
+    Encoder::new(&mut jpeg, 62)
+        .encode(rgb, WIDTH as u16, HEIGHT as u16, ColorType::Rgb)
+        .expect("valid synthetic sensor frame");
+    jpeg
+}
+
+pub fn suite() -> Vec<(World, SimConfig)> {
+    let base = crate::field_tray::suite();
+    let mut result = Vec::new();
+    // Same starting poses but two distinct sources of image error. One
+    // approximates the observed mount, the second stresses dimmer images
+    // with the opposite sign of print roll and a larger optical offset.
+    for (start, label, drop_rad, roll_deg) in [
+        (2400, "jpeg_mount", 0.067, 1.0_f32),
+        (2500, "jpeg_shadow", 0.105, -1.4_f32),
+    ] {
+        for (i, (world, original)) in base[..20].iter().enumerate() {
+            let mut cfg = original.clone();
+            cfg.seed = start + i as u64;
+            cfg.scenario = "stream_approach".into();
+            cfg.start_x_mm = if i < 10 { 444. } else { 297. };
+            cfg.start_y_mm = [-23., -9., 0., 9., 23.][i / 2 % 5];
+            let h = cfg.hardware.as_mut().unwrap();
+            h.label = label;
+            h.camera_stream = Some(Camera { drop_rad });
+            let tag = h.paired_tag.as_mut().unwrap();
+            tag.offset_y_mm = 6.;
+            tag.recess_mm = 15.;
+            tag.roll_rad = roll_deg.to_radians();
+            if start == 2500 {
+                tag.plaque_illum_scale = 0.27;
+                tag.contrast_scale = 0.70;
+                h.luma_cap = 5.;
+            }
+            result.push((world.clone(), cfg));
+        }
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_round_trip_and_legacy_isolation() {
+        let image = encode(&vec![7; WIDTH * HEIGHT * 3]);
+        let result = vector_brain::vision::analyze_jpeg(&image, 0.17, &[]).unwrap();
+        assert!(result.tags.is_empty() && !result.charger_detected);
+        let s = suite();
+        assert_eq!(s.len(), 40);
+        for i in 0..20 {
+            let (left, right) = (&s[i].1, &s[20 + i].1);
+            assert_eq!(left.start_y_mm, right.start_y_mm);
+            assert_eq!(left.start_yaw_rad, right.start_yaw_rad);
+            assert!(left.hardware.as_ref().unwrap().camera_stream.is_some());
+            assert!(right.hardware.as_ref().unwrap().camera_stream.is_some());
+        }
+        assert!(crate::field_tray::suite().iter().all(|(_, c)| c
+            .hardware
+            .as_ref()
+            .unwrap()
+            .camera_stream
+            .is_none()));
+    }
+}
