@@ -883,3 +883,98 @@ fn retry_search_rejects_outward_rays_after_encoder_slip() {
         }
     }
 }
+
+fn known_ramp(distance: f32, travel: f32, rear: [u16; 2]) -> (DockingController, TelemetryFrame) {
+    let plaque = ChargerPose3D {
+        tz_mm: distance,
+        forward_mm: distance,
+        ..Default::default()
+    };
+    let c = DockingController {
+        active: true,
+        stage: DockStage::BackingOntoDock,
+        turn_aim: TurnAim::from_plaque((0., 0.), 0., plaque, true),
+        last_seen_dist: distance,
+        rev_start_enc: Some([0, 0]),
+        ..Default::default()
+    };
+    let mut t = TelemetryFrame {
+        seq: 9,
+        timestamp_ms: 800,
+        cliffs: [585, 800, rear[0], rear[1]],
+        ..Default::default()
+    };
+    t.encoders[0].pos = -(travel / 0.1269) as i32;
+    t.encoders[1].pos = -t.encoders[0].pos;
+    t.imu.accel_g = [-0.98, 0.23, -0.04];
+    (c, t)
+}
+
+#[test]
+fn a_bump_at_either_lip_needs_two_stationary_packets_after_braking() {
+    let v = VisionOverlay::default();
+    for (distance, travel, rear) in [(188., 96., [257, 110]), (222., 171., [263, 82])] {
+        let (mut c, mut t) = known_ramp(distance, travel, rear);
+        if distance < 200. {
+            t.cliffs[2..].copy_from_slice(&[656, 722]);
+        }
+        for ms in [800, 900, 1000, 1050, 1100] {
+            if ms > 800 {
+                t.cliffs[2..].copy_from_slice(&rear);
+                t.imu.accel_g[1] = -0.03;
+                t.seq += 1;
+                t.timestamp_ms = ms;
+            }
+            let a = step(&mut c, ms, &t, &v);
+            if ms < 1100 {
+                assert!(a.stop_motors && a.motors.is_none());
+                assert_eq!(a.dock_stage, Some("checking_roll"));
+            } else {
+                assert!(a.motors.is_some_and(|(l, r, ..)| l < 0. && r < 0.));
+                assert!(c.rechecked_ramp);
+                assert!(c.rev_max_mm <= distance + 8.);
+            }
+        }
+        t.imu.accel_g[1] = 0.23;
+        let b = step(&mut c, 1200, &t, &v);
+        assert!(b.stop_motors && b.motors.is_none());
+        assert_eq!(c.stage, DockStage::RetryPullout);
+    }
+}
+
+#[test]
+fn ambiguous_ramp_impact_must_never_resume_reverse() {
+    for case in 0..14 {
+        let (mut c, mut t) = known_ramp(222., 171., [263, 100]);
+        let mut v = VisionOverlay::default();
+        let a = step(&mut c, 800, &t, &v);
+        assert!(a.stop_motors && a.motors.is_none());
+        for ms in [1000, 1100, 1200, 1300] {
+            t.seq += 1;
+            t.timestamp_ms = ms;
+            t.imu.accel_g[1] = 0.01;
+            match case {
+                0 => t.imu.accel_g[1] = 0.13,
+                1 => t.imu.gyro_dps[1] = 18.,
+                2 => t.imu.accel_g[0] = 0.,
+                3 => t.cliffs[2] = 422,
+                4 => t.cliff_gray_mask = 4,
+                5 => t.encoders[0].pos -= 8,
+                6 => c.spin_target_yaw = 0.12,
+                7 => v.visual_slip = true,
+                8 => c.turn_aim = None,
+                9 => t.charger_volts = 1.3,
+                10 => t.seq = 10,
+                11 => t.timestamp_ms = 1000,
+                12 => c.last_seen_dist = 305.,
+                _ => t.cliff_mask = 8,
+            }
+            let a = step(&mut c, ms, &t, &v);
+            assert!(a.stop_motors && a.motors.is_none(), "case {case}, {ms}");
+            if c.stage != DockStage::BackingOntoDock {
+                break;
+            }
+        }
+        assert_ne!(c.stage, DockStage::BackingOntoDock);
+    }
+}

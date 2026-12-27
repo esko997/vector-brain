@@ -2,6 +2,9 @@
 //! Shared verbatim between the real `vector-brain` autonomy loop and the headless `vector-sim`
 //! physics simulator so every improvement tested in simulation runs identically on the real robot.
 
+mod roll;
+use roll::RollBrake;
+
 use crate::dock_evidence::{
     pivot_error, rail_aim, tray_pose, ContactDwell, Maneuver, PoseEvidence, StandoffViews,
     TurnAim, LENS_AHEAD_MM, STAGING_BAND_MM, STAGING_LEAD_MM,
@@ -390,7 +393,8 @@ pub struct DockingController {
     next_head_ms: u64,
     last_head_pitch: Option<f32>,
     rev_start_enc: Option<[i32; 2]>,
-    roll_brake: Option<(u64, u32, u64)>,
+    roll_brake: Option<RollBrake>,
+    rechecked_ramp: bool,
     rev_max_mm: f32,
     rev_trim: f32,
     rev_trim_seq: Option<u32>,
@@ -441,6 +445,7 @@ impl Default for DockingController {
             last_head_pitch: None,
             rev_start_enc: None,
             roll_brake: None,
+            rechecked_ramp: false,
             rev_max_mm: 270.0,
             rev_trim: 0.0,
             rev_trim_seq: None,
@@ -1249,6 +1254,7 @@ impl DockingController {
                     self.rev_trim = 0.0;
                     self.rev_trim_seq = None;
                     self.roll_brake = None;
+                    self.rechecked_ramp = false;
                     // Cap blind reverse travel tightly to standoff + 85mm (max 300mm) so a
                     // missed dock entry NEVER backs 20cm past the charger under nearby furniture!
                     self.rev_max_mm = (self.last_seen_dist + 85.0).clamp(215.0, 300.0);
@@ -1336,18 +1342,34 @@ impl DockingController {
                 // before committing to a long pullout. Never defer another limit.
                 let clear_floor = telem.cliffs[2..].iter().all(|&r| r > 300)
                     && telem.cliff_mask == 0 && telem.cliff_gray_mask == 0;
+                // At this standoff both rear sensors first see the ramp
+                // about 100 mm before the observed lens-to-plaque distance.
+                // A second bump is possible as the chassis pitches onto
+                // the level pad. Do not resume on a single dark channel,
+                // an unconfirmed turn, or a wheel dragging against a rail.
+                let ramp = !self.rechecked_ramp && self.turn_aim.is_some()
+                    && (55.0..=225.0).contains(&rev_traveled_mm)
+                    && (24.0..=120.0).contains(&(self.last_seen_dist - rev_traveled_mm))
+                    && rev_yaw_deflect.abs() < 0.08
+                    && telem.cliff_mask == 0 && telem.cliff_gray_mask == 0
+                    && telem.cliffs[..2].iter().all(|&v| v > 300)
+                    && telem.cliffs[2..].iter().all(|&v| (80..=300).contains(&v))
+                    && self.rev_start_enc.is_some_and(|origin| {
+                        let dl = origin[0].abs_diff(cur_enc[0]);
+                        let dr = origin[1].abs_diff(cur_enc[1]);
+                        dl.abs_diff(dr) as f32 * 0.1269 < 14.0
+                    });
                 let can_settle = !timed_out && self.partial_since.is_none()
-                    && clear_floor && roll < 0.32 && rev_yaw_deflect.abs() < 0.14
+                    && (ramp || (clear_floor && !self.roll_brake.is_some_and(|b| b.ramp)))
+                    && roll < 0.32 && rev_yaw_deflect.abs() < 0.14
                     && !left_stalled && !right_stalled && !vis.visual_slip
                     && telem.safety_trip == SafetyTrip::None;
                 let mut unresolved_roll = false;
                 if self.roll_brake.is_some() || (can_settle && rail_climb_roll) {
-                    let (start, seq, body) = *self.roll_brake.get_or_insert((
-                        now_ms, telem.seq, telem.timestamp_ms,
-                    ));
-                    let elapsed = now_ms.saturating_sub(start);
-                    let settled = elapsed >= 200 && telem.seq != seq
-                        && telem.timestamp_ms.saturating_sub(body) >= 150;
+                    let brake = self.roll_brake.get_or_insert_with(|| RollBrake::new(now_ms, telem));
+                    brake.ramp |= ramp;
+                    let elapsed = now_ms.saturating_sub(brake.start_ms);
+                    let settled = can_settle && brake.settled(now_ms, telem);
                     if can_settle && !settled && elapsed < 450 {
                         act.stop_motors = true;
                         act.dock_stage = Some("checking_roll");
@@ -1363,10 +1385,16 @@ impl DockingController {
                         return failed_stop("roll_sample_timeout");
                     }
                     self.roll_brake = None;
-                    unresolved_roll = !settled || !can_settle || roll >= 0.12;
+                    unresolved_roll = !settled || roll >= 0.12;
                     if !unresolved_roll {
                         act.dock_stage = Some(self.stage.as_str());
-                        act.log = Some(("dock", "Level at rest, continuing reverse".into()));
+                        if ramp {
+                            self.rechecked_ramp = true;
+                            self.rev_max_mm = self.rev_max_mm.min(self.last_seen_dist + 8.0);
+                            act.log = Some(("dock", "Level at rest on ramp, continuing reverse".into()));
+                        } else {
+                            act.log = Some(("dock", "Level at rest, continuing reverse".into()));
+                        }
                     }
                 }
                 if rail_snag || timed_out || unresolved_roll {
@@ -1425,6 +1453,8 @@ impl DockingController {
                             "twisted on ramp"
                         } else if rail_climb_roll || rev_yaw_deflect.abs() > 0.26 {
                             "climbed side rail"
+                        } else if unresolved_roll {
+                            "could not confirm level chassis"
                         } else if rail_snag {
                             "snagged rail"
                         } else {
