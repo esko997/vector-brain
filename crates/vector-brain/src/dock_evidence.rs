@@ -207,21 +207,11 @@ impl StandoffViews {
         p: ChargerPose3D,
         motion: Maneuver,
     ) -> Option<ChargerPose3D> {
-        self.accept_with_pitch(v, p, motion, None)
-    }
-
-    pub(crate) fn accept_with_pitch(
-        &mut self,
-        v: &VisionOverlay,
-        p: ChargerPose3D,
-        motion: Maneuver,
-        pitch: Option<f32>,
-    ) -> Option<ChargerPose3D> {
         let previous = self.0;
         if previous.is_some_and(|seen| v.frame_seq <= seen.id || v.frame_ms <= seen.time) {
             return None;
         }
-        let edge_yaw = pitch
+        let edge_yaw = v.frame_pitch_rad
             .filter(|_| motion == Maneuver::PairedTurn)
             .and_then(|pitch| edges::estimate(v, p, pitch));
         self.0 = Some(Observation {

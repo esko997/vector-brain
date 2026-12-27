@@ -1124,9 +1124,7 @@ impl DockingController {
                     } else {
                         Maneuver::PlaqueTurn
                     };
-                    let Some(pair) = self.standoff.accept_with_pitch(
-                        vis, p, motion, Some(head_pitch_rad),
-                    ) else {
+                    let Some(pair) = self.standoff.accept(vis, p, motion) else {
                         act.stop_motors = true;
                         act.dock_stage = Some("confirming_standoff");
                         return act;

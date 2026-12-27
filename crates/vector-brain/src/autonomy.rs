@@ -93,7 +93,7 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
     let mut last_telem_at = Instant::now();
     let mut telem_stale = false;
     let mut head_pitch_filt: Option<f32> = None;
-    let mut vision_task: Option<(tokio::task::JoinHandle<Option<vision::VisionResult>>, Instant)> = None;
+    let mut vision_task: Option<(tokio::task::JoinHandle<Option<vision::VisionResult>>, Instant, f32)> = None;
     let mut vision_frame_at = Instant::now() - Duration::from_secs(60);
     let mut vision_stale_marked = true;
     // Stationary multi-frame burst stacker ("Night Sight") for dark-room SNR boost
@@ -203,8 +203,8 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
         //    - Tag-free VisualFingerprint extraction + relocalization
         //    - Wide-FOV 16-column floor-obstacle boundary scan -> soft occupancy projection
         //    - Charger detection (optional Tag 0 -> native chevron -> saved visual charger memory)
-        if vision_task.as_ref().map_or(false, |(h, _)| h.is_finished()) {
-            if let Some((handle, frame_at)) = vision_task.take() {
+        if vision_task.as_ref().map_or(false, |(h, _, _)| h.is_finished()) {
+            if let Some((handle, frame_at, image_pitch)) = vision_task.take() {
                 if let Ok(Some(vres)) = handle.await {
                     let ts = now_ms();
                     let mut reloc_kf = None;
@@ -323,6 +323,7 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
 
                     let mut vis = state.vision.write().await;
                     vis.frame_seq = last_jpeg_seq;
+                    vis.frame_pitch_rad = Some(image_pitch);
                     vis.frame_ms = ts.saturating_sub(frame_at.elapsed().as_millis() as u64);
                     vis.charger_detected = confirmed_charger;
                     vis.charger_glimpse = eligible;
@@ -392,7 +393,7 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                         stationary,
                     )
                 });
-                vision_task = Some((handle, captured));
+                vision_task = Some((handle, captured, head_pitch_rad));
             }
         }
         // A charger detection is only as fresh as the frame it came from

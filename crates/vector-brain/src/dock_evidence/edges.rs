@@ -135,6 +135,7 @@ mod tests {
             VisionOverlay {
                 frame_seq: 7,
                 frame_ms: 1200,
+                frame_pitch_rad: Some(pitch),
                 detected_tags: vec![tag],
                 charger_source: "apriltag".to_owned(),
                 charger_pose_3d: Some(pose),
@@ -210,13 +211,11 @@ mod tests {
             let (mut v, p) = view(0.04, 0.1);
             let mut history = StandoffViews::default();
             for _ in 0..2 {
-                assert!(history
-                    .accept_with_pitch(&v, p, motion, Some(0.1))
-                    .is_none());
+                assert!(history.accept(&v, p, motion).is_none());
             }
             v.frame_seq += 1;
             v.frame_ms += 200;
-            let fixed = history.accept_with_pitch(&v, p, motion, Some(0.1)).unwrap();
+            let fixed = history.accept(&v, p, motion).unwrap();
             let target = if motion == Maneuver::PairedTurn {
                 0.04
             } else {
@@ -225,9 +224,7 @@ mod tests {
             assert!((fixed.normal_yaw_rad - target).abs() < 1e-5);
             v.frame_seq += 1;
             v.frame_ms += 900;
-            assert!(history
-                .accept_with_pitch(&v, p, motion, Some(0.1))
-                .is_none());
+            assert!(history.accept(&v, p, motion).is_none());
         }
     }
 }

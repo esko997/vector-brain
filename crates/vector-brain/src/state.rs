@@ -168,6 +168,10 @@ pub struct VisionOverlay {
     // Correlate the overlay with the camera frame, including reused frames.
     #[serde(default)]
     pub frame_seq: u64,
+    /// Pitch used for this image's pose fit. A new body sample can arrive
+    /// while the image is decoding or being reused by the controller.
+    #[serde(default)]
+    pub frame_pitch_rad: Option<f32>,
     #[serde(default)]
     pub tray: Option<crate::tray_stripe::StripeEstimate>,
     #[serde(default)]

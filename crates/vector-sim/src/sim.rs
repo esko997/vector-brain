@@ -1755,6 +1755,7 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
             let (delivery, rgb, gray, luma, frame_pitch) = cam_queue.pop_front().unwrap();
             vis.frame_seq += 1;
             vis.frame_ms = (delivery - cfg.camera_delay_ticks as u64) * 100;
+            vis.frame_pitch_rad = Some(frame_pitch);
             if let Some(d) = hw_diag.as_mut() {
                 d.frames_delivered += 1;
                 if let Some(prev_ms) = last_frame_deliver_ms {
