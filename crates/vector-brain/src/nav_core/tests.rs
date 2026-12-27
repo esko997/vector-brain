@@ -719,7 +719,7 @@ fn independent_stripe_corrects_subpixel_pose_only_for_matching_geometry() {
     v.frame_ms = 355;
     let b = c.step(355, &t, &v, true, 0.2, None, &mut m);
     assert!(b.stop_motors && c.stage == DockStage::AlignCenterline);
-    assert!(c.tray_alignment && c.align_goal_xy.1 < m.pose.y_mm);
+    assert!(c.staging_source == StagingSource::Tray && c.align_goal_xy.1 < m.pose.y_mm);
     v.tray.as_mut().unwrap().normal_yaw_rad = 0.21;
     assert!(tray_pose(&v).is_none());
 }
@@ -1254,6 +1254,64 @@ fn distinct_second_lip_after_lower_ramp_check_requires_new_level_readings() {
 }
 
 #[test]
+fn a_measured_plate_gets_a_tighter_target_than_the_saved_axis() {
+    for (yaw_error, source) in [(0., StagingSource::Plate), (0.31, StagingSource::Axis)] {
+        let mut m = SpatialMap::default();
+        m.pose.yaw_rad = std::f32::consts::PI + yaw_error;
+        let mut c = DockingController {
+            active: true,
+            stage: DockStage::Approaching,
+            ..Default::default()
+        };
+        let t = TelemetryFrame::default();
+        for seq in [1, 2] {
+            let mut v = image(seq, 200 * seq, 46.);
+            let p = v.charger_pose_3d.as_mut().unwrap();
+            p.tz_mm = 200.;
+            p.normal_yaw_rad = 0.23;
+            c.step(200 * seq, &t, &v, true, 0.2, None, &mut m);
+            if c.stage == DockStage::AlignCenterline {
+                break;
+            }
+        }
+        assert_eq!(c.stage, DockStage::AlignCenterline);
+        assert_eq!(c.staging_source, source);
+        c.align_goal_xy = (20., 0.);
+        let a = step(&mut c, 500, &t, &VisionOverlay::default());
+        let coarse = source == StagingSource::Axis;
+        assert_eq!(a.stop_motors, coarse);
+        assert_eq!(c.align_turning_to_charger, coarse);
+        assert_eq!(a.motors.is_some(), !coarse);
+        if !coarse {
+            c.align_goal_xy = (12., 0.);
+            let b = step(&mut c, 600, &t, &VisionOverlay::default());
+            assert!(b.stop_motors && b.motors.is_none() && c.align_turning_to_charger);
+        }
+    }
+}
+
+#[test]
+fn interrupting_a_slide_brakes_before_searching() {
+    for (ms, slipped) in [(7501, false), (200, true)] {
+        let mut c = DockingController {
+            active: true,
+            stage: DockStage::AlignCenterline,
+            staging_source: StagingSource::Plate,
+            align_goal_xy: (50., 0.),
+            ..Default::default()
+        };
+        let v = VisionOverlay {
+            visual_slip: slipped,
+            ..Default::default()
+        };
+        let a = step(&mut c, ms, &TelemetryFrame::default(), &v);
+        assert!(a.stop_motors && a.motors.is_none());
+        assert_eq!(c.stage, DockStage::Searching);
+        assert!(!c.tray_staged);
+    }
+}
+
+#[test]
 fn completed_tray_alignment_is_not_undone_by_a_drifted_axis_on_reacquisition() {
     for (measured, slipped) in [(true, false), (true, true), (false, false)] {
         let mut m = SpatialMap::default();
@@ -1261,7 +1319,7 @@ fn completed_tray_alignment_is_not_undone_by_a_drifted_axis_on_reacquisition() {
         let mut c = DockingController {
             active: true,
             stage: DockStage::AlignCenterline,
-            tray_alignment: measured,
+            staging_source: if measured { StagingSource::Tray } else { StagingSource::Axis },
             align_turning_to_charger: true,
             align_charger_xy: (-260., 64.),
             align_maneuvers: 1,

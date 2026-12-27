@@ -448,6 +448,24 @@ impl HomingController {
     }
 }
 
+/// The saved dock axis only gives a coarse estimate. Once two images
+/// establish a physical target we can steer closer before re-acquiring it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StagingSource {
+    Axis,
+    Plate,
+    Tray,
+}
+
+impl StagingSource {
+    fn tolerance_mm(self) -> f32 {
+        match self {
+            Self::Axis => 34.,
+            Self::Plate | Self::Tray => 13.,
+        }
+    }
+}
+
 /// Deterministic 7-stage precision Visual Docking state machine with 4-corner 3D centerline intercept.
 #[derive(Debug, Clone)]
 pub struct DockingController {
@@ -498,7 +516,7 @@ pub struct DockingController {
     align_goal_xy: (f32, f32),
     align_charger_xy: (f32, f32),
     align_turning_to_charger: bool,
-    tray_alignment: bool,
+    staging_source: StagingSource,
     tray_staged: bool,
     align_maneuvers: u8,
     search_relocates: u8,
@@ -560,7 +578,7 @@ impl Default for DockingController {
             align_goal_xy: (0.0, 0.0),
             align_charger_xy: (0.0, 0.0),
             align_turning_to_charger: false,
-            tray_alignment: false,
+            staging_source: StagingSource::Axis,
             tray_staged: false,
             align_maneuvers: 0,
             search_relocates: 0,
@@ -1108,7 +1126,7 @@ impl DockingController {
                             pair.tx_mm + stand * sn + STAGING_LEAD_MM * cn,
                         );
                         self.align_turning_to_charger=false;
-                        self.tray_alignment=true;
+                        self.staging_source = StagingSource::Tray;
                         self.align_maneuvers+=1;
                         self.stage=DockStage::AlignCenterline;
                         self.stage_since_ms=now_ms;
@@ -1120,7 +1138,6 @@ impl DockingController {
                         return act;
                     }
                 }
-                self.tray_alignment=false;
                 if self.align_maneuvers < 3 && est_dist < 420.0 && cx.abs() <= 0.24
                     && !viable_close_pose && stripe.is_none() {
                     // After a measured tray intercept, the dead-reckoned dock
@@ -1132,6 +1149,7 @@ impl DockingController {
                         && ray_axis_err.abs() <= 0.78
                     {
                         // Position-drift-immune centerline intercept using live visual distance + BMI160 yaw!
+                        self.staging_source = StagingSource::Axis;
                         let d = est_dist.clamp(120.0, 320.0);
                         let chg_x = pose.x_mm + d * ray_yaw.cos();
                         let chg_y = pose.y_mm + d * ray_yaw.sin();
@@ -1161,6 +1179,7 @@ impl DockingController {
                                 && p.lateral_mm.abs() > 38.0
                                 && p.reproj_err_px <= 1.35
                         }) {
+                            self.staging_source = StagingSource::Plate;
                             let (fwd_mm, right_mm) = p3.stage_point_robot_frame(210.0);
                             let c = pose.yaw_rad.cos();
                             let s = pose.yaw_rad.sin();
@@ -1340,6 +1359,7 @@ impl DockingController {
                 let blocked_fwd = !self.align_turning_to_charger
                     && telem.prox.filtered_range_mm().map_or(false, |d| d < 95);
                 if elapsed > 7500 || vis.visual_slip || blocked_fwd {
+                    act.stop_motors = true;
                     // Abort centerline slide safely and re-acquire charger
                     self.stage = DockStage::Searching;
                     self.stage_since_ms = now_ms;
@@ -1360,7 +1380,7 @@ impl DockingController {
                     let dx = self.align_goal_xy.0 - pose.x_mm;
                     let dy = self.align_goal_xy.1 - pose.y_mm;
                     let dist = dx.hypot(dy);
-                    if dist < (if self.tray_alignment { 13.0 } else { 34.0 }) {
+                    if dist < self.staging_source.tolerance_mm() {
                         self.align_turning_to_charger = true;
                         act.stop_motors = true;
                     } else {
@@ -1368,7 +1388,7 @@ impl DockingController {
                         let err = normalize_angle(des_yaw - pose.yaw_rad);
                         // If staging point is mostly behind us (< 180mm back), reverse cleanly!
                         let rev_err = normalize_angle(des_yaw + std::f32::consts::PI - pose.yaw_rad);
-                        if self.tray_alignment && dist < 155. && rev_err.abs() < 1.25
+                        if self.staging_source == StagingSource::Tray && dist < 155. && rev_err.abs() < 1.25
                             && rev_err.abs() > 0.22 {
                             let spd = 0.46 * rev_err.signum();
                             act.motors = Some((-spd, spd, 0.0, 0.0, 110));
@@ -1379,7 +1399,7 @@ impl DockingController {
                                 return failed_stop("staging_blocked");
                             }
                             let corr = (rev_err * 0.45).clamp(-0.10, 0.10);
-                            let base = if self.tray_alignment { 0.47 } else { 0.42 };
+                            let base = if self.staging_source == StagingSource::Tray { 0.47 } else { 0.42 };
                             let spd = (base * batt_boost).min(0.54);
                             act.motors = Some((
                                 (-spd - corr).clamp(-0.60, -0.32),
@@ -1410,7 +1430,7 @@ impl DockingController {
                         .atan2(self.align_charger_xy.0 - pose.x_mm);
                     let err = normalize_angle(des_yaw - pose.yaw_rad);
                     if err.abs() < 0.16 {
-                        self.tray_staged |= self.tray_alignment;
+                        self.tray_staged |= self.staging_source == StagingSource::Tray;
                         act.stop_motors = true;
                         self.stage = DockStage::Searching;
                         self.stage_since_ms = now_ms;
