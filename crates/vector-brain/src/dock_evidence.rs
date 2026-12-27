@@ -49,9 +49,18 @@ impl ContactDwell {
             }
         }
         self.last = Some((now, t.timestamp_ms, t.seq));
-        let (start, source_start) = *self.first.get_or_insert((now, t.timestamp_ms));
-        now.saturating_sub(start) >= DWELL_MS
-            && t.timestamp_ms.saturating_sub(source_start) >= DWELL_MS
+        self.first.get_or_insert((now, t.timestamp_ms));
+        self.verified_at(now)
+    }
+
+    /// Query the current witness without minting an extra sample.
+    pub(crate) fn verified_at(&self, now: u64) -> bool {
+        let (Some((start, source_start)), Some((host, body, _))) = (self.first, self.last) else {
+            return false;
+        };
+        now.checked_sub(host).is_some_and(|age| age <= MAX_PACKET_GAP_MS)
+            && now.saturating_sub(start) >= DWELL_MS
+            && body.saturating_sub(source_start) >= DWELL_MS
     }
 }
 

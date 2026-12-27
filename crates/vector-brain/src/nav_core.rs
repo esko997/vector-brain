@@ -75,7 +75,7 @@ pub struct NavAction {
     pub arrived: bool,
 }
 
-fn failed_stop(reason: &'static str) -> NavAction {
+pub(crate) fn failed_stop(reason: &'static str) -> NavAction {
     NavAction {
         stop_motors: true,
         next_mode: Some(AutonomyMode::Idle),

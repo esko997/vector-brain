@@ -536,6 +536,7 @@ async fn handle_body_socket(socket: WebSocket, state: Arc<BrainState>) {
         });
         state.robot.write().await.connected = true;
     }
+    state.schedule.write().await.clear_station();
     state.reset_route_link().await;
     state.map.write().await.reset_odometry_baseline();
     state.log("body", "Vector body WebSocket connected!").await;
@@ -644,6 +645,7 @@ async fn handle_body_socket(socket: WebSocket, state: Arc<BrainState>) {
         }
     };
     if was_current {
+        state.schedule.write().await.clear_station();
         state.reset_route_link().await;
         state.log("body", "Vector body disconnected").await;
     } else {
@@ -689,6 +691,15 @@ async fn handle_body_event(state: &Arc<BrainState>, ev: BodyEvent) {
                 .await;
         }
         BodyEvent::Telemetry(t) => {
+            let received = std::time::Instant::now();
+            let mode = *state.mode.read().await;
+            let loss = state.schedule.write().await.observe_station(
+                received, now_ms(), state.journal.stop_count.load(Ordering::SeqCst), mode, &t,
+            );
+            if let Some(reason) = loss {
+                state.log("schedule", format!("Recharge observation ended ({reason})")).await;
+                state.journal.event("recharge_interrupted", reason).await;
+            }
             if t.button_pressed {
                 state.route_button(false).await;
             }

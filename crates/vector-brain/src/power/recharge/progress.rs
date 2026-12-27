@@ -31,7 +31,14 @@ pub(crate) struct Progress {
 }
 
 impl Recharge {
+    #[cfg(test)]
     pub(crate) fn progress(&self, schedule: &MappingSchedule) -> Option<Progress> {
+        self.progress_at(schedule, self.last?.0)
+    }
+
+    /// Only the schedule interval and the API use wall time. Charge
+    /// durations use the monotonic host clock and the body clock.
+    pub(crate) fn progress_at(&self, schedule: &MappingSchedule, epoch: u64) -> Option<Progress> {
         let (now, ts, _) = self.last?;
         let end = self.cutoff.unwrap_or((now, ts));
         let high_ms = self
@@ -60,8 +67,8 @@ impl Recharge {
             settle_required_s: SETTLE_MS / 1000,
             remaining_s: remaining.map(|ms| ms / 1000),
             expires_before_interval: remaining
-                .is_some_and(|ms| schedule.last_run_ms > 0 && next > now.saturating_add(ms)),
-            sampled_at: (now, ts),
+                .is_some_and(|ms| schedule.last_run_ms > 0 && next > epoch.saturating_add(ms)),
+            sampled_at: (epoch, ts),
             ticket: self.ticket,
             revision: self.schedule_revision,
         })

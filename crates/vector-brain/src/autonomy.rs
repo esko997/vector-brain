@@ -78,7 +78,6 @@ async fn stop_with_report(state: &Arc<BrainState>, kind: &str, msg: String, capt
 /// tag-free visual place recognition, hazard mapping, visual docking, VLM curiosity,
 /// and SIDE2 attention loop @ 10 Hz.
 pub async fn run_autonomy_loop(state: Arc<BrainState>) {
-    let mut stable_power = crate::dock_evidence::ContactDwell::default();
     let mut last_dock_fix: Option<Instant> = None;
     let mut last_jpeg_seq = 0u64;
     let mut last_vlm = Instant::now() - Duration::from_secs(60);
@@ -150,7 +149,6 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
     let mut scheduled_silent = false;
     let mut short_revision = None;
     let mut short_require_tag = false;
-    let mut recharge = None;
 
     let mut tick = tokio::time::interval(Duration::from_millis(100));
 
@@ -159,7 +157,6 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
 
         let connected = state.robot.read().await.connected;
         if !connected {
-            recharge = None;
             last_dock_fix = None;
             last_stack_enc = None;
             last_telem_at = Instant::now();
@@ -179,7 +176,7 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
             }
         }
         if last_telem_at.elapsed() > TELEMETRY_STALE {
-            recharge = None;
+            state.schedule.write().await.clear_station();
             last_dock_fix = None;
             last_stack_enc = None;
             state.stop_active_route("Stale telemetry").await;
@@ -529,9 +526,6 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
         }
         // A low battery warning can still allow a controlled return. A
         // shutdown or thermal fault must interrupt any autonomous drive.
-        if mode != AutonomyMode::Charging || telem.safety_trip != SafetyTrip::None {
-            recharge = None;
-        }
         if crate::power::motion_inhibited(&telem) {
             if matches!(mode, AutonomyMode::CuriousRoam | AutonomyMode::Scan360
                 | AutonomyMode::FollowingRoute | AutonomyMode::Navigating | AutonomyMode::ReturningHome | AutonomyMode::VisualDocking) {
@@ -553,8 +547,7 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                     scheduled_silent,
                 ).await;
             }
-            recharge = None;
-            stable_power = crate::dock_evidence::ContactDwell::default();
+            state.schedule.write().await.clear_station();
             continue;
         }
 
@@ -566,7 +559,7 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
         let syscon_low = crate::power::low_warning(&telem);
         let low_batt = !telem.on_charger && (syscon_low
             || (telem.battery_volts > 2.5 && telem.battery_volts <= effective_low_batt_v));
-        let power_verified = stable_power.update(now_ms(), &telem);
+        let power_verified = state.schedule.read().await.sustained_contact(Instant::now());
         if power_verified {
             last_dock_fix = Some(Instant::now());
             home_fail_count = 0;
@@ -604,28 +597,26 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                 .to_string()
                 .parse::<u8>()
                 .unwrap_or(12);
-            let now_epoch = now_ms();
             let launch = {
                 // Serialize the decision and mode transition with manual stop.
                 // A completed schedule write must never restart a canceled exit.
                 let guard = state.journal.mission.lock().await;
                 let mut sched = state.schedule.write().await;
-                let measured = crate::power::recharge::Recharge::measured(
-                    &mut recharge, &sched, mission_ticket, now_epoch, &telem,
-                );
-                sched.last_charge = recharge.as_ref().and_then(|watch| watch.progress(&sched));
-                let voltage = crate::power::schedule_voltage(&telem).or(measured);
+                let current_mode = *state.mode.read().await;
+                let now_epoch = now_ms();
+                let voltage = sched.launch_voltage(Instant::now(), mission_ticket, mode, &telem);
                 if guard.is_none()
-                    && *state.mode.read().await == mode
+                    && current_mode == mode
                     && state.journal.stop_count.load(std::sync::atomic::Ordering::SeqCst) == mission_ticket
-                    && voltage.is_some_and(|v| {
+                    && voltage.is_some_and(|(v, _)| {
                         sched.due_to_launch(now_epoch, local_hour, power_verified, v)
                     }) {
                     sched.last_run_ms = now_epoch;
-                    sched.last_charge = None;
+                    sched.cancel_recharge();
                     let timing = (sched.max_run_mins, sched.silent_night_mode,
                         sched.short_survey.then_some(sched.revision),
-                        sched.short_survey && sched.short_require_tag);
+                        sched.short_survey && sched.short_require_tag,
+                        voltage.is_some_and(|(_, measured)| measured));
                     drop(sched);
                     state.journal.stop_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     state.dock_stats.write().await.active_run_scheduled = true;
@@ -635,10 +626,8 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                     None
                 }
             };
-            if let Some((max_mins, silent, revision, marked)) = launch {
+            if let Some((max_mins, silent, revision, marked, recharged)) = launch {
                 let short = revision.is_some();
-                let recharged = crate::power::schedule_voltage(&telem).is_none();
-                recharge = None;
                 // Capture the starting packet here. A contact dropout between
                 // selecting the run and the next tick must never skip rollout.
                 exploring = true;
@@ -1395,9 +1384,13 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                     if *state.mode.read().await == AutonomyMode::Charging {
                         // The dock transition takes one ticket. Any extra mode
                         // change, even a rapid stop and restore, voids the watch.
-                        recharge = Some(crate::power::recharge::Recharge::arm(
-                            revision, mission_ticket.wrapping_add(1),
-                        ));
+                        let mut sched = state.schedule.write().await;
+                        let ticket = mission_ticket.wrapping_add(1);
+                        if state.journal.stop_count.load(std::sync::atomic::Ordering::SeqCst) == ticket
+                            && sched.sustained_contact(Instant::now())
+                        {
+                            sched.arm_recharge(revision, ticket);
+                        }
                     }
                 }
             }
@@ -1408,7 +1401,7 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
 async fn apply_nav_action(
     state: &Arc<BrainState>,
     source: AutonomyMode,
-    act: NavAction,
+    mut act: NavAction,
     home_fail_count: &mut u8,
     home_backoff_until: &mut Instant,
     scheduled_run_deadline: &mut Option<Instant>,
@@ -1421,6 +1414,13 @@ async fn apply_nav_action(
         let _guard = state.journal.mission.lock().await;
         if *state.mode.read().await != source {
             return;
+        }
+        // A short dropout can be invisible to the navigation tick. Require
+        // the independent per-packet witness before recording a return.
+        if act.docked_success_ms.is_some()
+            && !state.schedule.read().await.sustained_contact(Instant::now())
+        {
+            act = crate::nav_core::failed_stop("contact_interrupted");
         }
         if act.dock_snag {
             state.journal.event("rail_contact", "Reverse interrupted by a possible ramp snag").await;

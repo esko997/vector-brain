@@ -15,7 +15,7 @@ const HIGH_MS: u64 = 285_000;
 const SETTLE_MS: u64 = 30_000;
 const EXPIRY_MS: u64 = 30 * 60_000;
 
-#[derive(Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct Recharge {
     schedule_revision: u64,
     ticket: u64,
@@ -25,6 +25,7 @@ pub(crate) struct Recharge {
     cutoff: Option<(u64, u64)>,
 }
 
+#[derive(Debug, Clone)]
 struct High {
     start: (u64, u64),
     min: f32,
@@ -42,6 +43,28 @@ impl Recharge {
         }
     }
 
+    pub(super) fn belongs_to(&self, revision: u64, ticket: u64) -> bool {
+        self.schedule_revision == revision && self.ticket == ticket
+    }
+
+    pub(super) fn interruption_reason(&self, now: u64, t: &TelemetryFrame) -> &'static str {
+        if self.wheels.is_some_and(|p| p != [t.encoders[0].pos, t.encoders[1].pos]) {
+            "wheels moved"
+        } else if self.last.is_some_and(|(host, body, seq)| {
+            now < host || now - host > 350 || t.timestamp_ms < body
+                || t.timestamp_ms - body > 350 || t.seq.wrapping_sub(seq) > i32::MAX as u32
+                || (t.timestamp_ms == body) != (t.seq == seq)
+        }) {
+            "telemetry gap or clock discontinuity"
+        } else if self.cutoff.is_some_and(|(host, body)| {
+            now.saturating_sub(host) > EXPIRY_MS || t.timestamp_ms.saturating_sub(body) > EXPIRY_MS
+        }) {
+            "recharge evidence expired"
+        } else {
+            "incomplete charge history or unexpected battery reading"
+        }
+    }
+
     pub fn measured(
         watch: &mut Option<Self>,
         schedule: &MappingSchedule,
@@ -52,8 +75,7 @@ impl Recharge {
         let this = watch.as_ref()?;
         if !schedule.enabled
             || !schedule.short_survey
-            || schedule.revision != this.schedule_revision
-            || ticket != this.ticket
+            || !this.belongs_to(schedule.revision, ticket)
         {
             *watch = None;
             return None;
