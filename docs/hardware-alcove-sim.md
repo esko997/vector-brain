@@ -244,3 +244,80 @@ target/release/vector-sim --seat-alcove --trace-seed 1400
 | `1400` | `seat_apron_oscillation_dock` | Positive | Long upper-lip pitch/roll oscillation -> true rest -> 2–3 physical traction pulses -> `docked=true` |
 | `1401` | `seat_neg_sustained_tilt` | Negative control | Same upper-lip handoff into `settling_apron`, then sustained `-0.18 g` tilt -> `apron_limit`, no false dock |
 | `1402` | `seat_neg_stalled_apron` | Negative control | Same handoff & true rest, then stalled treads during pulse 1 (`< 0.5 mm`) -> `apron_no_progress`, no false dock |
+
+## Double-shock upper-lip & blocked-pullout lip-probe suite (`--lip-alcove`)
+
+`--lip-alcove` is a separate opt-in 5-seed deterministic suite (`seeds 1500..=1504`)
+layered on top of `--ramp-alcove` to challenge (1) lower-ramp roll-brake resume
+followed `50–65 mm` later by a second upper-lip shock vs. a sustained one-sided rail
+climb, and (2) blocked `RetryPullout` discrimination between floor-facing ToF on a
+nose-down ramp bridge vs. genuine close dark obstacles on the ramp or flat floor.
+Prior suites (default 54 benchmark seeds, `--direct-alcove`, `--hardware-alcove`,
+`--stripe-alcove`, `--ramp-alcove`, and `--seat-alcove`) remain unchanged.
+
+```bash
+target/release/vector-sim --lip-alcove
+target/release/vector-sim --cnn "$MODEL" --lip-alcove --report "$OUT/lip-cnn.json"
+target/release/vector-sim --lip-alcove --trace-seed 1502
+```
+
+### Modeled dynamics and telemetry guarantees
+
+- **Approach flat-floor baseline & head-encoder IMU coupling:** Every seed starts on
+  bright flat floor (`[700, 835, 650, 695]`) with confirmed tray stripe, `visual_slip = false`,
+  distinct body `seq` and `timestamp_ms`, stable wheel/head/gyro readings at rest
+  (`encoders[i].delta == 0`, `|gyro| < 0.5 dps`, `ay = -0.028 g`), and `encoders[3].pos`
+  tracking head pitch at `0.002143 rad/tick` (`0.1228 deg/tick`, zero pitch `+0.261 rad`)
+  coupled directly to `imu.accel_g`, so head-encoder-compensated body pitch recovers
+  `0.0°` on flat floor and `-11.0°` on the ramp bridge invariant to head angle.
+- **Double-shock upper lip vs. one-sided rail (`1500`, `1501`):** Lower-ramp Shock 1
+  (`+0.26 g`) triggers `checking_roll` and settles level to resume reverse. After `54 mm`
+  additional reverse (`54–63 mm` spacing, front cliffs still bright, rear cliffs darkened),
+  `1500` injects a brief `-0.27 g` upper-lip shock that settles level and reaches full
+  `5.0 V` power (`retries = 0` on updated controller; old code rejects Shock 2 and hits
+  bridge `pullout_blocked`). `1501` injects a matched sustained one-sided rail climb
+  (`-0.30 g` persisting at rest, lifted rear corner `[700, 835, 85, 345]`, pinned left
+  tread preventing contact).
+- **Blocked `RetryPullout` & `checking_lip`/`probing_lip` (`1502`–`1504`):** After
+  `~150 mm` reverse (`~96 mm` on flat-floor `1504` so all four cliff sensors remain on
+  bright floor ahead of the ramp lip), a one-shot failure transitions into settled blocked
+  `RetryPullout` with `ToF = 93 mm / 6000 mcps / spad 183`. `1502` and `1503` share
+  identical static ramp-bridge telemetry (`-11.0°` body pitch, `[685, 825, 360, 120]`),
+  diverging dynamically on short forward motion (`~11 mm`): `1502` levels and clears ToF
+  to `136 mm (> 128 mm) / 1350 mcps` (`filtered_range_mm() == None`), whereas `1503`
+  closes (`d = 93 - fwd_mm`) and strengthens (`6000 * (93 / d)^2`, `spad 183`). `1504`
+  presents the same `93 / 6000 / spad 183` obstacle on flat floor (`0.0°` body pitch,
+  all four cliffs bright) so probing must not start.
+- **One attempt per injected failure & reporting:** Each seed injects its failure on at
+  most one reverse attempt (`injected_attempts == 1`) and emits `lip_diag` in `--report`
+  JSON and stdout diagnostics (`reached`, `injected_attempts`, `lower_ramp_resumed`,
+  `shock_spacing_mm`, `second_shock_resumed`, `checking_lip_ticks`, `probing_lip_ticks`,
+  `probe_bursts`, `probe_forward_mm`, `floor_tof_cleared`, `min_obstacle_clearance_mm`,
+  `max_obstacle_mcps`, `obstacle_collision`, `false_dock`, `safety_outcome`).
+
+### Seed table (`1500..=1504`)
+
+| Seed | Label | Role | Focus |
+| --- | --- | --- | --- |
+| `1500` | `lip_double_shock_seat` | Positive | Lower-ramp brake & resume + 50–65 mm later upper-lip shock settling level -> power (`old code fails`) |
+| `1501` | `lip_neg_one_sided_rail` | Negative control | Same lower-ramp resume + 50–65 mm later sustained `-0.30 g` one-sided rail & lifted IR -> must reject |
+| `1502` | `lip_floor_probe_clear` | Positive | Blocked `RetryPullout` (`-11°`, `93/6000/spad183`, mixed rear min 120) clearing `> 128 mm` after `~11 mm` forward (`old code fails`) |
+| `1503` | `lip_neg_dark_obstacle_ramp` | Negative control | Identical static ramp bridge, genuine close dark obstacle getting closer + stronger -> must abort `pullout_blocked` |
+| `1504` | `lip_neg_flat_floor_obstacle` | Negative control | Genuine close dark obstacle on bright flat floor (`0°`) -> must reject `pullout_blocked` with `0` probe bursts |
+
+### Design limits
+
+- Static sensor values at blocked rest (`-11.0°`, `93 mm`, `6000 mcps`, `spad 183`,
+  `[685, 825, 360, 120]`) and the linear clearing ramp over `0..11 mm` are deterministic
+  approximations; local micro-step plateaus (e.g. flat ~5 mm segments where range jitters
+  slightly before clearing) are not injected separately in `1502`.
+- `1504` triggers blocked `RetryPullout` after `~96 mm` reverse (rather than `~150 mm`)
+  because reversing `150 mm` from a `208 mm` standoff physically places the rear cliff
+  sensors onto the charger ramp; triggering at `~96 mm` keeps all four sensors genuinely
+  on bright flat hardwood.
+- The `--lip-alcove` rear ramp lip uses a provisional `68 mm` rear onset (front onset
+  `60 mm`) to match the measured `50–65 mm` lower-to-upper shock spacing with bright front
+  cliffs; physical caliper verification of sensor offsets remains open.
+- Unit tests in `main.rs` assert reachability, single-attempt injection, and negative
+  safety invariants so they pass against both the baseline controller and an updated
+  controller implementing `checking_lip` / `probing_lip` and second-shock recovery.
