@@ -41,6 +41,7 @@ pub fn render_camera(
     lift_height: f32,
     omega_rad_s: f32,
     flashlight: FlashlightMode,
+    luma_cap: Option<f32>,
     rng: &mut SimpleRng,
 ) -> (Vec<u8>, Vec<u8>, f32) {
     let w = SIM_W;
@@ -64,7 +65,7 @@ pub fn render_camera(
     let (center_dist, _, _) = world.raycast(x_mm, y_mm, yaw_rad);
     let bounce_m = (center_dist / 1000.0).clamp(0.15, 2.5);
     let fl_luma = fl_power / (bounce_m * bounce_m + 0.35);
-    let raw_luma = (world.ambient_luma + fl_luma * 0.35).clamp(2.0, 130.0);
+    let raw_luma = (world.ambient_luma + fl_luma * 0.35).clamp(2.0, luma_cap.unwrap_or(130.0));
 
     // Effective camera brightness gain (models auto-exposure hitting its ceiling in pitch dark)
     let light_scale = (raw_luma / 75.0).clamp(0.18, 1.25);

@@ -50,14 +50,19 @@ pub struct SimConfig {
     /// Realistic tread slip on collisions: wheel encoders keep spinning (~65%) while body is pinned!
     pub tread_slip_on_collision: bool,
     /// Optional diagnostic tick trace printed to stdout
+    pub direct_dock: bool,
     pub trace: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct TrialResult {
     pub scenario: String,
     pub seed: u64,
     pub docked: bool,
+    pub initial_search_ms: u64,
+    pub reacquisition_ms: u64,
+    pub spins: u32,
+    pub approach_losses: u32,
     pub sim_secs: f32,
     pub retries: u8,
     #[allow(dead_code)]
@@ -68,6 +73,7 @@ pub struct TrialResult {
     pub final_y_mm: f32,
     pub final_yaw_deg: f32,
     pub last_log: String,
+    #[serde(skip_serializing)]
     pub trajectory: Vec<(f32, f32)>,
 }
 
@@ -97,7 +103,12 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
     let mut waypoints: VecDeque<(f32, f32)> = VecDeque::new();
     let mut homing = HomingController::default();
     let mut docking = DockingController::default();
-    let mut mode = AutonomyMode::ReturningHome;
+    let mut mode = if cfg.direct_dock { AutonomyMode::VisualDocking } else { AutonomyMode::ReturningHome };
+    let mut initial_search_ms = 0;
+    let mut reacquisition_ms = 0;
+    let mut spins = 0;
+    let mut approach_losses = 0;
+    let mut had_lock = false;
     let mut vis = VisionOverlay::default();
     let mut flashlight = FlashlightMode::Off;
     let mut charger_confirm: Option<(f32, u8)> = None;
@@ -119,9 +130,11 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
 
     let total_ticks = (cfg.max_sim_secs * 10.0) as u64;
     let mut seq = 1u32;
+    let mut elapsed_ms = 0;
 
     for tick in 0..total_ticks {
         let now_ms = tick * 100;
+        elapsed_ms = now_ms;
 
         // 1. Sub-step physics @ 50 Hz (5 x 20 ms per 100 ms brain tick)
         let mut last_yaw_dps = 0.0f32;
@@ -235,7 +248,8 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
         // arrive `camera_delay_ticks` (200-300ms) late — matching real Vector JPEG+WiFi+decode lag!
         let cam_pitch = head_pitch - 0.20;
         let mut cam_luma = world.ambient_luma;
-        if tick % 2 == 0 {
+        // Deterministic camera delivery gaps in the stress suite only.
+        if tick % 2 == 0 && !(cfg.direct_dock && (40..=46).contains(&(tick % 110))) {
             let (rgb, gray, luma) = render_camera(
                 world,
                 true_x,
@@ -245,13 +259,16 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
                 lift,
                 last_omega_rad_s,
                 flashlight,
+                cfg.direct_dock.then_some(11.0),
                 &mut rng,
             );
             cam_queue.push_back((tick + cfg.camera_delay_ticks as u64, rgb, gray, luma, cam_pitch));
         }
 
         if cam_queue.front().map_or(false, |f| f.0 <= tick) {
-            let (_, rgb, gray, luma, frame_pitch) = cam_queue.pop_front().unwrap();
+            let (delivery, rgb, gray, luma, frame_pitch) = cam_queue.pop_front().unwrap();
+            vis.frame_seq += 1;
+            vis.frame_ms = (delivery - cfg.camera_delay_ticks as u64) * 100;
             cam_luma = luma;
             let vres = vision::analyze_rgb_gray(
                 &rgb,
@@ -366,26 +383,39 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
         // 3. Feed telemetry into the REAL `SpatialMap` + `HomingController` / `DockingController`!
         map.update_from_telemetry(&telem);
 
+        let vision_fresh = vis.frame_seq != 0 && now_ms.saturating_sub(vis.frame_ms) < 1000;
         let act = match mode {
             AutonomyMode::ReturningHome => homing.step(
                 now_ms,
                 mode,
                 &telem,
                 &vis,
-                true,
+                vision_fresh,
                 &mut map,
                 &mut waypoints,
             ),
             AutonomyMode::VisualDocking => {
+                use vector_brain::nav_core::DockStage;
+                let before = docking.stage;
+                if before == DockStage::Searching {
+                    if had_lock { reacquisition_ms += 100; } else { initial_search_ms += 100; }
+                }
                 let a = docking.step(
                     now_ms,
                     &telem,
                     &vis,
-                    true,
+                    vision_fresh,
                     head_pitch,
                     latest_fp.as_ref(),
                     &mut map,
                 );
+                had_lock |= docking.stage == DockStage::Approaching;
+                if before == DockStage::Approaching && docking.stage == DockStage::Searching {
+                    approach_losses += 1;
+                }
+                if before != DockStage::Spinning180 && docking.stage == DockStage::Spinning180 {
+                    spins += 1;
+                }
                 max_retries = max_retries.max(docking.retries);
                 a
             }
@@ -393,6 +423,7 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
                 trajectory.push((true_x, true_y));
                 return TrialResult {
                     scenario: cfg.scenario.clone(),
+                initial_search_ms, reacquisition_ms, spins, approach_losses,
                     seed: cfg.seed,
                     docked: true,
                     sim_secs: now_ms as f32 / 1000.0,
@@ -456,6 +487,7 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
             trajectory.push((true_x, true_y));
             return TrialResult {
                 scenario: cfg.scenario.clone(),
+                initial_search_ms, reacquisition_ms, spins, approach_losses,
                 seed: cfg.seed,
                 docked: true,
                 sim_secs: now_ms as f32 / 1000.0,
@@ -478,9 +510,10 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
     trajectory.push((true_x, true_y));
     TrialResult {
         scenario: cfg.scenario.clone(),
+                initial_search_ms, reacquisition_ms, spins, approach_losses,
         seed: cfg.seed,
         docked: false,
-        sim_secs: cfg.max_sim_secs,
+        sim_secs: elapsed_ms as f32 / 1000.0,
         retries: max_retries,
         cliff_trips,
         stall_trips,

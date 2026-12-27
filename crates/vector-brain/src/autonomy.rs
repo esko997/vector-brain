@@ -77,6 +77,7 @@ async fn stop_with_report(state: &Arc<BrainState>, kind: &str, msg: String, capt
 /// tag-free visual place recognition, hazard mapping, visual docking, VLM curiosity,
 /// and SIDE2 attention loop @ 10 Hz.
 pub async fn run_autonomy_loop(state: Arc<BrainState>) {
+    let mut stable_power = crate::dock_evidence::ContactDwell::default();
     let mut last_jpeg_seq = 0u64;
     let mut last_vlm = Instant::now() - Duration::from_secs(60);
     let mut last_attention_poll = Instant::now();
@@ -289,6 +290,8 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                     };
 
                     let mut vis = state.vision.write().await;
+                    vis.frame_seq = last_jpeg_seq;
+                    vis.frame_ms = ts.saturating_sub(frame_at.elapsed().as_millis() as u64);
                     vis.charger_detected = confirmed_charger;
                     vis.charger_glimpse = vres.charger_detected && !dark_noisy;
                     vis.charger_cx_norm = if confirmed_charger { vres.charger_cx_norm } else { 0.0 };
@@ -311,12 +314,18 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
             }
         }
         if vision_task.is_none() {
-            let (jpg_seq, jpg_bytes) = {
+            let (jpg_seq, jpg_bytes, received_at) = {
                 let g = state.latest_jpeg.read().await;
-                (g.0, if g.0 > last_jpeg_seq { g.1.clone() } else { Vec::new() })
+                (g.0, if g.0 > last_jpeg_seq { g.1.clone() } else { Vec::new() }, g.2)
             };
             if jpg_seq > last_jpeg_seq && !jpg_bytes.is_empty() {
                 last_jpeg_seq = jpg_seq;
+                // Compare timestamps only within one clock domain. Legacy bodies
+                // have no APP15 segment, so receive time is the best lower bound.
+                let age = vector_proto::camera_stamp::CameraStamp::from_jpeg(&jpg_bytes)
+                    .map(|s| Duration::from_millis(telem.timestamp_ms.saturating_sub(s.acquired_ms)))
+                    .unwrap_or_default().max(received_at.elapsed());
+                let captured = Instant::now() - age.min(Duration::from_secs(60));
                 let cur_enc = [
                     telem.encoders[0].pos,
                     telem.encoders[1].pos,
@@ -344,7 +353,7 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                         stationary,
                     )
                 });
-                vision_task = Some((handle, Instant::now()));
+                vision_task = Some((handle, captured));
             }
         }
         // A charger detection is only as fresh as the frame it came from
@@ -517,7 +526,8 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
         let low_batt = !telem.on_charger
             && telem.battery_volts > 2.5
             && telem.battery_volts <= effective_low_batt_v;
-        if telem.on_charger {
+        let power_verified = stable_power.update(now_ms(), &telem);
+        if power_verified {
             home_fail_count = 0;
             quiet_return_pending = false;
             home_ok_since = None;
@@ -529,7 +539,7 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                 state.save_schedule().await;
                 state.broadcast_schedule().await;
             }
-        } else if !low_batt && !quiet {
+        } else if !telem.on_charger && !low_batt && !quiet {
             quiet_return_pending = false;
             let since = *home_ok_since.get_or_insert_with(Instant::now);
             if since.elapsed() >= HOME_ATTEMPT_RESET {
@@ -562,7 +572,7 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                 } else {
                     telem.battery_volts
                 };
-                if sched.due_to_launch(now_epoch, local_hour, telem.on_charger, eff_launch_v) {
+                if sched.due_to_launch(now_epoch, local_hour, power_verified, eff_launch_v) {
                     sched.last_run_ms = now_epoch;
                     Some((sched.max_run_mins, sched.silent_night_mode))
                 } else {
@@ -1269,15 +1279,34 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                 let vis = state.vision.read().await.clone();
                 let act = {
                     let mut map = state.map.write().await;
-                    docking.step(
-                        now_ms(),
+                    let before = docking.stage;
+                    let now = now_ms();
+                    let action = docking.step(
+                        now,
                         &telem,
                         &vis,
                         vision_fresh,
                         head_pitch_rad,
                         latest_fp.as_ref(),
                         &mut map,
-                    )
+                    );
+                    // Opt-in at 10 Hz. Retain sensor provenance and the exact
+                    // decision inputs without recording camera or microphone data.
+                    tracing::debug!(
+                        target: "vector_brain::dock_trace",
+                        now, packet = telem.seq, body_ms = telem.timestamp_ms,
+                        frame = vis.frame_seq, age_ms = now.saturating_sub(vis.frame_ms),
+                        stage = before.as_str(), next = action.dock_stage.unwrap_or(before.as_str()),
+                        detected = vis.charger_detected, source = %vis.charger_source,
+                        cx = vis.charger_cx_norm, pose = ?vis.charger_pose_3d,
+                        yaw = map.pose.yaw_rad, luma = telem.cam_luma,
+                        enc_l = telem.encoders[0].pos, enc_r = telem.encoders[1].pos,
+                        gyro = ?telem.imu.gyro_dps, roll_g = telem.imu.accel_g[1],
+                        charger_v = telem.charger_volts, trip = ?telem.safety_trip,
+                        requested = ?action.motors, stop = action.stop_motors,
+                        "dock decision"
+                    );
+                    action
                 };
                 apply_nav_action(
                     &state,

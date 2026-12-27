@@ -3,6 +3,7 @@ pub mod autonomy;
 pub mod charger_cnn;
 pub mod charger_pose;
 pub mod config;
+pub mod dock_evidence;
 pub mod familiar;
 pub mod map;
 pub mod mcp;

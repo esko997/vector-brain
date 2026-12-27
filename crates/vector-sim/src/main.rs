@@ -49,6 +49,7 @@ fn build_benchmark_suite() -> Vec<(World, SimConfig)> {
                 one_wheel_stiction: 0.35,
                 tof_lift_crosstalk: true,
                 tread_slip_on_collision: true,
+                direct_dock: false,
                 trace: false,
             },
         ));
@@ -96,6 +97,7 @@ fn build_benchmark_suite() -> Vec<(World, SimConfig)> {
                 one_wheel_stiction: 0.35,
                 tof_lift_crosstalk: true,
                 tread_slip_on_collision: true,
+                direct_dock: false,
                 trace: false,
             },
         ));
@@ -137,6 +139,7 @@ fn build_benchmark_suite() -> Vec<(World, SimConfig)> {
                 one_wheel_stiction: 0.35,
                 tof_lift_crosstalk: true,
                 tread_slip_on_collision: true,
+                direct_dock: false,
                 trace: false,
             },
         ));
@@ -185,6 +188,7 @@ fn build_benchmark_suite() -> Vec<(World, SimConfig)> {
                 one_wheel_stiction: 0.35,
                 tof_lift_crosstalk: true,
                 tread_slip_on_collision: true,
+                direct_dock: false,
                 trace: false,
             },
         ));
@@ -226,6 +230,7 @@ fn build_benchmark_suite() -> Vec<(World, SimConfig)> {
                 one_wheel_stiction: 0.35,
                 tof_lift_crosstalk: true,
                 tread_slip_on_collision: true,
+                direct_dock: false,
                 trace: false,
             },
         ));
@@ -267,6 +272,7 @@ fn build_benchmark_suite() -> Vec<(World, SimConfig)> {
                 one_wheel_stiction: 0.35,
                 tof_lift_crosstalk: true,
                 tread_slip_on_collision: true,
+                direct_dock: false,
                 trace: false,
             },
         ));
@@ -308,6 +314,7 @@ fn build_benchmark_suite() -> Vec<(World, SimConfig)> {
                 one_wheel_stiction: 0.36,
                 tof_lift_crosstalk: true,
                 tread_slip_on_collision: true,
+                direct_dock: false,
                 trace: false,
             },
         ));
@@ -349,6 +356,7 @@ fn build_benchmark_suite() -> Vec<(World, SimConfig)> {
                 one_wheel_stiction: 0.36,
                 tof_lift_crosstalk: true,
                 tread_slip_on_collision: true,
+                direct_dock: false,
                 trace: false,
             },
         ));
@@ -390,6 +398,7 @@ fn build_benchmark_suite() -> Vec<(World, SimConfig)> {
                 one_wheel_stiction: 0.36,
                 tof_lift_crosstalk: true,
                 tread_slip_on_collision: true,
+                direct_dock: false,
                 trace: false,
             },
         ));
@@ -438,6 +447,29 @@ fn write_svg_report(path: &str, world: &World, results: &[TrialResult]) {
     }
     svg.push_str("</g></svg>\n");
     let _ = std::fs::write(path, svg);
+}
+
+/// Separate stress suite. The first three starts use reported profile-1
+/// odometry as hypothetical initial conditions, not measured ground truth.
+fn direct_alcove_suite() -> Vec<(World, SimConfig)> {
+    let starts = [(179.,39.,163_f32), (166.,60.,164.), (165.,26.,125.),
+                  (195.,0.,180.), (195.,-54.,197.), (195.,29.,193.)];
+    build_benchmark_suite().into_iter()
+        .filter(|(_, c)| c.scenario == "alcove_4leg_table")
+        .zip(starts).enumerate().map(|(i, ((_, mut c), (x,y,yaw)))| {
+            c.scenario = "direct_dim_alcove".into();
+            c.direct_dock = true;
+            c.seed = 1000 + i as u64;
+            c.start_x_mm = x;
+            c.start_y_mm = y;
+            c.start_yaw_rad = yaw.to_radians();
+            c.odom_err_x_mm = 0.;
+            c.odom_err_y_mm = 0.;
+            c.odom_err_yaw_rad = 0.;
+            c.breadcrumbs.clear();
+            c.max_sim_secs = 105.;
+            (World::alcove_4leg_table(8.), c)
+        }).collect()
 }
 
 fn main() {
@@ -530,9 +562,13 @@ fn main() {
         .find(|w| w[0] == "--svg")
         .map(|w| w[1].clone());
 
+    let suite = if args.iter().any(|s| s == "--direct-alcove") {
+        direct_alcove_suite()
+    } else {
+        build_benchmark_suite()
+    };
     if let Some(w) = args.windows(2).find(|w| w[0] == "--trace-seed") {
         let target_seed: u64 = w[1].parse().expect("seed u64");
-        let suite = build_benchmark_suite();
         for (world, mut cfg) in suite {
             if cfg.seed == target_seed {
                 cfg.trace = true;
@@ -545,7 +581,6 @@ fn main() {
         panic!("seed {} not found", target_seed);
     }
 
-    let suite = build_benchmark_suite();
     let t0 = std::time::Instant::now();
     let n_threads = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -572,6 +607,16 @@ fn main() {
         .map(|r| r.unwrap())
         .collect();
     let elapsed = t0.elapsed().as_secs_f32();
+
+    if let Some(w) = args.windows(2).find(|w| w[0] == "--report") {
+        let report = serde_json::json!({
+            "schema": 1,
+            "detector": if args.iter().any(|a| a == "--cnn") { "cnn" } else { "native" },
+            "contact_dwell_ms": vector_brain::dock_evidence::DWELL_MS,
+            "trials": results,
+        });
+        std::fs::write(&w[1], serde_json::to_vec_pretty(&report).unwrap()).expect("write trial report");
+    }
 
     let total = results.len();
     let docked = results.iter().filter(|r| r.docked).count();
@@ -603,8 +648,10 @@ fn main() {
         "alcove_4leg_table",
         "low_battery_366v",
         "high_latency_slip",
+        "direct_dim_alcove",
     ] {
         let sub: Vec<&TrialResult> = results.iter().filter(|r| r.scenario == name).collect();
+        if sub.is_empty() { continue; }
         let ok = sub.iter().filter(|r| r.docked).count();
         let avg = if ok > 0 {
             sub.iter().filter(|r| r.docked).map(|r| r.sim_secs).sum::<f32>() / ok as f32
@@ -629,6 +676,18 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_cases_are_separate_and_start_clear_of_contact_and_obstacles() {
+        let suite = direct_alcove_suite();
+        assert_eq!(suite.len(), 6);
+        for (world, cfg) in suite {
+            assert!(cfg.direct_dock && cfg.breadcrumbs.is_empty());
+            assert!(!world.collides(cfg.start_x_mm, cfg.start_y_mm, cfg.start_yaw_rad));
+            assert_eq!(world.dock.contact_state(cfg.start_x_mm, cfg.start_y_mm, cfg.start_yaw_rad),
+                       world::DockContact::None);
+        }
+    }
 
     #[test]
     fn simulated_docking_achieves_high_reliability_across_all_scenarios() {

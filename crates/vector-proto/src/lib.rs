@@ -1,3 +1,4 @@
+pub mod camera_stamp;
 use serde::{Deserialize, Serialize};
 
 /// Binary WebSocket framing tags (1-byte prefix).

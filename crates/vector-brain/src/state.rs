@@ -121,6 +121,11 @@ pub struct LogEntry {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct VisionOverlay {
+    // Internal evidence only. Keep the public cockpit schema unchanged.
+    #[serde(skip)]
+    pub frame_seq: u64,
+    #[serde(skip)]
+    pub frame_ms: u64,
     pub charger_detected: bool,
     pub charger_cx_norm: f32,
     pub charger_size_norm: f32,
@@ -263,7 +268,7 @@ pub struct BrainState {
     pub ai: AiBridge,
     pub robot: RwLock<RobotInfo>,
     pub telemetry: RwLock<TelemetryFrame>,
-    pub latest_jpeg: RwLock<(u64, Vec<u8>)>,
+    pub latest_jpeg: RwLock<(u64, Vec<u8>, Instant)>,
     pub mode: RwLock<AutonomyMode>,
     pub flashlight_policy: RwLock<FlashlightPolicy>,
     pub schedule: RwLock<MappingSchedule>,
@@ -309,7 +314,7 @@ impl BrainState {
             ai,
             robot: RwLock::new(RobotInfo::default()),
             telemetry: RwLock::new(TelemetryFrame::default()),
-            latest_jpeg: RwLock::new((0, Vec::new())),
+            latest_jpeg: RwLock::new((0, Vec::new(), Instant::now())),
             mode: RwLock::new(AutonomyMode::Idle),
             flashlight_policy: RwLock::new(FlashlightPolicy::Auto),
             schedule: RwLock::new(schedule),

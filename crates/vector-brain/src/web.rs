@@ -599,6 +599,7 @@ async fn handle_body_socket(socket: WebSocket, state: Arc<BrainState>) {
         }
     });
 
+    let mut last_stamp = None;
     loop {
         let next = tokio::select! {
             // Writer gone (send error / blocked socket): the link is unusable
@@ -635,8 +636,16 @@ async fn handle_body_socket(socket: WebSocket, state: Arc<BrainState>) {
                         let _ = state.mic_tx.try_send(pcm);
                     }
                     frame_tag::CAMERA_JPEG => {
+                        if let Some(stamp) = vector_proto::camera_stamp::CameraStamp::from_jpeg(&data[1..]) {
+                            let identity = (stamp.frame_id, stamp.sensor_timestamp);
+                            if last_stamp == Some(identity) {
+                                continue;
+                            }
+                            last_stamp = Some(identity);
+                        }
                         let mut g = state.latest_jpeg.write().await;
                         g.0 += 1;
+                        g.2 = std::time::Instant::now();
                         g.1.clear();
                         g.1.extend_from_slice(&data[1..]);
                     }

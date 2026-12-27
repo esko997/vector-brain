@@ -2,6 +2,7 @@
 //! Shared verbatim between the real `vector-brain` autonomy loop and the headless `vector-sim`
 //! physics simulator so every improvement tested in simulation runs identically on the real robot.
 
+use crate::dock_evidence::{rail_aim, ContactDwell, PoseEvidence};
 use crate::map::{normalize_angle, SpatialMap};
 use crate::state::{AutonomyMode, VisionOverlay};
 use crate::vision::VisualFingerprint;
@@ -57,6 +58,36 @@ pub struct NavAction {
     pub arrived: bool,
 }
 
+fn failed_stop(reason: &'static str) -> NavAction {
+    NavAction {
+        stop_motors: true,
+        next_mode: Some(AutonomyMode::Idle),
+        dock_stage: Some(reason),
+        dock_failed_reason: Some(reason),
+        log: Some(("dock", format!("Dock stopped ({reason})"))),
+        ..Default::default()
+    }
+}
+
+fn verify_contact(dwell: &mut ContactDwell, now: u64, t: &TelemetryFrame, elapsed: Option<u64>) -> NavAction {
+    let verified = dwell.update(now, t);
+    if !dwell.pending() {
+        return failed_stop("lost_contact");
+    }
+    let mut act = NavAction {
+        stop_motors: true,
+        dock_stage: Some("verifying_contact"),
+        ..Default::default()
+    };
+    if verified {
+        act.next_mode = Some(AutonomyMode::Charging);
+        act.docked_success_ms = elapsed;
+        act.dock_stage = Some(if elapsed.is_some() { "docked" } else { "already_on_power" });
+        act.log = Some(("dock", "Charger power stable for five seconds".to_owned()));
+    }
+    act
+}
+
 const MAX_NAV_REPLANS: u8 = 10;
 const NAV_TIMEOUT_MS: u64 = 180_000;
 const RETURN_HOME_TIMEOUT_MS: u64 = 240_000;
@@ -74,11 +105,13 @@ pub struct HomingController {
     detour_until_ms: Option<u64>,
     detour_dir: f32,
     replans: u8,
+    contact: ContactDwell,
 }
 
 impl HomingController {
     pub fn reset(&mut self) {
         self.active_mode = None;
+        self.contact = ContactDwell::default();
         self.goal = None;
         self.blocked_since_ms = None;
         self.detour_until_ms = None;
@@ -98,13 +131,20 @@ impl HomingController {
         let mut act = NavAction::default();
         let returning = mode == AutonomyMode::ReturningHome;
 
-        if returning && telem.on_charger {
-            act.stop_motors = true;
-            act.next_mode = Some(AutonomyMode::Charging);
-            act.docked_success_ms = Some(now_ms.saturating_sub(self.started_at_ms));
-            act.dock_stage = Some("docked");
+        if returning && telem.safety_trip == SafetyTrip::PickedUp {
             self.reset();
-            return act;
+            return failed_stop("picked_up");
+        }
+        // Both entry modes use the same verification path. Keep the first
+        // contact sample so a brief touch cannot launch a fresh search.
+        if returning && (telem.on_charger || self.contact.pending()) {
+            let already = self.active_mode.is_none();
+            let result = verify_contact(&mut self.contact, now_ms, telem,
+                (!already).then(|| now_ms.saturating_sub(self.started_at_ms)));
+            if result.next_mode.is_some() {
+                self.reset();
+            }
+            return result;
         }
 
         // If close to home (< 520mm where charger icon is rock-solid >= 7px) and ALREADY roughly
@@ -342,10 +382,14 @@ pub struct DockingController {
     rev_l_progress_ms: u64,
     rev_r_progress_ms: u64,
     approach_lost_since_ms: Option<u64>,
+    loss_nudged: bool,
     last_seen_cx: f32,
     last_seen_dist: f32,
-    last_pose_3d: Option<(crate::charger_pose::ChargerPose3D, u64)>,
-    prev_pose_3d_lat: Option<(f32, u64)>,
+    evidence: PoseEvidence,
+    contact: ContactDwell,
+    began_on_power: bool,
+    partial_since: Option<u64>,
+    rejected_since: Option<u64>,
     align_goal_xy: (f32, f32),
     align_charger_xy: (f32, f32),
     align_turning_to_charger: bool,
@@ -374,10 +418,14 @@ impl Default for DockingController {
             rev_l_progress_ms: 0,
             rev_r_progress_ms: 0,
             approach_lost_since_ms: None,
+            loss_nudged: false,
             last_seen_cx: 0.0,
             last_seen_dist: 400.0,
-            last_pose_3d: None,
-            prev_pose_3d_lat: None,
+            evidence: PoseEvidence::default(),
+            contact: ContactDwell::default(),
+            began_on_power: false,
+            partial_since: None,
+            rejected_since: None,
             align_goal_xy: (0.0, 0.0),
             align_charger_xy: (0.0, 0.0),
             align_turning_to_charger: false,
@@ -395,24 +443,7 @@ impl Default for DockingController {
 
 impl DockingController {
     pub fn reset(&mut self) {
-        self.stage = DockStage::PrePosture;
-        self.active = false;
-        self.retries = 0;
-        self.rev_start_enc = None;
-        self.rev_max_mm = 270.0;
-        self.rev_anchor_enc = None;
-        self.approach_lost_since_ms = None;
-        self.last_pose_3d = None;
-        self.prev_pose_3d_lat = None;
-        self.align_turning_to_charger = false;
-        self.align_maneuvers = 0;
-        self.search_relocates = 0;
-        self.search_dir = 1.0;
-        self.search_swept_rad = 0.0;
-        self.search_last_yaw = None;
-        self.last_attempt_axis_err = None;
-        self.retry_shift_dir = 1.0;
-        self.retry_anchor_yaw = 0.0;
+        *self = Self::default();
     }
 
     pub fn step(
@@ -435,22 +466,23 @@ impl DockingController {
             self.retries = 0;
             self.rev_anchor_enc = None;
             self.approach_lost_since_ms = None;
-            act.dock_started = true;
+            self.began_on_power = telem.on_charger;
+            act.dock_started = !self.began_on_power;
             act.dock_stage = Some(self.stage.as_str());
         }
 
-        if telem.on_charger {
-            let dur_ms = now_ms.saturating_sub(self.started_at_ms);
-            act.stop_motors = true;
-            act.next_mode = Some(AutonomyMode::Charging);
-            act.docked_success_ms = Some(dur_ms);
-            act.dock_stage = Some("docked");
-            act.log = Some((
-                "dock",
-                format!("Successfully docked on charger in {:.1}s!", dur_ms as f32 / 1000.0),
-            ));
+        let elapsed = now_ms.saturating_sub(self.started_at_ms);
+        if elapsed >= 120_000 || telem.safety_trip == SafetyTrip::PickedUp {
             self.reset();
-            return act;
+            return failed_stop(if elapsed >= 120_000 { "dock_deadline" } else { "picked_up" });
+        }
+        if telem.on_charger || self.contact.pending() {
+            let result = verify_contact(&mut self.contact, now_ms, telem,
+                (!self.began_on_power).then_some(elapsed));
+            if result.next_mode.is_some() {
+                self.reset();
+            }
+            return result;
         }
 
         let pose = map.pose;
@@ -460,7 +492,8 @@ impl DockingController {
         // the known dock direction right after ReturningHome arrives at the alcove mouth!
         // (AprilTag ID 0 always bypasses; bearing gate automatically relaxes after 5.5s or on
         // vantage relocate so kidnapped/carried robots still recover across 360°!)
-        let charger_seen = if vis.charger_detected && vision_fresh {
+        let charger_seen = if vis.charger_detected && vision_fresh && vis.frame_seq != 0
+            && vis.frame_ms <= now_ms && now_ms - vis.frame_ms <= 700 {
             if vis.charger_source == "apriltag" || vis.charger_source == "charger_cnn" {
                 true
             } else {
@@ -493,32 +526,10 @@ impl DockingController {
             1.0
         };
 
-        // Hold recent valid 4-corner 3D pose briefly (up to 700ms) across single motion-blurred
-        // frames, and track 2-frame lateral-offset consensus to reject planar-PnP +-phi mirror flips!
-        let mut p3_lat_consensus = false;
-        if charger_seen {
-            if let Some(p3) = vis.charger_pose_3d {
-                let prev = self.last_pose_3d.filter(|&(_, ts)| now_ms.saturating_sub(ts) <= 900);
-                if let Some((prev_p3, prev_ts)) = prev {
-                    if prev_ts < now_ms
-                        && (p3.lateral_mm - prev_p3.lateral_mm).abs() <= 28.0
-                        && p3.lateral_mm.signum() == prev_p3.lateral_mm.signum()
-                    {
-                        self.prev_pose_3d_lat = Some((0.5 * (p3.lateral_mm + prev_p3.lateral_mm), now_ms));
-                    }
-                }
-                self.last_pose_3d = Some((p3, now_ms));
-            }
-        }
-        if let Some((_, ts)) = self.prev_pose_3d_lat {
-            if now_ms.saturating_sub(ts) <= 900 {
-                p3_lat_consensus = true;
-            }
-        }
-        let fresh_pose_3d = self
-            .last_pose_3d
-            .filter(|&(_, ts)| now_ms.saturating_sub(ts) <= 700)
-            .map(|(p, _)| p);
+        let agreed_pose = self.evidence.update(now_ms, vis, charger_seen);
+        let fresh_pose_3d = vis.charger_pose_3d.filter(|_| {
+            charger_seen && vis.frame_seq != 0 && vis.frame_ms <= now_ms && now_ms - vis.frame_ms <= 700
+        });
 
         // Real Vector 2.0 BMI160 is tilted ~+17° (+0.30 rad) relative to the camera horizon,
         // and the head motor has ~0.45 PWM stiction. Use a wide ±10° deadband with a slow
@@ -626,11 +637,11 @@ impl DockingController {
                     // Hold DEAD STILL while crisp frames flush the 300ms camera pipeline; if the
                     // charger was near the edge (`|last_seen_cx| > 0.42`) and still missing after
                     // 1000ms, fire one gentle nudge toward `last_seen_cx` to pull it back in view!
-                    if !vis.charger_glimpse
+                    if vision_fresh && !vis.charger_glimpse && !self.loss_nudged
                         && self.last_seen_cx.abs() > 0.42
-                        && lost_ms >= 1000
-                        && lost_ms < 1080
+                        && (1000..1500).contains(&lost_ms)
                     {
+                        self.loss_nudged = true;
                         let s = self.last_seen_cx.signum();
                         let p = (0.42 * batt_boost).min(0.56);
                         act.motors = Some((p * s, -p * s, 0.0, head_level_cmd, 120));
@@ -646,8 +657,9 @@ impl DockingController {
                         self.stage = DockStage::Searching;
                         self.stage_since_ms = now_ms;
                         self.approach_lost_since_ms = None;
-                        self.last_pose_3d = None;
+                        self.evidence = PoseEvidence::default();
                         act.dock_stage = Some(self.stage.as_str());
+                        act.log = Some(("dock", format!("Approach lock lost for {lost_ms}ms, entering search")));
                     }
                     return act;
                 }
@@ -668,6 +680,7 @@ impl DockingController {
                     return act;
                 }
                 self.approach_lost_since_ms = None;
+                self.loss_nudged = false;
                 let cx = vis.charger_cx_norm;
                 let est_dist = if let Some(p3) = fresh_pose_3d {
                     p3.forward_mm
@@ -692,7 +705,7 @@ impl DockingController {
                 //    AND 2 consecutive frames agree on `lateral_mm` within 28mm (kills +-phi flips!).
                 let dock_in_yaw = normalize_angle(charger_pose.yaw_rad + std::f32::consts::PI);
                 let axis_err = normalize_angle(pose.yaw_rad - dock_in_yaw);
-                let ray_yaw = pose.yaw_rad - cx * (crate::charger_pose::POSE_HFOV_RAD * 0.5);
+                let ray_yaw = pose.yaw_rad - (cx * (crate::charger_pose::POSE_HFOV_RAD * 0.5).tan()).atan();
                 let ray_axis_err = normalize_angle(ray_yaw - dock_in_yaw);
 
                 if self.align_maneuvers < 3 && est_dist < 420.0 && cx.abs() <= 0.24 {
@@ -713,8 +726,7 @@ impl DockingController {
                         self.align_maneuvers += 1;
                         self.stage = DockStage::AlignCenterline;
                         self.stage_since_ms = now_ms;
-                        self.last_pose_3d = None;
-                        self.prev_pose_3d_lat = None;
+                        self.evidence = PoseEvidence::default();
                         act.dock_stage = Some(self.stage.as_str());
                         act.face = Some((Emotion::Docking, Some("CENTERLINE".to_string()), (0.0, 0.0)));
                         act.log = Some((
@@ -726,8 +738,8 @@ impl DockingController {
                             ),
                         ));
                         return act;
-                    } else if p3_lat_consensus && cx.abs() <= 0.20 {
-                        if let Some(p3) = fresh_pose_3d.filter(|p| {
+                    } else if cx.abs() <= 0.20 {
+                        if let Some(p3) = agreed_pose.filter(|p| {
                             p.forward_mm <= 235.0
                                 && p.lateral_mm.abs() > 38.0
                                 && p.reproj_err_px <= 1.35
@@ -747,8 +759,7 @@ impl DockingController {
                             self.align_maneuvers += 1;
                             self.stage = DockStage::AlignCenterline;
                             self.stage_since_ms = now_ms;
-                            self.last_pose_3d = None;
-                            self.prev_pose_3d_lat = None;
+                            self.evidence = PoseEvidence::default();
                             act.dock_stage = Some(self.stage.as_str());
                             act.face = Some((Emotion::Docking, Some("CENTERLINE".to_string()), (0.0, 0.0)));
                             act.log = Some((
@@ -780,16 +791,38 @@ impl DockingController {
                 };
                 let close_enough = vision_close || prox_close;
 
-                if close_enough && cx.abs() < 0.16 {
+                // Image centering alone cannot override an off-axis pose. Hold
+                // for a new observation; never relax this veto after retries.
+                let spin_candidate = close_enough && cx.abs() < 0.16;
+                let aim = fresh_pose_3d.and_then(rail_aim);
+                if spin_candidate && ((fresh_pose_3d.is_some() && aim.is_none())
+                    || (self.rejected_since.is_some() && fresh_pose_3d.is_none())) {
+                    let start = *self.rejected_since.get_or_insert(now_ms);
+                    if now_ms.saturating_sub(start) >= 1200 {
+                        self.reset();
+                        return failed_stop("off_axis");
+                    }
+                    if start == now_ms {
+                        act.log = Some(("dock", format!("Checking rail entry at {est_dist:.0}mm, lateral {:?}",
+                            fresh_pose_3d.map(|p| p.lateral_mm))));
+                    }
+                    act.stop_motors = true;
+                    act.dock_stage = Some("checking_axis");
+                    return act;
+                }
+                self.rejected_since = None;
+                if spin_candidate {
                     if let Some(fp) = latest_fp {
                         map.save_charger_template(fp.clone());
                     }
-                    // Aim Vector's REAR directly at the exact pixel center of the charger icon!
-                    // Without `-cx * HFOV/2`, even `cx = +0.10` (~4.5 deg) offsets the rear by ~16mm
-                    // over 200mm (exceeding the dock's 10mm per-side rail clearance!).
-                    let bear_to_charger = -cx * (crate::charger_pose::POSE_HFOV_RAD * 0.5);
+                    // Translate the image bearing from the backplate to the
+                    // rail midpoint only when independent close poses agree.
+                    let adjustment = agreed_pose.and_then(rail_aim).unwrap_or(0.0);
+                    let bear_to_charger = -(cx * (crate::charger_pose::POSE_HFOV_RAD * 0.5).tan()).atan()
+                        + adjustment;
                     self.spin_target_yaw =
                         normalize_angle(pose.yaw_rad + bear_to_charger + std::f32::consts::PI);
+                    act.stop_motors = true;
                     self.stage = DockStage::Spinning180;
                     self.stage_since_ms = now_ms;
                     act.dock_stage = Some(self.stage.as_str());
@@ -836,7 +869,7 @@ impl DockingController {
                 } else {
                     // Closed-loop approach: if 3D pose is available, steer smoothly toward lateral=0;
                     // otherwise fall back to gentle odometry axis-centering only when fresh (<= 36 deg).
-                    let cx_target = if let Some(p3) = fresh_pose_3d {
+                    let cx_target = if let Some(p3) = agreed_pose {
                         ((p3.lateral_mm / 220.0) * 0.24).clamp(-0.22, 0.22)
                     } else {
                         let axis_weight = if self.retries == 0 && axis_err.abs() <= 0.63 {
@@ -949,6 +982,7 @@ impl DockingController {
                 let err = normalize_angle(self.spin_target_yaw - pose.yaw_rad);
                 let timed_out = now_ms.saturating_sub(self.stage_since_ms) > 6500;
                 if err.abs() < 0.08 || (timed_out && err.abs() < 0.32) {
+                    act.stop_motors = true;
                     self.stage = DockStage::BackingOntoDock;
                     self.stage_since_ms = now_ms;
                     let enc_now = [telem.encoders[0].pos, telem.encoders[1].pos];
@@ -1005,23 +1039,31 @@ impl DockingController {
                 let rev_traveled_mm = self.rev_start_enc.map_or(0.0, |s| {
                     0.5 * ((cur_enc[0] - s[0]).abs() + (cur_enc[1] - s[1]).abs()) as f32 * 0.1269
                 });
-                let overshot_dock = !partial_contact && rev_traveled_mm >= self.rev_max_mm;
+                let overshot_dock = rev_traveled_mm >= self.rev_max_mm;
+                if partial_contact {
+                    self.partial_since.get_or_insert(now_ms);
+                }
                 let left_stalled = now_ms.saturating_sub(self.rev_l_progress_ms) >= 650;
                 let right_stalled = now_ms.saturating_sub(self.rev_r_progress_ms) >= 650;
                 // Rail deflection: yaw twisted > 15 deg from spin_target_yaw OR chassis rolled > 0.20g up a rail!
                 let rev_yaw_deflect = normalize_angle(pose.yaw_rad - self.spin_target_yaw);
                 let rail_climb_roll = telem.imu.accel_g[1].abs() > 0.20;
-                let rail_snag = !partial_contact
-                    && now_ms.saturating_sub(self.stage_since_ms) > 650
+                let rail_snag = rail_climb_roll || (now_ms.saturating_sub(self.stage_since_ms) > 650
                     && (left_stalled
                         || right_stalled
                         || rev_yaw_deflect.abs() > 0.26
-                        || rail_climb_roll
                         || telem.safety_trip == SafetyTrip::Stall
-                        || vis.visual_slip);
+                        || vis.visual_slip));
                 let timed_out = overshot_dock || now_ms.saturating_sub(self.stage_since_ms) > 6500;
 
+                if self.partial_since.is_some_and(|start| {
+                    rail_snag || timed_out || now_ms.saturating_sub(start) >= 500
+                }) {
+                    self.reset();
+                    return failed_stop("partial_contact_limit");
+                }
                 if rail_snag || timed_out {
+                    act.stop_motors = true;
                     self.retries += 1;
                     if self.retries >= 5 {
                         act.log = Some((
@@ -1190,6 +1232,8 @@ impl DockingController {
                         250,
                     ));
                     if elapsed >= 1650 {
+                        act.motors = None;
+                        act.stop_motors = true;
                         let bear = (charger_pose.y_mm - pose.y_mm).atan2(charger_pose.x_mm - pose.x_mm);
                         let err = normalize_angle(bear - pose.yaw_rad);
                         self.search_dir = if err.abs() > 0.12 { err.signum() } else { 1.0 };
@@ -1204,3 +1248,6 @@ impl DockingController {
         act
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -571,6 +571,7 @@ fn try_grab_frame(
 
     // Only the debayer reads the shared ION buffer, so the slot lock is held just for that.
     let offset = header.frame_offsets[w_slot] as usize;
+    let acquired_ms = crate::now_ms();
     let grabbed = if offset + FRAME_DATA_OFFSET <= ion.size {
         let fh = unsafe {
             ptr::read_unaligned(ion.ptr.add(offset) as *const AnkiCameraFrameHeader)
@@ -607,7 +608,13 @@ fn try_grab_frame(
     let out_w = (fh.width / 4) as u16;
     let out_h = (fh.height / 4) as u16;
     jpeg_buf.clear();
-    let enc = Encoder::new(&mut *jpeg_buf, 62);
+    let mut enc = Encoder::new(&mut *jpeg_buf, 62);
+    let stamp = vector_proto::camera_stamp::CameraStamp {
+        frame_id: fh.frame_id,
+        sensor_timestamp: fh.timestamp,
+        acquired_ms,
+    };
+    enc.add_app_segment(15, &stamp.encode()).ok()?;
     if enc.encode(rgb_buf, out_w, out_h, ColorType::Rgb).is_ok() {
         Some(CameraFrameMeta {
             frame_id: fh.frame_id,

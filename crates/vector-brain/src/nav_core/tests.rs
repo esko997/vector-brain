@@ -1,0 +1,302 @@
+use super::*;
+use crate::charger_pose::ChargerPose3D;
+
+fn image(seq: u64, t: u64, lat: f32) -> VisionOverlay {
+    VisionOverlay {
+        frame_seq: seq,
+        frame_ms: t,
+        charger_detected: true,
+        charger_source: "charger_cnn".into(),
+        charger_dist_mm: 200.0,
+        charger_pose_3d: Some(ChargerPose3D {
+            lateral_mm: lat,
+            forward_mm: 200.0,
+            reproj_err_px: 0.7,
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn distinct_exposures_only_and_disagreement_invalidates_the_vote() {
+    let mut e = PoseEvidence::default();
+    let first = image(41, 0, 56.0);
+    assert!(e.update(0, &first, true).is_none());
+    assert!(e.update(100, &first, true).is_none());
+    assert!(e.update(200, &image(42, 200, -56.0), true).is_none());
+    let next = image(43, 400, -52.0);
+    assert!(e.update(400, &next, true).is_some());
+    assert!(e.update(500, &next, true).is_some());
+    assert!(e.update(600, &image(44, 600, 56.0), true).is_none());
+}
+
+#[test]
+fn stale_out_of_order_or_low_quality_frames_never_confirm() {
+    let mut e = PoseEvidence::default();
+    let candidate = image(2, 200, 50.0);
+    e.update(200, &candidate, true);
+    assert!(e.update(300, &image(1, 0, 50.0), true).is_none());
+    assert!(e.update(400, &image(3, 400, 50.0), true).is_none());
+    let mut bad = image(4, 600, 50.0);
+    bad.charger_pose_3d.as_mut().unwrap().reproj_err_px = 6.26;
+    assert!(e.update(600, &bad, true).is_none());
+    assert!(e.update(800, &image(5, 800, 50.0), true).is_none());
+    let last = image(6, 1000, 50.0);
+    assert!(e.update(1000, &last, true).is_some());
+    assert!(e.update(1701, &last, true).is_none());
+}
+
+fn contact(ms: u64) -> TelemetryFrame {
+    TelemetryFrame {
+        seq: ms as u32 + 1,
+        timestamp_ms: ms,
+        on_charger: true,
+        charger_volts: 4.98,
+        ..Default::default()
+    }
+}
+
+fn step(c: &mut DockingController, ms: u64, t: &TelemetryFrame, v: &VisionOverlay) -> NavAction {
+    c.step(ms, t, v, true, 0.2, None, &mut SpatialMap::default())
+}
+
+#[test]
+fn charging_needs_five_seconds_of_fresh_telemetry_and_does_not_score_an_existing_contact() {
+    for already in [false, true] {
+        let mut c = DockingController::default();
+        if !already {
+            step(
+                &mut c,
+                0,
+                &TelemetryFrame::default(),
+                &VisionOverlay::default(),
+            );
+        }
+        for i in 1..=51 {
+            let a = step(
+                &mut c,
+                i * 100,
+                &contact(i * 100),
+                &VisionOverlay::default(),
+            );
+            assert!(a.stop_motors && a.motors.is_none());
+            assert_eq!(a.docked_success_ms.is_some(), i == 51 && !already);
+            assert_eq!(a.next_mode, (i == 51).then_some(AutonomyMode::Charging));
+        }
+    }
+}
+
+#[test]
+fn duplicate_packets_gaps_and_bounce_cannot_score() {
+    let mut dwell = ContactDwell::default();
+    for t in (0..6000).step_by(100) {
+        assert!(!dwell.update(t, &contact(0)));
+    }
+    assert!(!dwell.update(6000, &contact(6000)));
+    let mut c = DockingController::default();
+    step(&mut c, 0, &contact(0), &VisionOverlay::default());
+    let a = step(
+        &mut c,
+        100,
+        &TelemetryFrame::default(),
+        &VisionOverlay::default(),
+    );
+    assert!(a.stop_motors && a.docked_success_ms.is_none());
+    assert_eq!(a.dock_failed_reason, Some("lost_contact"));
+}
+
+#[test]
+fn returning_home_cannot_short_circuit_contact_verification() {
+    let mut c = HomingController::default();
+    let mut map = SpatialMap::default();
+    let mut path = VecDeque::new();
+    for i in 0..=50 {
+        let a = c.step(
+            i * 100,
+            AutonomyMode::ReturningHome,
+            &contact(i * 100),
+            &VisionOverlay::default(),
+            false,
+            &mut map,
+            &mut path,
+        );
+        assert!(a.stop_motors && a.docked_success_ms.is_none());
+        assert_eq!(a.next_mode, (i == 50).then_some(AutonomyMode::Charging));
+    }
+}
+
+#[test]
+fn partial_power_cannot_override_reverse_limits() {
+    for (elapsed, ticks, roll) in [(100, 2000, 0.0), (100, 0, 0.25), (700, 0, 0.0)] {
+        let mut c = DockingController {
+            active: true,
+            stage: DockStage::BackingOntoDock,
+            rev_start_enc: Some([0, 0]),
+            rev_anchor_enc: Some([0, 0]),
+            rev_max_mm: 220.0,
+            ..Default::default()
+        };
+        let mut t = TelemetryFrame {
+            charger_volts: 2.2,
+            ..Default::default()
+        };
+        t.encoders[0].pos = ticks;
+        t.encoders[1].pos = -ticks;
+        t.imu.accel_g[1] = roll;
+        let a = step(&mut c, elapsed, &t, &VisionOverlay::default());
+        assert!(a.stop_motors && a.motors.is_none());
+        assert_eq!(a.dock_failed_reason, Some("partial_contact_limit"));
+    }
+}
+
+#[test]
+fn task_3258_off_axis_estimates_veto_spin_even_when_alignment_budget_is_exhausted() {
+    // Logged estimates only. No ground truth for actual pose or fit at decision time.
+    for (distance, cx, lat, axis) in [(164.0, 0.13, 29.0, 13.0_f32), (117.0, 0.14, -54.0, 17.0)] {
+        let mut map = SpatialMap::default();
+        map.pose.yaw_rad = std::f32::consts::PI + axis.to_radians();
+        let mut c = DockingController {
+            active: true,
+            stage: DockStage::Approaching,
+            align_maneuvers: 3,
+            ..Default::default()
+        };
+        for i in 0..=6 {
+            let mut v = image(i + 1, i * 200, lat);
+            v.charger_cx_norm = cx;
+            v.charger_dist_mm = distance;
+            v.charger_pose_3d.as_mut().unwrap().forward_mm = distance;
+            let a = c.step(
+                i * 200,
+                &TelemetryFrame::default(),
+                &v,
+                true,
+                0.2,
+                None,
+                &mut map,
+            );
+            assert!(a.stop_motors && a.motors.is_none());
+            assert_ne!(c.stage, DockStage::Spinning180);
+            assert_eq!(a.dock_failed_reason, (i == 6).then_some("off_axis"));
+        }
+    }
+}
+
+#[test]
+fn task_3196_pinned_tread_stops_before_retry_and_shifts_away() {
+    // 30.9–31.7s from the diagnostic trace. Hold yaw/roll neutral to
+    // isolate the per-tread detector, then mirror the pinned side.
+    for mirror in [false, true] {
+        let mut c = DockingController {
+            active: true,
+            stage: DockStage::BackingOntoDock,
+            ..Default::default()
+        };
+        for (ms, left) in [(0, 94831), (400, 94626), (800, 94415)] {
+            let mut t = TelemetryFrame::default();
+            t.encoders[mirror as usize].pos = left;
+            t.encoders[(!mirror) as usize].pos = -144930;
+            let a = step(&mut c, ms, &t, &VisionOverlay::default());
+            if ms == 800 {
+                assert!(a.stop_motors && a.motors.is_none());
+                assert_eq!(c.stage, DockStage::RetryPullout);
+                assert_eq!(c.retry_shift_dir, if mirror { 1.0 } else { -1.0 });
+            } else {
+                assert_eq!(c.stage, DockStage::BackingOntoDock);
+            }
+        }
+    }
+}
+
+#[test]
+fn intermittent_partial_contact_has_a_fixed_seating_deadline() {
+    let mut c = DockingController {
+        active: true,
+        stage: DockStage::BackingOntoDock,
+        ..Default::default()
+    };
+    for i in 0..=5 {
+        let mut t = TelemetryFrame {
+            charger_volts: if i % 2 == 0 { 2.2 } else { 0.0 },
+            ..Default::default()
+        };
+        t.encoders[0].pos = -40 * i;
+        t.encoders[1].pos = 40 * i;
+        let a = step(&mut c, i as u64 * 100, &t, &VisionOverlay::default());
+        assert_eq!(
+            a.dock_failed_reason,
+            (i == 5).then_some("partial_contact_limit")
+        );
+        assert_eq!(a.stop_motors, i == 5);
+    }
+}
+
+#[test]
+fn sensor_age_and_mission_deadline_bound_reacquisition() {
+    let mut c = DockingController {
+        active: true,
+        stage: DockStage::Searching,
+        ..Default::default()
+    };
+    let old = image(1, 0, 0.0);
+    step(&mut c, 850, &TelemetryFrame::default(), &old);
+    assert_eq!(c.stage, DockStage::Searching);
+    let a = step(&mut c, 120_000, &TelemetryFrame::default(), &old);
+    assert_eq!(a.dock_failed_reason, Some("dock_deadline"));
+    assert!(a.stop_motors && a.motors.is_none());
+}
+
+#[test]
+fn dropout_nudge_fires_once_even_when_ticks_skip_the_old_window() {
+    let mut c = DockingController {
+        active: true,
+        stage: DockStage::Approaching,
+        last_seen_cx: 0.6,
+        ..Default::default()
+    };
+    for ms in [0, 990, 1100, 1210, 1350, 1700, 2850] {
+        let act = step(
+            &mut c,
+            ms,
+            &TelemetryFrame::default(),
+            &VisionOverlay::default(),
+        );
+        assert_eq!(
+            act.motors.is_some_and(|m| m.0 > 0.0 && m.1 < 0.0),
+            ms == 1100
+        );
+    }
+    assert_eq!(c.stage, DockStage::Searching);
+}
+
+#[test]
+fn contact_verification_resets_after_telemetry_outage_or_pickup() {
+    let mut d = ContactDwell::default();
+    for i in 0..50 {
+        assert!(!d.update(i * 100, &contact(i * 100)));
+    }
+    assert!(!d.update(5500, &contact(5500)));
+    let mut t = contact(5600);
+    t.safety_trip = SafetyTrip::PickedUp;
+    assert!(!d.update(5600, &t));
+    assert!(!d.pending());
+}
+
+#[test]
+fn rail_envelope_checks_both_sides_and_depends_on_range() {
+    let aim = |forward_mm, lateral_mm| {
+        rail_aim(ChargerPose3D {
+            forward_mm,
+            lateral_mm,
+            ..Default::default()
+        })
+    };
+    assert_eq!(aim(200., 0.), Some(0.));
+    assert_eq!(aim(164., 29.), None);
+    assert_eq!(aim(117., -54.), None);
+    assert_eq!(aim(82., 0.), None);
+    assert_eq!(aim(200., f32::NAN), None);
+    assert!(aim(220., 29.).unwrap() > 0.);
+    assert_eq!(aim(220., 29.), aim(220., -29.).map(|x| -x));
+}

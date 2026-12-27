@@ -292,7 +292,7 @@ async fn call_tool(state: Arc<BrainState>, name: &str, args: Value) -> Value {
             json!({ "content": [{ "type": "text", "text": serde_json::to_string_pretty(&payload).unwrap_or_default() }] })
         }
         "vector_snapshot" => {
-            let (seq, jpg) = state.latest_jpeg.read().await.clone();
+            let (seq, jpg, _) = state.latest_jpeg.read().await.clone();
             if jpg.is_empty() {
                 return json!({ "isError": true, "content": [{ "type": "text", "text": "No camera frame available yet" }] });
             }
