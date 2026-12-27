@@ -245,12 +245,18 @@ class VectorApiClient(
         buildJsonObject { put("mode", JsonPrimitive(mode)) },
     )
 
-    suspend fun gotoPoint(baseUrl: String, xMm: Float, yMm: Float): Result<OkResponse> = postJson(
+    suspend fun gotoPoint(
+        baseUrl: String,
+        xMm: Float,
+        yMm: Float,
+        epoch: Int? = null,
+    ): Result<OkResponse> = postJson(
         baseUrl,
         "/api/goto",
         buildJsonObject {
             put("x_mm", JsonPrimitive(xMm))
             put("y_mm", JsonPrimitive(yMm))
+            if (epoch != null) put("epoch", JsonPrimitive(epoch))
         },
     )
 

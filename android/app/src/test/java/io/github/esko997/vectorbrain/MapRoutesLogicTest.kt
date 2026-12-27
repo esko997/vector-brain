@@ -10,6 +10,7 @@ import io.github.esko997.vectorbrain.protocol.JournalLiveStatus
 import io.github.esko997.vectorbrain.protocol.JournalResponse
 import io.github.esko997.vectorbrain.protocol.JournalStats
 import io.github.esko997.vectorbrain.protocol.MapSummary
+import io.github.esko997.vectorbrain.protocol.OkResponse
 import io.github.esko997.vectorbrain.protocol.Pose2D
 import io.github.esko997.vectorbrain.protocol.RobotInfo
 import io.github.esko997.vectorbrain.protocol.SavedRoute
@@ -391,14 +392,22 @@ class MapRoutesLogicTest {
         assertFalse(MapRoutesLogic.isPendingGotoValidForMap(null, mapEpoch2))
         assertFalse(MapRoutesLogic.isPendingGotoValidForMap(PendingGotoTarget(Float.NaN, 0f, 2), mapEpoch2))
 
-        // Unblocked when online, clear, and matching epoch
+        // Unblocked when online, idle or charging, clear, and matching epoch
         assertNull(MapRoutesLogic.computeLegacyGotoBlockedReason(true, onlineClear))
+        assertNull(MapRoutesLogic.computeLegacyGotoBlockedReason(true, onlineClear.copy(mode = "charging")))
         assertTrue(MapRoutesLogic.canConfirmLegacyGoto(target, mapEpoch2, true, onlineClear))
+        assertTrue(MapRoutesLogic.canConfirmLegacyGoto(target, mapEpoch2, true, onlineClear.copy(mode = "charging")))
         assertFalse(MapRoutesLogic.canConfirmLegacyGoto(target, mapEpoch3, true, onlineClear))
 
-        // Blocked on server unreachable, offline robot, quiet hours, safety trip, or battery warning
+        // Blocked on server unreachable, offline robot, busy modes, quiet hours, safety trip, or battery warning
         assertNotNull(MapRoutesLogic.computeLegacyGotoBlockedReason(false, onlineClear))
         assertNotNull(MapRoutesLogic.computeLegacyGotoBlockedReason(true, onlineClear.copy(robot = RobotInfo(connected = false))))
+        val roamingStatus = onlineClear.copy(mode = "curious_roam")
+        assertTrue(MapRoutesLogic.computeLegacyGotoBlockedReason(true, roamingStatus)!!.contains("curious_roam"))
+        assertFalse(MapRoutesLogic.canConfirmLegacyGoto(target, mapEpoch2, true, roamingStatus))
+        val dockingStatus = onlineClear.copy(mode = "dock")
+        assertTrue(MapRoutesLogic.computeLegacyGotoBlockedReason(true, dockingStatus)!!.contains("dock"))
+        assertFalse(MapRoutesLogic.canConfirmLegacyGoto(target, mapEpoch2, true, dockingStatus))
         val quietStatus = onlineClear.copy(quietNow = true)
         assertTrue(MapRoutesLogic.computeLegacyGotoBlockedReason(true, quietStatus)!!.lowercase().contains("quiet hours"))
         assertFalse(MapRoutesLogic.canConfirmLegacyGoto(target, mapEpoch2, true, quietStatus))
@@ -419,6 +428,36 @@ class MapRoutesLogicTest {
         assertTrue(joined.contains("0.30, 0.40"))
         assertTrue(joined.contains("500 mm"))
         assertTrue(joined.contains("watch") && joined.contains("keep the area clear"))
+
+        // HTTP 200 ok:false must NOT claim Navigating or overwrite lastGotoTargetMm; ok:true persists it
+        val prevTarget = 100f to 200f
+        val rejected = MapRoutesLogic.resolveLegacyGotoResponse(
+            previousTargetMm = prevTarget,
+            requested = target,
+            response = OkResponse(ok = false, error = "No path to target."),
+        )
+        assertFalse(rejected.accepted)
+        assertEquals(prevTarget, rejected.targetMm)
+        assertEquals("No path to target.", rejected.message)
+        assertFalse(rejected.message.lowercase().contains("navigating"))
+
+        val rejectedBlank = MapRoutesLogic.resolveLegacyGotoResponse(
+            previousTargetMm = null,
+            requested = target,
+            response = OkResponse(ok = false, error = null),
+        )
+        assertFalse(rejectedBlank.accepted)
+        assertNull(rejectedBlank.targetMm)
+        assertEquals("Go To rejected", rejectedBlank.message)
+
+        val accepted = MapRoutesLogic.resolveLegacyGotoResponse(
+            previousTargetMm = prevTarget,
+            requested = target,
+            response = OkResponse(ok = true),
+        )
+        assertTrue(accepted.accepted)
+        assertEquals(600f to -250f, accepted.targetMm)
+        assertTrue(accepted.message.contains("Navigating to (0.60, -0.25) m"))
     }
 
     @Test

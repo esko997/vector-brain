@@ -355,14 +355,22 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
         api.fetchMap(url).onSuccess { summary ->
             if (_ui.value.serverUrl != url) return@onSuccess
             val bmp = withContext(Dispatchers.Default) { buildOccupancyBitmap(summary) }
+            var applied = false
             _ui.update { cur ->
-                val validPending = if (MapRoutesLogic.isPendingGotoValidForMap(cur.pendingGotoTarget, summary)) {
-                    cur.pendingGotoTarget
+                if (cur.serverUrl != url) {
+                    applied = false
+                    cur
                 } else {
-                    null
+                    applied = true
+                    val validPending = if (MapRoutesLogic.isPendingGotoValidForMap(cur.pendingGotoTarget, summary)) {
+                        cur.pendingGotoTarget
+                    } else {
+                        null
+                    }
+                    cur.copy(map = summary, mapBitmap = bmp, pendingGotoTarget = validPending)
                 }
-                cur.copy(map = summary, mapBitmap = bmp, pendingGotoTarget = validPending)
             }
+            if (!applied) return@onSuccess
             if (mapRoutesVisible &&
                 _ui.value.capabilities.features.mapRoutes &&
                 MapRoutesLogic.isMapJournalEpochMismatch(summary, _ui.value.journal)
@@ -678,18 +686,22 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
             showToast(blocker)
             return
         }
-        _ui.update {
-            it.copy(
-                pendingGotoTarget = null,
-                lastGotoTargetMm = pending.xMm to pending.yMm,
-            )
-        }
+        val epoch = pending.mapEpoch ?: cur.map?.epoch
+        _ui.update { it.copy(pendingGotoTarget = null) }
         viewModelScope.launch {
-            api.gotoPoint(url, pending.xMm, pending.yMm).onSuccess {
+            api.gotoPoint(url, pending.xMm, pending.yMm, epoch = epoch).onSuccess { resp ->
                 if (_ui.value.serverUrl != url) return@onSuccess
-                showToast(
-                    "Navigating to (${"%.2f".format(java.util.Locale.US, pending.xMm / 1000f)}, ${"%.2f".format(java.util.Locale.US, pending.yMm / 1000f)}) m",
+                val outcome = MapRoutesLogic.resolveLegacyGotoResponse(
+                    previousTargetMm = _ui.value.lastGotoTargetMm,
+                    requested = pending,
+                    response = resp,
                 )
+                if (outcome.accepted) {
+                    _ui.update { state ->
+                        if (state.serverUrl != url) state else state.copy(lastGotoTargetMm = outcome.targetMm)
+                    }
+                }
+                showToast(outcome.message)
             }.onFailure { err ->
                 if (_ui.value.serverUrl != url) return@onFailure
                 showToast(err.message ?: "Go To request failed")

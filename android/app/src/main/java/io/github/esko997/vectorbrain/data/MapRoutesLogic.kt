@@ -5,6 +5,7 @@ import io.github.esko997.vectorbrain.protocol.JournalCell
 import io.github.esko997.vectorbrain.protocol.JournalResponse
 import io.github.esko997.vectorbrain.protocol.JournalStats
 import io.github.esko997.vectorbrain.protocol.MapSummary
+import io.github.esko997.vectorbrain.protocol.OkResponse
 import io.github.esko997.vectorbrain.protocol.Pose2D
 import io.github.esko997.vectorbrain.protocol.SavedRoute
 import io.github.esko997.vectorbrain.protocol.StatusResponse
@@ -18,6 +19,12 @@ data class PendingGotoTarget(
     val xMm: Float,
     val yMm: Float,
     val mapEpoch: Int? = null,
+)
+
+data class LegacyGotoOutcome(
+    val accepted: Boolean,
+    val targetMm: Pair<Float, Float>?,
+    val message: String,
 )
 
 data class RouteDraftState(
@@ -410,7 +417,7 @@ object MapRoutesLogic {
 
     /**
      * Returns a human-readable blocker if legacy map Go To should not move Vector right now,
-     * or null when link, quiet hours, safety, and battery checks are clear.
+     * or null when link, mode (idle/charging), quiet hours, safety, and battery checks are clear.
      */
     fun computeLegacyGotoBlockedReason(
         serverReachable: Boolean,
@@ -418,6 +425,10 @@ object MapRoutesLogic {
     ): String? {
         if (!serverReachable) return "Server unreachable"
         if (!status.robot.connected) return "Vector offline"
+        val mode = status.mode.trim().lowercase(Locale.US)
+        if (mode.isNotEmpty() && mode != "idle" && mode != "charging") {
+            return "Blocked: busy (${status.mode.trim()})"
+        }
         if (status.quietNow) return "Blocked: quiet hours are active"
         val trip = status.telemetry.safetyTrip.trim().lowercase(Locale.US)
         if (trip.isNotEmpty() && trip != "none") {
@@ -428,6 +439,29 @@ object MapRoutesLogic {
             return "Blocked: battery warning ($warn)"
         }
         return null
+    }
+
+    /**
+     * Resolves an HTTP 200 POST /api/goto response: only persists the target and reports
+     * navigation when `response.ok == true`; on `ok == false`, keeps `previousTargetMm`
+     * unchanged and surfaces the server error.
+     */
+    fun resolveLegacyGotoResponse(
+        previousTargetMm: Pair<Float, Float>?,
+        requested: PendingGotoTarget,
+        response: OkResponse,
+    ): LegacyGotoOutcome = if (response.ok) {
+        LegacyGotoOutcome(
+            accepted = true,
+            targetMm = requested.xMm to requested.yMm,
+            message = "Navigating to (${String.format(Locale.US, "%.2f", requested.xMm / 1000f)}, ${String.format(Locale.US, "%.2f", requested.yMm / 1000f)}) m",
+        )
+    } else {
+        LegacyGotoOutcome(
+            accepted = false,
+            targetMm = previousTargetMm,
+            message = response.error?.trim()?.takeIf { it.isNotEmpty() } ?: "Go To rejected",
+        )
     }
 
     fun canConfirmLegacyGoto(
