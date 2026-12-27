@@ -436,6 +436,27 @@ mod tests {
     }
 
     #[test]
+    fn exposure_needs_a_consistent_black_edge_and_white_margin() {
+        let gain = |black: u8, white: u8, hide_side: bool| {
+            let mut image = vec![white; 100 * 100];
+            for y in 18..82 {
+                image[100 * y + 18..100 * y + 82].fill(black);
+            }
+            if hide_side {
+                image[..100 * 18].fill(black);
+            }
+            paper_gain(&image, 100, 100, square(18., 18., 64.))
+        };
+        assert_eq!(gain(1, 10, false), Some(4.));
+        assert_eq!(gain(4, 31, false), Some(2.));
+        for (black, white) in [(1, 9), (4, 44), (25, 31), (31, 31), (31, 4)] {
+            assert!(gain(black, white, false).is_none());
+        }
+        assert!(gain(4, 31, true).is_none());
+        assert!(paper_gain(&[0; 100 * 100], 100, 100, square(1., 1., 64.)).is_none());
+    }
+
+    #[test]
     fn raw_house_search_needs_four_ridges_and_an_intact_icon() {
         let tag = square(140., 48., 40.);
         for defect in 0..6 {

@@ -392,7 +392,7 @@ pub struct DetectedTag {
     pub id: u16,
     pub corners_px: [(f32, f32); 4],
     pub bit_errors: u32,
-    /// True only when a raw decode failed and the shadow pass recovered ID 0.
+    /// Contrast recovery was needed to read ID 0 or verify its factory plaque.
     pub contrast_recovered: bool,
     /// Distinct exposures contributing to this detection.
     pub exposures: u8,
@@ -2045,6 +2045,70 @@ mod tests {
                 assert!((p.corners_px[0].0 - 137.).abs() < 2.);
             } else {
                 assert_eq!(v.charger_pose_3d.map(|p| p.corners_px), before.map(|p| p.corners_px));
+            }
+        }
+    }
+
+    #[test]
+    fn dark_backplate_retry_only_uses_the_same_print_and_an_intact_house() {
+        use image::imageops::FilterType::Nearest;
+        let mut gray = synthesize_tag_gray(320, 240, TAG36H11_CODES[0], 140, 48, 5, 0);
+        for v in &mut gray {
+            *v = if *v > 100 { 22 } else { 2 };
+        }
+        gray[320*94..].fill(2);
+        let rgb: Vec<u8> = gray.iter().flat_map(|&v| [v; 3]).collect();
+        let seed = analyze_rgb_gray(&rgb, &gray, 320, 240, 0., &[]);
+        assert_eq!(seed.charger_source, "apriltag");
+        let tag = &seed.tags[0];
+        assert!(!tag.paired);
+        for case in 0..9 {
+            let mut first = tag.clone();
+            let mut paper = gray.clone();
+            if case == 1 { first.id = 5; }
+            if case == 2 { first.paired = true; }
+            if case == 3 { first.bit_errors = 2; }
+            if case == 4 { first.corners_px[2].1 += 5.; }
+            if case == 5 { paper[..320*94].fill(6); }
+            if case == 6 {
+                for y in 53..58 {
+                    for x in 145..150 {
+                        let v = &mut paper[320*y+x];
+                        *v = 24 - *v;
+                    }
+                }
+            }
+            let left = if case == 7 { 170 } else { 138 };
+            for y in 0usize..44 {
+                for x in 0usize..44 {
+                    let rim = x < 4 || x >= 40 || y < 4 || y >= 40;
+                    let post = (22..31).contains(&y)
+                        && ((14..18).contains(&x) || (26..30).contains(&x));
+                    let roof = (12..22).contains(&y) && x.abs_diff(22) <= y - 10;
+                    if rim || (case != 8 && (post || roof)) {
+                        paper[(96+y)*320 + left+x] = 17;
+                    }
+                }
+            }
+            let low = image::GrayImage::from_raw(320,240,paper.clone()).unwrap();
+            let img = DynamicImage::ImageLuma8(image::imageops::resize(&low,400,300,Nearest));
+            let result = resample::dim_house(&img, &paper, &first, 0.);
+            assert_eq!(result.is_some(), case == 0, "case {case}");
+            if let Some((code, p)) = result {
+                assert_eq!((code.id, code.bit_errors, code.exposures), (0, 0, 1));
+                assert!(code.contrast_recovered);
+                assert!(p.reproj_err_px <= 1.35 && p.tx_mm.abs() < 2.);
+                let raw = paper.iter().flat_map(|&v| [v; 3]).collect::<Vec<_>>();
+                let mut view = analyze_rgb_gray(&raw, &paper, 320, 240, 0., &[]);
+                assert!(!view.tags[0].paired);
+                let thumb = view.flow_thumb.clone();
+                let rays = view.obstacle_rays_mm;
+                retry_house(&mut view, &img, &paper, 0.);
+                assert_eq!(view.tags.len(), 1);
+                assert!(view.tags[0].paired && view.tags[0].contrast_recovered);
+                assert_eq!(view.flow_thumb, thumb);
+                assert_eq!(view.obstacle_rays_mm, rays);
+                assert_eq!(view.charger_pose_3d.unwrap().corners_px, p.corners_px);
             }
         }
     }

@@ -179,9 +179,9 @@ pub(super) fn dim_house(
             for v in raw.as_mut() {
                 *v = (*v as f32 * gain).round() as u8;
             }
-            let q = exact.corners_px.map(|(x,y)| (1.25*x,1.25*y));
+            let q = exact.corners_px.map(|(x, y)| (1.25 * x, 1.25 * y));
             let mut p = tag::guided_house(&raw, 400, 300, pitch, q, exact.dist_mm)?;
-            p.corners_px = p.corners_px.map(|(x,y)| (0.8*x,0.8*y));
+            p.corners_px = p.corners_px.map(|(x, y)| (0.8 * x, 0.8 * y));
             p.reproj_err_px *= 0.8;
             valid(&p).then_some(p)
         })?;
