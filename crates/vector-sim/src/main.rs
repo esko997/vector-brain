@@ -7,7 +7,7 @@ mod sim;
 mod train_cnn;
 mod world;
 
-use sim::{run_homing_dock_trial, HardwareProfile, SimConfig, TrialResult};
+use sim::{run_homing_dock_trial, HardwareProfile, RampProfile, SimConfig, TrialResult};
 use world::World;
 
 fn build_benchmark_suite() -> Vec<(World, SimConfig)> {
@@ -857,6 +857,200 @@ fn stripe_alcove_suite() -> Vec<(World, SimConfig)> {
         .collect()
 }
 
+/// Opt-in ramp-transition alcove stress suite (`--ramp-alcove`):
+/// 9 deterministic seeds (`1300..=1308`) layering detailed per-sensor rear/front IR transitions
+/// (floor -> black front lip -> bright gray center stripe -> dark channel/bay -> rail-lifted air gap),
+/// transient floor/lip lateral bumps vs. sustained rail-climb roll, low-roll ramp-twist yaw
+/// deflection, nose-down ramp-bridge pitch, and outward reverse ToF floor-return physics onto
+/// the `--stripe-alcove` hardware model. Includes explicit positive, stress, and negative controls.
+/// Not active for legacy, `--direct-alcove`, `--hardware-alcove`, or `--stripe-alcove` suites.
+fn ramp_alcove_suite() -> Vec<(World, SimConfig)> {
+    struct RampSeed {
+        seed: u64,
+        label: &'static str,
+        x_mm: f32,
+        y_mm: f32,
+        yaw_deg: f32,
+        start_head_pitch_rad: f32,
+        tray_contrast_scale: f32,
+        intervals: [u64; 8],
+        ramp: RampProfile,
+    }
+
+    let specs = [
+        RampSeed {
+            seed: 1300,
+            label: "ramp_clean_center",
+            x_mm: 215.0,
+            y_mm: 0.0,
+            yaw_deg: 180.0,
+            start_head_pitch_rad: -0.082,
+            tray_contrast_scale: 1.0,
+            intervals: [3, 3, 3, 4, 3, 5, 3, 4],
+            ramp: RampProfile::default(),
+        },
+        RampSeed {
+            seed: 1301,
+            label: "ramp_transient_floor_bump",
+            x_mm: 215.0,
+            y_mm: 4.0,
+            yaw_deg: -179.0,
+            start_head_pitch_rad: -0.082,
+            tray_contrast_scale: 1.0,
+            intervals: [3, 3, 4, 3, 4, 3, 5, 3],
+            ramp: RampProfile {
+                extra_floor_bump_at_x: Some((160.0, 0.24)),
+                ..RampProfile::default()
+            },
+        },
+        RampSeed {
+            seed: 1302,
+            label: "ramp_lip_bump_and_asymmetry",
+            x_mm: 218.0,
+            y_mm: 14.0,
+            yaw_deg: -176.0,
+            start_head_pitch_rad: -0.082,
+            tray_contrast_scale: 1.0,
+            intervals: [3, 3, 4, 3, 5, 3, 4, 5],
+            ramp: RampProfile {
+                lip_bump_g: 0.18,
+                rail_deflect_rad_s: 0.25,
+                ..RampProfile::default()
+            },
+        },
+        RampSeed {
+            seed: 1303,
+            label: "ramp_offset_pos30_align",
+            x_mm: 220.0,
+            y_mm: 30.0,
+            yaw_deg: -174.0,
+            start_head_pitch_rad: -0.082,
+            tray_contrast_scale: 1.0,
+            intervals: [3, 3, 3, 4, 3, 5, 3, 6],
+            ramp: RampProfile {
+                rail_deflect_rad_s: 0.20,
+                ..RampProfile::default()
+            },
+        },
+        RampSeed {
+            seed: 1304,
+            label: "ramp_offset_neg30_align",
+            x_mm: 220.0,
+            y_mm: -30.0,
+            yaw_deg: 174.0,
+            start_head_pitch_rad: -0.082,
+            tray_contrast_scale: 1.0,
+            intervals: [3, 3, 3, 4, 3, 5, 3, 6],
+            ramp: RampProfile {
+                rail_deflect_rad_s: 0.20,
+                ..RampProfile::default()
+            },
+        },
+        RampSeed {
+            seed: 1305,
+            label: "ramp_neg_sustained_rail_climb",
+            x_mm: 185.0,
+            y_mm: 24.0,
+            yaw_deg: 174.0,
+            start_head_pitch_rad: -0.082,
+            tray_contrast_scale: 0.04, // disable tray pre-align to force rail-climb negative control
+            intervals: [3, 3, 4, 3, 4, 3, 5, 3],
+            ramp: RampProfile {
+                lip_bump_g: -0.22,
+                rail_deflect_rad_s: 0.35,
+                ..RampProfile::default()
+            },
+        },
+        RampSeed {
+            seed: 1306,
+            label: "ramp_neg_low_roll_twist",
+            x_mm: 185.0,
+            y_mm: -24.0,
+            yaw_deg: -174.0,
+            start_head_pitch_rad: -0.082,
+            tray_contrast_scale: 0.04, // force off-axis entry to exercise low-roll ramp twist
+            intervals: [3, 3, 4, 3, 4, 3, 5, 3],
+            ramp: RampProfile {
+                low_roll_ramp_twist: true,
+                rail_deflect_rad_s: 0.95,
+                ..RampProfile::default()
+            },
+        },
+        RampSeed {
+            seed: 1307,
+            label: "ramp_neg_bridge_tof_pullout",
+            x_mm: 190.0,
+            y_mm: 26.0,
+            yaw_deg: 175.0,
+            start_head_pitch_rad: -0.082,
+            tray_contrast_scale: 0.04, // force rail snag on ramp bridge -> exercises bridge ToF pullout
+            intervals: [3, 3, 3, 4, 3, 5, 3, 4],
+            ramp: RampProfile {
+                bridge_pitch_drop_rad: 0.38,
+                rail_deflect_rad_s: 0.40,
+                ..RampProfile::default()
+            },
+        },
+        RampSeed {
+            seed: 1308,
+            label: "ramp_neg_lip_roll_false_abort",
+            x_mm: 212.0,
+            y_mm: 6.0,
+            yaw_deg: -178.0,
+            start_head_pitch_rad: -0.082,
+            tray_contrast_scale: 0.04,
+            intervals: [3, 3, 3, 4, 3, 5, 3, 4],
+            ramp: RampProfile {
+                lip_bump_g: 0.26,
+                ..RampProfile::default()
+            },
+        },
+    ];
+
+    specs
+        .into_iter()
+        .map(|s| {
+            let hw = HardwareProfile {
+                label: s.label,
+                frame_intervals_ticks: s.intervals,
+                floor_cliffs: [700, 835, 650, 695],
+                render_tray_stripe: true,
+                tray_contrast_scale: s.tray_contrast_scale,
+                head_speed_rad_s: 8.2,
+                imu_follows_head_pitch: true,
+                ramp_model: Some(s.ramp),
+                ..HardwareProfile::default()
+            };
+            let cfg = SimConfig {
+                scenario: "ramp_alcove".to_string(),
+                seed: s.seed,
+                start_x_mm: s.x_mm,
+                start_y_mm: s.y_mm,
+                start_yaw_rad: s.yaw_deg.to_radians(),
+                odom_err_x_mm: 0.0,
+                odom_err_y_mm: 0.0,
+                odom_err_yaw_rad: 0.0,
+                left_wheel_scale: 0.91,
+                right_wheel_scale: 1.09,
+                gyro_bias_dps: if s.seed % 2 == 0 { 0.35 } else { -0.35 },
+                start_head_pitch_rad: s.start_head_pitch_rad,
+                start_lift: 0.10,
+                breadcrumbs: Vec::new(),
+                max_sim_secs: 115.0,
+                camera_delay_ticks: 2,
+                battery_volts: 3.84,
+                one_wheel_stiction: 0.36,
+                tof_lift_crosstalk: true,
+                tread_slip_on_collision: true,
+                direct_dock: true,
+                trace: false,
+                hardware: Some(hw),
+            };
+            (World::alcove_4leg_table(8.0), cfg)
+        })
+        .collect()
+}
+
 fn format_hardware_diag(r: &TrialResult) -> Option<String> {
     let d = r.hw_diag.as_ref()?;
     let tray_str = if d.tray_recognized {
@@ -873,8 +1067,25 @@ fn format_hardware_diag(r: &TrialResult) -> Option<String> {
     } else {
         "no(0)".to_string()
     };
+    let ramp_extra = if r.scenario == "ramp_alcove" {
+        let min_az = d
+            .min_ramp_pitch_g
+            .map_or_else(|| "-".to_string(), |v| format!("{:+.2}g", v));
+        format!(
+            " ir_tr={}/{} asym={} lip_b={} tof_cl={} min_az={} rev_defl={:.1}deg",
+            d.rl_ramp_transitions,
+            d.rr_ramp_transitions,
+            d.asym_rear_cliff_ticks,
+            d.lip_bumps_seen,
+            d.ramp_tof_close_ticks,
+            min_az,
+            d.max_rev_yaw_deflect_deg,
+        )
+    } else {
+        String::new()
+    };
     Some(format!(
-        "seed={} [{}] docked={} tray={} head={:+.2}rad t={:.1}s stage={} pos=({:.0},{:+.0}) yaw={:+.0}deg ±10mm={} R/L={:.2} wb={:.0}mm frames={} rep={} max_gap={}ms shocks={} brakes={} ramp={} snags={}(L{}/R{}) bounces={} partial={} spins={} retries={} loss={} fail={}",
+        "seed={} [{}] docked={} tray={} head={:+.2}rad t={:.1}s stage={} pos=({:.0},{:+.0}) yaw={:+.0}deg ±10mm={} R/L={:.2} wb={:.0}mm frames={} rep={} max_gap={}ms shocks={} brakes={} ramp={} snags={}(L{}/R{}) bounces={} partial={} spins={} retries={} loss={} fail={}{}",
         r.seed,
         d.label,
         r.docked,
@@ -903,6 +1114,7 @@ fn format_hardware_diag(r: &TrialResult) -> Option<String> {
         r.retries,
         r.approach_losses,
         d.failed_reason.as_deref().unwrap_or("-"),
+        ramp_extra,
     ))
 }
 
@@ -996,7 +1208,9 @@ fn main() {
         .find(|w| w[0] == "--svg")
         .map(|w| w[1].clone());
 
-    let suite = if args.iter().any(|s| s == "--stripe-alcove") {
+    let suite = if args.iter().any(|s| s == "--ramp-alcove") {
+        ramp_alcove_suite()
+    } else if args.iter().any(|s| s == "--stripe-alcove") {
         stripe_alcove_suite()
     } else if args.iter().any(|s| s == "--hardware-alcove") {
         hardware_alcove_suite()
@@ -1092,6 +1306,7 @@ fn main() {
         "direct_dim_alcove",
         "hardware_alcove",
         "stripe_alcove",
+        "ramp_alcove",
     ] {
         let sub: Vec<&TrialResult> = results.iter().filter(|r| r.scenario == name).collect();
         if sub.is_empty() { continue; }
@@ -1102,8 +1317,8 @@ fn main() {
             0.0
         };
         println!("  {:20}: {}/{} docked ({:5.1}%) | avg {:.1}s", name, ok, sub.len(), (ok as f32 / sub.len() as f32) * 100.0, avg);
-        if name == "hardware_alcove" || name == "stripe_alcove" {
-            if name == "stripe_alcove" {
+        if name == "hardware_alcove" || name == "stripe_alcove" || name == "ramp_alcove" {
+            if name == "stripe_alcove" || name == "ramp_alcove" {
                 let tray_ok = sub
                     .iter()
                     .filter(|r| r.hw_diag.as_ref().is_some_and(|d| d.tray_recognized))
@@ -1174,6 +1389,7 @@ mod tests {
             assert!(!hw.render_tray_stripe);
             assert!(!hw.imu_follows_head_pitch);
             assert!((hw.head_speed_rad_s - 1.4).abs() < 1e-4);
+            assert!(hw.ramp_model.is_none());
             let ratio = cfg.right_wheel_scale / cfg.left_wheel_scale;
             assert!((1.15..=1.25).contains(&ratio), "unexpected R/L ratio {}", ratio);
             assert!(!world.collides_hardware(
@@ -1211,6 +1427,7 @@ mod tests {
             assert!(hw.render_tray_stripe);
             assert!(hw.imu_follows_head_pitch);
             assert!(hw.head_speed_rad_s > 7.0);
+            assert!(hw.ramp_model.is_none());
             if cfg.start_y_mm >= 30.0 {
                 saw_pos30 = true;
             }
@@ -1238,6 +1455,50 @@ mod tests {
             );
         }
         assert!(saw_pos30 && saw_neg30 && saw_low_contrast);
+    }
+
+    #[test]
+    fn ramp_alcove_cases_are_separate_deterministic_and_start_clear() {
+        let suite = ramp_alcove_suite();
+        assert_eq!(suite.len(), 9);
+        let mut seeds = std::collections::HashSet::new();
+        let mut saw_floor_bump = false;
+        let mut saw_lip_bump = false;
+        let mut saw_low_roll_twist = false;
+        for (world, cfg) in suite {
+            assert_eq!(cfg.scenario, "ramp_alcove");
+            assert!(cfg.direct_dock && cfg.breadcrumbs.is_empty());
+            assert!(seeds.insert(cfg.seed), "duplicate seed {}", cfg.seed);
+            let hw = cfg.hardware.as_ref().expect("ramp hardware profile set");
+            let rp = hw.ramp_model.as_ref().expect("ramp_model set");
+            assert!(rp.detailed_ir_zones && rp.reverse_tof_floor_return);
+            if rp.extra_floor_bump_at_x.is_some() {
+                saw_floor_bump = true;
+            }
+            if rp.lip_bump_g.abs() > 0.15 {
+                saw_lip_bump = true;
+            }
+            if rp.low_roll_ramp_twist {
+                saw_low_roll_twist = true;
+            }
+            assert!(!world.collides_hardware(
+                cfg.start_x_mm,
+                cfg.start_y_mm,
+                cfg.start_yaw_rad,
+                hw.rail_clearance_mm,
+            ));
+            assert_eq!(
+                world.dock.hardware_contact_state(
+                    cfg.start_x_mm,
+                    cfg.start_y_mm,
+                    cfg.start_yaw_rad,
+                    hw.rail_clearance_mm,
+                    hw.partial_clearance_mm,
+                ),
+                world::DockContact::None
+            );
+        }
+        assert!(saw_floor_bump && saw_lip_bump && saw_low_roll_twist);
     }
 
     #[test]

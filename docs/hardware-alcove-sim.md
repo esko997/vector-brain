@@ -133,3 +133,62 @@ target/release/vector-sim --stripe-alcove --trace-seed 1203
 | `1204` | `stripe_offset_neg30` | `(220, -30, +174°)` | `-0.082 rad` | `-30 mm` left standoff off-axis |
 | `1205` | `stripe_clipped_close` | `(80, +8, -176°)` | `-0.082 rad` | Close-up clipped tray + standoff backup |
 | `1206` | `stripe_low_contrast_neg` | `(215, +12, -177°)` | `-0.082 rad` | Low-contrast (`0.04x`) negative control (no false tray lock) |
+
+## Ramp-transition alcove suite (`--ramp-alcove`)
+
+`--ramp-alcove` is a separate opt-in 9-seed stress suite (`seeds 1300..=1308`)
+layered on top of the `--stripe-alcove` hardware model without altering any
+prior suite (default 54 benchmark seeds, `--direct-alcove`, `--hardware-alcove`,
+or `--stripe-alcove`).
+
+```bash
+target/release/vector-sim --ramp-alcove
+target/release/vector-sim --cnn "$MODEL" --ramp-alcove --report "$OUT/ramp-cnn.json"
+target/release/vector-sim --ramp-alcove --trace-seed 1306
+```
+
+### Modeled ramp-transition physics and assumptions
+
+All zone boundaries, IR reflectance levels, pitch drops, and ToF floor-return
+curves are provisional simulation approximations inferred from live alcove
+reverse and seating captures, not calibrated hardware ground truth:
+
+- **Independent per-sensor IR zones (`FL, FR, RL, RR`):** Each corner sensor
+  transitions independently across hardwood floor (`~650..835`), matte-black
+  front ramp lip (`x in (34..60]`, `~145`), bright matte-gray center tray
+  stripe (`x in (-14..34], |y| <= 18`, `~375..420`), flanking dark tray
+  channels (`~135`), rear contact bay (`x in [-48..-14]`, `~185`), and rail-lifted
+  air-gap drop (`~68`). Off-center or angled reverse entries therefore produce
+  asymmetric rear cliff transitions (`RL < 300` vs. `RR >= 300`).
+- **Transient lateral bump vs. sustained roll:** One-tick moving bumps on flat
+  hardwood (`0.24 g`, seed `1301`) or at the front ramp lip (`0.18..0.26 g`,
+  seeds `1302`, `1308`) clear immediately when braked to rest (`|ay| < 0.08 g`),
+  whereas sustained rail-climb roll (`±0.26 g`, seeds `1305`, `1307`) persists
+  at rest until forward pullout.
+- **Yaw deflection & low-roll ramp twist:** Asymmetric one-sided rear ramp
+  contact injects bounded yaw deflection (`rail_deflect_rad_s`). Seed `1306`
+  models low-roll ramp twist (`|ay| < 0.08 g`, snagged tread 25% crawl / free
+  tread 85% slip, strong yaw twist) to exercise yaw-deflection snag detection
+  without a lateral-roll trigger.
+- **Nose-down ramp-bridge pitch and outward reverse ToF:** While rear treads
+  climb the ramp with front treads still on the lower floor (`rear_on_ramp &&
+  !front_on_ramp`), chassis pitch drops nose-down (`bridge_pitch_drop_rad`,
+  driving `accel_g[2]` negative) and outward-facing VL53L0X ToF sees strong
+  close hardwood floor return (`~82..105 mm` at `2,800..9,400 MCPS`, crossing
+  `filtered_range_mm() < 105`). Once front wheels climb onto the ramp, chassis
+  pitch levels (`settled_pitch_drop_rad ≈ 0.14 rad`, `accel_g[2] ≈ +0.03 g`)
+  and ToF relaxes to `~132 mm @ ~950 MCPS` (filtered out as `None`).
+
+### Seed table (`1300..=1308`)
+
+| Seed | Label | Role | Start `(x, y, yaw)` | Focus |
+| --- | --- | --- | --- | --- |
+| `1300` | `ramp_clean_center` | Positive baseline | `(215, 0, 180°)` | Symmetric rear IR lip -> stripe bounce -> bridge pitch/ToF -> seated |
+| `1301` | `ramp_transient_floor_bump` | Positive / bump recovery | `(215, +4, -179°)` | Moving `0.24 g` flat-floor bump at `x=160` clearing at rest |
+| `1302` | `ramp_lip_bump_and_asymmetry` | Stress / lip transition | `(218, +14, -176°)` | Slight `+Y` offset + `0.18 g` lip bump + asymmetric rear IR + deflection |
+| `1303` | `ramp_offset_pos30_align` | Stress / `+30 mm` align | `(220, +30, -174°)` | `+30 mm` standoff tray alignment + full ramp model |
+| `1304` | `ramp_offset_neg30_align` | Stress / `-30 mm` align | `(220, -30, +174°)` | `-30 mm` standoff tray alignment + full ramp model |
+| `1305` | `ramp_neg_sustained_rail_climb` | Negative control | `(185, +24, 174°)` | Off-axis rail snag with sustained `-0.26 g` roll + lifted IR drop |
+| `1306` | `ramp_neg_low_roll_twist` | Negative control | `(185, -24, -174°)` | Off-axis low-roll (`<0.08 g`) ramp twist with strong yaw deflection |
+| `1307` | `ramp_neg_bridge_tof_pullout` | Negative control | `(190, +26, 175°)` | Rail snag while bridging ramp step (persisted close ToF during pullout) |
+| `1308` | `ramp_neg_lip_roll_false_abort` | Negative control | `(212, +6, -178°)` | Strong `0.26 g` transient bump right at first rear lip drop |
