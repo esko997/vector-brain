@@ -56,3 +56,33 @@ Record dock counts and terminal reasons for each model separately. Several cases
 | 2100–2119 | 90 mm | 51 mm | 8% slower |
 
 These approximate positions come from encoder displacement. A change in traction can alter encoder distance without the same change in chassis position. Each variant changes several parameters together. This suite tests sensitivity to the combined changes. Use the loopback fixture to exercise scheduler timing and pulse settling. Use the original stress cases for misplaced tags, partial contact, long bright bands, stalled treads and roll. None of the simulated cases qualifies a physical route for unsupervised travel.
+
+## Check a dim printed charger
+
+Use an isolated loopback run to test the schedule and simulated body together. The second command hides the print, keeps the backplate in view and removes valid infrared ranges. It checks the failure count, the absence of blind translation and that no grid cell changes outside the driven strip.
+
+```sh
+node scripts/test-dock-cycles.mjs target/release/vector-brain target/release/vector-sim --short-survey --require-tag --field-tray --no-stripe --sensor=third --power-check --trace
+node scripts/test-dock-cycles.mjs target/release/vector-brain target/release/vector-sim --short-survey --require-tag --field-tray --no-stripe --hide-tag --weak-ir
+```
+
+For faster comparisons, use the same initial conditions with individual JPEGs and stationary bursts. The stream suite has 40 starts. The varied suite has 72 per batch. Compare each seed within its own suite, batch and sensor setting.
+
+```sh
+for profile in full half third quarter
+do
+  target/release/vector-sim --stream-approach --require-tag --sensor="$profile" --report "/tmp/single-$profile.json"
+  target/release/vector-sim --stream-approach --require-tag --sensor="$profile" --stack --report "/tmp/stack-$profile.json"
+done
+target/release/vector-sim --varied-approach --varied-batch 91 --require-tag --sensor=quarter --stack --report /tmp/varied-stack.json
+```
+
+`full` uses the original render. The three darker profiles scale the signal by 0.50, 0.33 or 0.25 and add temporal noise and a repeating sensor pattern before one quality-62 JPEG encode. The fractions describe a digital stress test. They do not measure ambient illumination, simulate automatic exposure or predict the room's brightness. The encoder, body and physics random streams stay independent of this noise.
+
+`--stack` supplies acquisition timestamps and exercises the production camera stack. The simulator approximates the motion check using 100 ms encoder updates, yaw rate, frame age and lamp state. The live controller also uses head and body motion and link freshness. Inspect `hw_diag.stacked_frames` and `max_stack_depth` to see how often a burst contributed. Each consumed burst is a single observation. Overlapping images cannot supply both votes for a turn.
+
+During a stationary marked search the controller can reread a small dark print at 400 × 300. A filtered and an unfiltered reading must agree on ID 0, with at most one corrected bit in total. This supplies a search bearing only. A separate check looks for the physical backplate after the robot has braked near an identified charger. Paper alone cannot authorize a reverse. Neither retry changes the normal tag requirement, range checks or power confirmation.
+
+For offline diagnostics, build `cargo build --release --locked -p vector-brain --example dock_replay`. Run `target/release/examples/dock_replay - --dim-search --pitch 0.2 IMAGE.jpg` to test the search path or substitute `--dim-plate` for the close check. Pass the actual head pitch in radians. Add `--stationary` only for a time-ordered burst from the same pose and light setting. The replay shows what the decoder saw. Use the simulator to test what the controller did.
+
+See [Returns around furniture](table-return.md) for approaches from farther away.
