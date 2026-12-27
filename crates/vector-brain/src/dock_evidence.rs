@@ -117,7 +117,14 @@ pub fn rail_aim(p: ChargerPose3D) -> Option<f32> {
 
 /// Effective offset fitted from changes in bearing across paired stationary
 /// views on either side of a pivot. It is specific to this camera model.
-const LENS_AHEAD_MM: f32 = 34.0;
+pub(crate) const LENS_AHEAD_MM: f32 = 34.0;
+
+/// The measured pivot translated about 6-9 mm during a half turn. A
+/// little lead also leaves room to steer before the rear reaches the ramp.
+pub(crate) const STAGING_LEAD_MM: f32 = 12.0;
+pub(crate) fn pivot_error(p: ChargerPose3D) -> f32 {
+    p.lateral_mm - LENS_AHEAD_MM * p.normal_yaw_rad.sin() - STAGING_LEAD_MM
+}
 
 /// Pin a point in the slot, then recompute the required heading after the
 /// differential-drive pivot has moved the center of the chassis. Keep this
@@ -166,20 +173,36 @@ impl TurnAim {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Maneuver {
+    Setback,
+    Recenter,
+    StripeTurn,
+    PlaqueTurn,
+}
+
 /// A second view must be distinct, later, and geometrically consistent with
 /// the first. A small change of sign around zero lateral error is harmless.
 #[derive(Debug, Default, Clone)]
-pub struct StandoffViews(Option<(u64, u64, ChargerPose3D)>);
+pub struct StandoffViews(Option<(u64, u64, ChargerPose3D, Maneuver)>);
 
 impl StandoffViews {
-    pub fn accept(&mut self, v: &VisionOverlay, p: ChargerPose3D) -> Option<ChargerPose3D> {
+    pub(crate) fn accept(
+        &mut self,
+        v: &VisionOverlay,
+        p: ChargerPose3D,
+        motion: Maneuver,
+    ) -> Option<ChargerPose3D> {
         let previous = self.0;
-        if previous.is_some_and(|(id, time, _)| v.frame_seq <= id || v.frame_ms <= time) {
+        if previous.is_some_and(|(id, time, _, _)| v.frame_seq <= id || v.frame_ms <= time) {
             return None;
         }
-        self.0 = Some((v.frame_seq, v.frame_ms, p));
-        let (_, time, q) = previous?;
-        if v.frame_ms - time > 850
+        self.0 = Some((v.frame_seq, v.frame_ms, p, motion));
+        let (_, time, q, old_motion) = previous?;
+        if motion != old_motion
+            || v.frame_ms - time > 850
+            || (matches!(motion, Maneuver::StripeTurn | Maneuver::Recenter)
+                && (pivot_error(p) - pivot_error(q)).abs() > 9.0)
             || (p.tx_mm - q.tx_mm).abs() > 6.0
             || (p.tz_mm - q.tz_mm).abs() > 13.0
             || (p.lateral_mm - q.lateral_mm).abs() > 20.0

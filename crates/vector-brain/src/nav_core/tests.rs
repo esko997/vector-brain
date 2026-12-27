@@ -754,3 +754,101 @@ fn stationary_head_leveling_adapts_before_search_with_no_pulses_while_driving() 
         }
     }
 }
+
+#[test]
+fn reject_distant_side_on_furniture_fits_without_moving_towards_them() {
+    for (dist, fwd, lat, cx) in [(354., 171., -310., 0.06), (517., 279., -435., 0.82)] {
+        let mut c = DockingController {
+            active: true,
+            stage: DockStage::Searching,
+            ..Default::default()
+        };
+        let mut v = image(1, 300, lat);
+        v.charger_dist_mm = dist;
+        v.charger_cx_norm = cx;
+        let p = v.charger_pose_3d.as_mut().unwrap();
+        p.dist_mm = dist;
+        p.forward_mm = fwd;
+        let a = step(&mut c, 300, &TelemetryFrame::default(), &v);
+        assert!(a.motors.is_none_or(|(l, r, ..)| l + r <= 0.0));
+        assert_eq!(c.stage, DockStage::Searching);
+    }
+}
+
+#[test]
+fn slipping_on_a_second_approach_cannot_drive_toward_the_plaque() {
+    let mut c = DockingController {
+        active: true,
+        retries: 1,
+        stage: DockStage::Approaching,
+        ..Default::default()
+    };
+    let mut v = image(1, 300, 1.0);
+    v.visual_slip = true;
+    let a = step(&mut c, 300, &TelemetryFrame::default(), &v);
+    assert!(a.stop_motors && a.motors.is_none());
+    assert_eq!(c.stage, DockStage::Searching);
+}
+
+#[test]
+fn agreeing_images_must_also_support_the_same_maneuver() {
+    let mut views = StandoffViews::default();
+    let mut p = ChargerPose3D {
+        tx_mm: 10.,
+        tz_mm: 200.,
+        lateral_mm: 14.,
+        ..Default::default()
+    };
+    for (seq, action, lat, ok) in [
+        (1, Maneuver::PlaqueTurn, 14., false),
+        (2, Maneuver::StripeTurn, 14., false),
+        (3, Maneuver::Recenter, 24., false),
+        (4, Maneuver::Recenter, 36., false),
+        (5, Maneuver::Recenter, 32., true),
+    ] {
+        p.lateral_mm = lat;
+        let v = image(seq, 200 * seq, lat);
+        assert_eq!(views.accept(&v, p, action).is_some(), ok);
+    }
+}
+
+#[test]
+fn fitted_tray_at_real_standoffs_distinguishes_the_two_entries() {
+    for (tx, tz, lat, phi, expected) in [
+        (32.0, 218.6, -12.5, -0.10, DockStage::AlignCenterline),
+        (24.9, 178.2, 10.9, -0.20, DockStage::Spinning180),
+    ] {
+        let mut c = DockingController {
+            active: true,
+            stage: DockStage::Approaching,
+            ..Default::default()
+        };
+        let mut m = SpatialMap::default();
+        m.pose.yaw_rad = std::f32::consts::PI;
+        for seq in [1, 2] {
+            let mut v = image(seq, 200 * seq, 0.);
+            let p = v.charger_pose_3d.as_mut().unwrap();
+            p.tx_mm = tx;
+            p.tz_mm = tz;
+            p.dist_mm = tx.hypot(tz);
+            p.forward_mm = tz;
+            v.tray = Some(crate::tray_stripe::StripeEstimate {
+                lateral_mm: lat,
+                normal_yaw_rad: phi,
+                lateral_half_widths: lat / 16.,
+                vp_px: (180., 125.),
+                inlier_rows: 24,
+                span_ratio: 0.6,
+                edge_rms_px: 0.36,
+                contrast_gray: 48.,
+                width_slope: 0.43,
+                confidence: 0.85,
+            });
+            c.step(200 * seq, &TelemetryFrame::default(), &v, true, 0.2, None, &mut m);
+            assert_eq!(c.stage, if seq == 1 { DockStage::Approaching } else { expected });
+        }
+        if expected == DockStage::AlignCenterline {
+            assert!(c.align_goal_xy.0 > 45. && c.align_goal_xy.1 > 0.);
+        }
+    }
+}

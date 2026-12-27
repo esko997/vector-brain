@@ -2,7 +2,10 @@
 //! Shared verbatim between the real `vector-brain` autonomy loop and the headless `vector-sim`
 //! physics simulator so every improvement tested in simulation runs identically on the real robot.
 
-use crate::dock_evidence::{rail_aim, tray_pose, ContactDwell, PoseEvidence, StandoffViews, TurnAim};
+use crate::dock_evidence::{
+    pivot_error, rail_aim, tray_pose, ContactDwell, Maneuver, PoseEvidence, StandoffViews,
+    TurnAim, LENS_AHEAD_MM, STAGING_LEAD_MM,
+};
 use crate::map::{normalize_angle, SpatialMap};
 use crate::state::{AutonomyMode, VisionOverlay};
 use crate::vision::VisualFingerprint;
@@ -535,6 +538,9 @@ impl DockingController {
                 if let Some(p) = vis.charger_pose_3d {
                     p.reproj_err_px <= 2.5 && p.forward_mm > 0.0 && p.forward_mm.is_finite()
                         && p.lateral_mm.is_finite()
+                        // Oblique furniture edges in two real scans fitted
+                        // a plane whose lateral offset exceeded its depth.
+                        && !(p.lateral_mm.abs() > 240.0 && p.lateral_mm.abs() > 1.2 * p.forward_mm)
                 } else {
                     let dx = charger_pose.x_mm - pose.x_mm;
                     let dy = charger_pose.y_mm - pose.y_mm;
@@ -613,7 +619,16 @@ impl DockingController {
                     act.motors = Some((0.0, 0.0, -0.70, 0.0, 220));
                 }
                 if settled && ((at_target && age >= 450) || age >= 4600) {
-                    let bear = (charger_pose.y_mm - pose.y_mm).atan2(charger_pose.x_mm - pose.x_mm);
+                    let dx = charger_pose.x_mm - pose.x_mm;
+                    let dy = charger_pose.y_mm - pose.y_mm;
+                    // After encoder slip, the map may put the chassis behind
+                    // the plaque. Bias just the first sweep by the dock normal.
+                    let behind = dx * charger_pose.yaw_rad.cos() + dy * charger_pose.yaw_rad.sin();
+                    let bear = if behind > 60.0 && dx.hypot(dy) < 800.0 {
+                        charger_pose.yaw_rad + std::f32::consts::PI
+                    } else {
+                        dy.atan2(dx)
+                    };
                     let err = normalize_angle(bear - pose.yaw_rad);
                     self.search_dir = if err.abs() > 0.12 { err.signum() } else { 1.0 };
                     self.stage = DockStage::Searching;
@@ -772,20 +787,18 @@ impl DockingController {
                     }
                     return act;
                 }
-                // Fast visual-slip snag escape OR 18s approach stall escape -> back clear!
+                // RetryPullout assumes that the back of the robot faces
+                // the dock. It drives forward, so never enter it while facing
+                // a close plaque on a repeat approach.
                 if vis.visual_slip || now_ms.saturating_sub(self.stage_since_ms) > 18_000 {
-                    self.retry_anchor_yaw = pose.yaw_rad;
-                    self.stage = DockStage::RetryPullout;
+                    act.stop_motors = true;
+                    self.stage = DockStage::Searching;
                     self.stage_since_ms = now_ms;
+                    self.search_last_yaw = None;
+                    self.standoff = StandoffViews::default();
+                    self.evidence = PoseEvidence::default();
                     act.dock_stage = Some(self.stage.as_str());
-                    act.log = Some((
-                        "dock",
-                        if vis.visual_slip {
-                            "Visual wheel-slip snag during approach -> backing clear to re-align".to_string()
-                        } else {
-                            "Approach stalled (>18s) -> backing clear to re-align".to_string()
-                        },
-                    ));
+                    act.log = Some(("dock", "Approach stalled, stopping for a new view".into()));
                     return act;
                 }
                 self.approach_lost_since_ms = None;
@@ -815,7 +828,7 @@ impl DockingController {
                     && fresh_pose_3d.is_some_and(|p| p.dist_mm < 165. && p.tz_mm > 60.) {
                     act.stop_motors = true;
                     act.dock_stage = Some("confirming_standoff");
-                    if self.standoff.accept(vis, fresh_pose_3d.unwrap()).is_some() {
+                    if self.standoff.accept(vis, fresh_pose_3d.unwrap(), Maneuver::Setback).is_some() {
                         self.clearance_start = Some((now_ms,
                             [telem.encoders[0].pos, telem.encoders[1].pos], pose.yaw_rad));
                         self.clearance_count += 1;
@@ -847,17 +860,17 @@ impl DockingController {
                     p.forward_mm <= 245.0 && p.lateral_mm.abs() <= 20.0
                         && p.reproj_err_px <= 1.35 && rail_aim(p).is_some()
                 });
-                // Move the pivot onto the stripe before a long reverse. A
-                // lateral shift of about 6 mm during the turn was observed
-                // repeatedly on the uneven treads. Target that much lead.
+                // Require agreement on the maneuver as well as the pose.
+                // Alternating stripe and plaque fits can place the robot on
+                // opposite sides of the entry window on successive frames.
                 if let Some(p) = stripe.filter(|_| cx.abs() <= 0.21 && est_dist <= 246.0) {
-                    let off = p.lateral_mm - 34.0*p.normal_yaw_rad.sin() - 6.0;
-                    if off.abs() > 16.0 {
+                    let off = pivot_error(p);
+                    if off.abs() > 11.0 {
                         if self.align_maneuvers >= 3 {
                             self.reset();
                             return failed_stop("tray_off_axis");
                         }
-                        let Some(pair) = self.standoff.accept(vis,p) else {
+                        let Some(pair) = self.standoff.accept(vis, p, Maneuver::Recenter) else {
                             act.stop_motors = true;
                             act.dock_stage = Some("checking_axis");
                             return act;
@@ -868,10 +881,17 @@ impl DockingController {
                             pose.x_mm + fwd*c + right*s,
                             pose.y_mm + fwd*s - right*c,
                         );
-                        let fwd = pair.tz_mm + 34.0;
-                        self.align_charger_xy = point(fwd,pair.tx_mm);
-                        self.align_goal_xy = point(fwd - 275.0*cn + 6.0*sn,
-                            pair.tx_mm + 275.0*sn + 6.0*cn);
+                        // Leave enough longitudinal room for a diagonal
+                        // setback instead of trying to turn nearly sideways
+                        // while hemmed in by the sides of the alcove.
+                        let fwd = pair.tz_mm + LENS_AHEAD_MM;
+                        let gap = (55.0 + 0.55 * pivot_error(pair).abs()).min(92.0);
+                        let stand = (pair.forward_mm + LENS_AHEAD_MM * cn + gap).clamp(240.0, 328.0);
+                        self.align_charger_xy = point(fwd, pair.tx_mm);
+                        self.align_goal_xy = point(
+                            fwd - stand * cn + STAGING_LEAD_MM * sn,
+                            pair.tx_mm + stand * sn + STAGING_LEAD_MM * cn,
+                        );
                         self.align_turning_to_charger=false;
                         self.tray_alignment=true;
                         self.align_maneuvers+=1;
@@ -996,7 +1016,8 @@ impl DockingController {
                 self.rejected_since = None;
                 if spin_candidate {
                     let sight = if let Some(p) = fresh_pose_3d {
-                        let Some(pair) = self.standoff.accept(vis, p) else {
+                        let motion = if stripe.is_some() { Maneuver::StripeTurn } else { Maneuver::PlaqueTurn };
+                        let Some(pair) = self.standoff.accept(vis, p, motion) else {
                             act.stop_motors = true;
                             act.dock_stage = Some("confirming_standoff");
                             return act;
@@ -1130,8 +1151,8 @@ impl DockingController {
                         let rev_err = normalize_angle(des_yaw + std::f32::consts::PI - pose.yaw_rad);
                         if self.tray_alignment && dist < 155. && rev_err.abs() < 1.25
                             && rev_err.abs() > 0.22 {
-                            let spd = 0.395 * rev_err.signum();
-                            act.motors = Some((-spd,spd,0.,0.,120));
+                            let spd = 0.46 * rev_err.signum();
+                            act.motors = Some((-spd, spd, 0.0, 0.0, 110));
                         } else if dist < 200.0 && rev_err.abs() < 0.55 {
                             if telem.cliff_mask != 0 || telem.cliff_gray_mask != 0
                                 || telem.cliffs[2..].iter().any(|&v| v<300) {
@@ -1139,7 +1160,8 @@ impl DockingController {
                                 return failed_stop("staging_blocked");
                             }
                             let corr = (rev_err * 0.45).clamp(-0.10, 0.10);
-                            let spd = (0.42 * batt_boost).min(0.54);
+                            let base = if self.tray_alignment { 0.47 } else { 0.42 };
+                            let spd = (base * batt_boost).min(0.54);
                             act.motors = Some((
                                 (-spd - corr).clamp(-0.60, -0.32),
                                 (-spd + corr).clamp(-0.60, -0.32),
