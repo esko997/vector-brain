@@ -1,0 +1,85 @@
+# Hardware-fidelity alcove simulation (`--hardware-alcove`)
+
+`--hardware-alcove` is an opt-in, deterministic 10-seed stress suite for `vector-sim`
+(`seeds 1100..=1109`) that layers measured physical robot characteristics onto the
+existing `alcove_4leg_table` scene without modifying the 54 legacy benchmark seeds
+or the 6 `--direct-alcove` seeds.
+
+```bash
+target/release/vector-sim --hardware-alcove
+target/release/vector-sim --cnn "$MODEL" --hardware-alcove --report "$OUT/hw-cnn.json"
+target/release/vector-sim --hardware-alcove --trace-seed 1106
+target/release/vector-sim --hardware-alcove --svg "$OUT/hw-alcove.svg"
+```
+
+All legacy runs keep `SimConfig.hardware = None` and retain their exact original
+physics, contact windows, camera cadence, and JSON report shape.
+
+## Modeled hardware mechanisms
+
+- **Wheel asymmetry and effective wheelbase:** Measured right/left wheel ratios
+  (`R/L` in `1.18..1.22`) and skid-steer effective wheelbase (`82..85 mm`, nominal
+  `84 mm`, vs. legacy `90 mm`).
+- **Camera delay and repeated-frame cadence:** `3-4 Hz` capture with `200-300 ms`
+  pipeline delay and deterministic `300-600 ms` inter-frame delivery gaps during
+  which `VisionOverlay` repeats the previous `frame_seq` and `frame_ms`. Dim alcove
+  luma is capped at `11.0`.
+- **Flat-floor cliffs and isolated lateral IMU shocks:** Flat hardwood produces
+  high cliff readings (`~[705, 815, 655, 660]`, rear sensors well above `300`) with
+  intermittent 1-tick lateral accelerometer shocks (`±0.23..0.26 g`) while wheels
+  are moving. When braked to rest on flat floor, `accel_g[1]` returns to its static
+  baseline (`~ -0.028 g`, `< 0.12 g`), exercising brake-and-resample recovery.
+- **Charger ramp cliff and pitch transition:** Once rear cliff sensors cross onto
+  the matte-black charger ramp, rear cliffs drop below `300` (`~130 / 260`) and
+  `accel_g[2]` shifts (`~ +0.205 g -> +0.085 g`). Gyro yaw rate is projected onto
+  the unit gravity vector so `(gyro · accel) / |accel|` matches true yaw rate.
+- **One-wheel rail snag edge cases:** Reversing into either raised side rail pins
+  the snagged tread (`Δenc = 0`), lets the opposite tread slip (`75%`), twists yaw
+  around the pinned corner, and holds sustained same-sign roll (`±0.26 g`) even
+  when braked to rest until the robot pulls forward off the rail.
+- **Braking coast, momentary contact bounce, and strict scoring:** First full
+  contact models brief braking coast (`4.5 mm`). Edge-case seed `1109` injects a
+  momentary `200 ms` full contact that recoils into partial (`2.2 V`) contact.
+  Hardware scoring rejects failed limits (`dock_failed_reason` / `nav_failed_reason`),
+  `already_on_power`, partial/bounced touches, and sub-5 s dwell intervals.
+
+## Provisional dimensions
+
+The following dock and chassis geometry constants in `crates/vector-sim/src/world.rs`
+are **provisional** (inferred from existing `ChargerDock` geometry and live encoder
+deltas, pending physical caliper measurement):
+
+| Constant | Value | Meaning |
+| --- | --- | --- |
+| `PROVISIONAL_DOCK_BACKPLATE_X_MM` | `-48.0 mm` | Charger backplate plane |
+| `PROVISIONAL_RAIL_FRONT_X_MM` | `34.0 mm` | Raised side-rail front mouth |
+| `PROVISIONAL_RAIL_HALF_OPENING_MM` | `38.0 mm` | Half-width of `76 mm` inner rail opening |
+| `PROVISIONAL_BODY_HALF_WIDTH_MM` | `28.0 mm` | Half-width of `56 mm` tread outer span |
+| `PROVISIONAL_NOMINAL_CLEARANCE_MM` | `10.0 mm` | Nominal lateral half-clearance (`±10 mm`) |
+| `PROVISIONAL_RAMP_LIP_X_MM` | `60.0 mm` | Matte-black ramp front edge (~88 mm rear travel to `x=0`) |
+| `PROVISIONAL_RAMP_HALF_WIDTH_MM` | `52.0 mm` | Outer dock base half-width |
+
+## Seed table (`1100..=1109`)
+
+| Seed | Label | Start `(x, y, yaw)` | `R/L` | Camera lag / gaps | Focus |
+| --- | --- | --- | --- | --- | --- |
+| `1100` | `gate2_head_on` | `(195, 0, 180°)` | `1.20` | `200 ms` / `300-500 ms` | Gate 2 head-on near dock |
+| `1101` | `standoff_slight_offset` | `(210, -8, -172°)` | `1.21` | `200 ms` / `300-600 ms` | Slight standoff offset + 600 ms repeat |
+| `1102` | `angled_right_alcove` | `(230, -35, -162°)` | `1.19` | `200 ms` / `300-600 ms` | Angled right-side alcove entry |
+| `1103` | `turned_acquire_near` | `(238, 7, -120°)` | `1.20` | `200 ms` / `300-500 ms` | Turned near-dock acquisition |
+| `1104` | `left_offset_high_asym` | `(179, 39, 163°)` | `1.22` | `200 ms` / `300-500 ms` | Left offset + high wheel asymmetry |
+| `1105` | `deep_left_high_lag` | `(166, 60, 164°)` | `1.20` | `300 ms` / `300-600 ms` | Deep left offset + 300 ms camera delay |
+| `1106` | `rail_snag_left_edge` | `(185, 28, 174°)` | `1.22` | `200 ms` / `300-500 ms` | Left (`+Y`) rail-snag edge case |
+| `1107` | `rail_snag_right_edge` | `(185, -28, -174°)` | `1.18` | `200 ms` / `300-500 ms` | Right (`-Y`) rail-snag edge case |
+| `1108` | `floor_shock_storm` | `(205, 12, 176°)` | `1.20` | `200 ms` / `300-600 ms` | Frequent flat-floor lateral IMU shocks |
+| `1109` | `brake_bounce_partial` | `(195, 4, 179°)` | `1.20` | `200 ms` / `300-500 ms` | Momentary contact bounce -> partial limit |
+
+## Per-seed diagnostics
+
+Each hardware trial prints and serializes (`hw_diag` in `--report` JSON) its
+`label`, `wheel_ratio_r_over_l`, `wheelbase_mm`, `provisional_clearance_mm`,
+`frames_delivered`, `repeated_frame_ticks`, `max_frame_gap_ms`,
+`floor_imu_shocks`, `roll_brakes_seen`, `ramp_entries`,
+`one_wheel_rail_snags` (`left_rail_snags` / `right_rail_snags`),
+`momentary_contact_bounces`, `partial_contact_ticks`, `failed_reason`, and
+`within_provisional_10mm`.

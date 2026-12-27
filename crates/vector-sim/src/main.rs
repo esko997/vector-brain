@@ -7,7 +7,7 @@ mod sim;
 mod train_cnn;
 mod world;
 
-use sim::{run_homing_dock_trial, SimConfig, TrialResult};
+use sim::{run_homing_dock_trial, HardwareProfile, SimConfig, TrialResult};
 use world::World;
 
 fn build_benchmark_suite() -> Vec<(World, SimConfig)> {
@@ -51,6 +51,7 @@ fn build_benchmark_suite() -> Vec<(World, SimConfig)> {
                 tread_slip_on_collision: true,
                 direct_dock: false,
                 trace: false,
+                hardware: None,
             },
         ));
     }
@@ -99,6 +100,7 @@ fn build_benchmark_suite() -> Vec<(World, SimConfig)> {
                 tread_slip_on_collision: true,
                 direct_dock: false,
                 trace: false,
+                hardware: None,
             },
         ));
     }
@@ -141,6 +143,7 @@ fn build_benchmark_suite() -> Vec<(World, SimConfig)> {
                 tread_slip_on_collision: true,
                 direct_dock: false,
                 trace: false,
+                hardware: None,
             },
         ));
     }
@@ -190,6 +193,7 @@ fn build_benchmark_suite() -> Vec<(World, SimConfig)> {
                 tread_slip_on_collision: true,
                 direct_dock: false,
                 trace: false,
+                hardware: None,
             },
         ));
     }
@@ -232,6 +236,7 @@ fn build_benchmark_suite() -> Vec<(World, SimConfig)> {
                 tread_slip_on_collision: true,
                 direct_dock: false,
                 trace: false,
+                hardware: None,
             },
         ));
     }
@@ -274,6 +279,7 @@ fn build_benchmark_suite() -> Vec<(World, SimConfig)> {
                 tread_slip_on_collision: true,
                 direct_dock: false,
                 trace: false,
+                hardware: None,
             },
         ));
     }
@@ -316,6 +322,7 @@ fn build_benchmark_suite() -> Vec<(World, SimConfig)> {
                 tread_slip_on_collision: true,
                 direct_dock: false,
                 trace: false,
+                hardware: None,
             },
         ));
     }
@@ -358,6 +365,7 @@ fn build_benchmark_suite() -> Vec<(World, SimConfig)> {
                 tread_slip_on_collision: true,
                 direct_dock: false,
                 trace: false,
+                hardware: None,
             },
         ));
     }
@@ -400,6 +408,7 @@ fn build_benchmark_suite() -> Vec<(World, SimConfig)> {
                 tread_slip_on_collision: true,
                 direct_dock: false,
                 trace: false,
+                hardware: None,
             },
         ));
     }
@@ -470,6 +479,281 @@ fn direct_alcove_suite() -> Vec<(World, SimConfig)> {
             c.max_sim_secs = 105.;
             (World::alcove_4leg_table(8.), c)
         }).collect()
+}
+
+/// Opt-in hardware alcove stress suite (`--hardware-alcove`): 10 deterministic seeds reproducing
+/// Gate 2 near-dock starts with measured wheel asymmetry (R/L ~1.18-1.22, wheelbase ~84mm),
+/// 3-4 Hz camera cadence with 300-600ms repeated-frame intervals, dim alcove luma cap,
+/// flat-floor high rear cliffs with intermittent lateral IMU shocks, ramp cliff/pitch drop,
+/// one-wheel rail-snag edge cases, and momentary brake-contact bounce.
+/// Rail/chassis clearance (±10mm) and ramp lip dimensions are provisional pending caliper verification.
+fn hardware_alcove_suite() -> Vec<(World, SimConfig)> {
+    struct SeedSpec {
+        seed: u64,
+        label: &'static str,
+        x_mm: f32,
+        y_mm: f32,
+        yaw_deg: f32,
+        left_scale: f32,
+        right_scale: f32,
+        wheelbase_mm: f32,
+        cam_delay_ticks: usize,
+        intervals: [u64; 8],
+        shock_period: u64,
+        shock_phase: u64,
+        shock_g: f32,
+        momentary_bounce_ticks: Option<u32>,
+        bounce_to_partial: bool,
+    }
+
+    let specs = [
+        SeedSpec {
+            seed: 1100,
+            label: "gate2_head_on",
+            x_mm: 195.0,
+            y_mm: 0.0,
+            yaw_deg: 180.0,
+            left_scale: 0.91,
+            right_scale: 1.09,
+            wheelbase_mm: 84.0,
+            cam_delay_ticks: 2,
+            intervals: [3, 3, 3, 4, 3, 5, 3, 4],
+            shock_period: 17,
+            shock_phase: 6,
+            shock_g: 0.25,
+            momentary_bounce_ticks: None,
+            bounce_to_partial: false,
+        },
+        SeedSpec {
+            seed: 1101,
+            label: "standoff_slight_offset",
+            x_mm: 210.0,
+            y_mm: -8.0,
+            yaw_deg: -172.0,
+            left_scale: 0.905,
+            right_scale: 1.095,
+            wheelbase_mm: 83.0,
+            cam_delay_ticks: 2,
+            intervals: [3, 3, 4, 3, 5, 3, 4, 6],
+            shock_period: 19,
+            shock_phase: 5,
+            shock_g: 0.24,
+            momentary_bounce_ticks: None,
+            bounce_to_partial: false,
+        },
+        SeedSpec {
+            seed: 1102,
+            label: "angled_right_alcove",
+            x_mm: 230.0,
+            y_mm: -35.0,
+            yaw_deg: -162.0,
+            left_scale: 0.915,
+            right_scale: 1.085,
+            wheelbase_mm: 85.0,
+            cam_delay_ticks: 2,
+            intervals: [3, 4, 3, 3, 5, 3, 3, 6],
+            shock_period: 16,
+            shock_phase: 7,
+            shock_g: 0.26,
+            momentary_bounce_ticks: None,
+            bounce_to_partial: false,
+        },
+        SeedSpec {
+            seed: 1103,
+            label: "turned_acquire_near",
+            x_mm: 238.0,
+            y_mm: 7.0,
+            yaw_deg: -120.0,
+            left_scale: 0.91,
+            right_scale: 1.09,
+            wheelbase_mm: 84.0,
+            cam_delay_ticks: 2,
+            intervals: [3, 3, 3, 4, 3, 5, 3, 4],
+            shock_period: 18,
+            shock_phase: 4,
+            shock_g: 0.25,
+            momentary_bounce_ticks: None,
+            bounce_to_partial: false,
+        },
+        SeedSpec {
+            seed: 1104,
+            label: "left_offset_high_asym",
+            x_mm: 179.0,
+            y_mm: 39.0,
+            yaw_deg: 163.0,
+            left_scale: 0.90,
+            right_scale: 1.10,
+            wheelbase_mm: 82.0,
+            cam_delay_ticks: 2,
+            intervals: [3, 3, 4, 3, 5, 3, 4, 5],
+            shock_period: 21,
+            shock_phase: 8,
+            shock_g: 0.24,
+            momentary_bounce_ticks: None,
+            bounce_to_partial: false,
+        },
+        SeedSpec {
+            seed: 1105,
+            label: "deep_left_high_lag",
+            x_mm: 166.0,
+            y_mm: 60.0,
+            yaw_deg: 164.0,
+            left_scale: 0.91,
+            right_scale: 1.09,
+            wheelbase_mm: 84.0,
+            cam_delay_ticks: 3,
+            intervals: [3, 3, 4, 3, 5, 3, 4, 6],
+            shock_period: 23,
+            shock_phase: 9,
+            shock_g: 0.25,
+            momentary_bounce_ticks: None,
+            bounce_to_partial: false,
+        },
+        SeedSpec {
+            seed: 1106,
+            label: "rail_snag_left_edge",
+            x_mm: 185.0,
+            y_mm: 28.0,
+            yaw_deg: 174.0,
+            left_scale: 0.90,
+            right_scale: 1.10,
+            wheelbase_mm: 83.0,
+            cam_delay_ticks: 2,
+            intervals: [3, 3, 4, 3, 4, 3, 5, 3],
+            shock_period: 25,
+            shock_phase: 11,
+            shock_g: 0.23,
+            momentary_bounce_ticks: None,
+            bounce_to_partial: false,
+        },
+        SeedSpec {
+            seed: 1107,
+            label: "rail_snag_right_edge",
+            x_mm: 185.0,
+            y_mm: -28.0,
+            yaw_deg: -174.0,
+            left_scale: 0.92,
+            right_scale: 1.09,
+            wheelbase_mm: 85.0,
+            cam_delay_ticks: 2,
+            intervals: [3, 3, 4, 3, 4, 3, 5, 3],
+            shock_period: 25,
+            shock_phase: 11,
+            shock_g: 0.23,
+            momentary_bounce_ticks: None,
+            bounce_to_partial: false,
+        },
+        SeedSpec {
+            seed: 1108,
+            label: "floor_shock_storm",
+            x_mm: 205.0,
+            y_mm: 12.0,
+            yaw_deg: 176.0,
+            left_scale: 0.91,
+            right_scale: 1.09,
+            wheelbase_mm: 84.0,
+            cam_delay_ticks: 2,
+            intervals: [3, 3, 3, 4, 3, 5, 3, 6],
+            shock_period: 9,
+            shock_phase: 3,
+            shock_g: 0.26,
+            momentary_bounce_ticks: None,
+            bounce_to_partial: false,
+        },
+        SeedSpec {
+            seed: 1109,
+            label: "brake_bounce_partial",
+            x_mm: 195.0,
+            y_mm: 4.0,
+            yaw_deg: 179.0,
+            left_scale: 0.91,
+            right_scale: 1.09,
+            wheelbase_mm: 84.0,
+            cam_delay_ticks: 2,
+            intervals: [3, 3, 3, 4, 3, 4, 3, 5],
+            shock_period: 29,
+            shock_phase: 13,
+            shock_g: 0.23,
+            momentary_bounce_ticks: Some(2),
+            bounce_to_partial: true,
+        },
+    ];
+
+    specs
+        .into_iter()
+        .map(|s| {
+            let hw = HardwareProfile {
+                label: s.label,
+                wheelbase_mm: s.wheelbase_mm,
+                frame_intervals_ticks: s.intervals,
+                floor_shock_period_ticks: s.shock_period,
+                floor_shock_phase_ticks: s.shock_phase,
+                floor_shock_g: s.shock_g,
+                momentary_bounce_ticks: s.momentary_bounce_ticks,
+                bounce_to_partial: s.bounce_to_partial,
+                ..HardwareProfile::default()
+            };
+            let cfg = SimConfig {
+                scenario: "hardware_alcove".to_string(),
+                seed: s.seed,
+                start_x_mm: s.x_mm,
+                start_y_mm: s.y_mm,
+                start_yaw_rad: s.yaw_deg.to_radians(),
+                odom_err_x_mm: 0.0,
+                odom_err_y_mm: 0.0,
+                odom_err_yaw_rad: 0.0,
+                left_wheel_scale: s.left_scale,
+                right_wheel_scale: s.right_scale,
+                gyro_bias_dps: if s.seed % 2 == 0 { 0.35 } else { -0.35 },
+                start_head_pitch_rad: -0.25,
+                start_lift: 0.10,
+                breadcrumbs: Vec::new(),
+                max_sim_secs: 115.0,
+                camera_delay_ticks: s.cam_delay_ticks,
+                battery_volts: 3.84,
+                one_wheel_stiction: 0.36,
+                tof_lift_crosstalk: true,
+                tread_slip_on_collision: true,
+                direct_dock: true,
+                trace: false,
+                hardware: Some(hw),
+            };
+            (World::alcove_4leg_table(8.0), cfg)
+        })
+        .collect()
+}
+
+fn format_hardware_diag(r: &TrialResult) -> Option<String> {
+    let d = r.hw_diag.as_ref()?;
+    Some(format!(
+        "seed={} [{}] docked={} t={:.1}s stage={} pos=({:.0},{:+.0}) yaw={:+.0}deg ±10mm={} R/L={:.2} wb={:.0}mm frames={} rep={} max_gap={}ms shocks={} brakes={} ramp={} snags={}(L{}/R{}) bounces={} partial={} spins={} retries={} loss={} fail={}",
+        r.seed,
+        d.label,
+        r.docked,
+        r.sim_secs,
+        r.final_stage,
+        r.final_x_mm,
+        r.final_y_mm,
+        r.final_yaw_deg,
+        if d.within_provisional_10mm { "ok" } else { "out" },
+        d.wheel_ratio_r_over_l,
+        d.wheelbase_mm,
+        d.frames_delivered,
+        d.repeated_frame_ticks,
+        d.max_frame_gap_ms,
+        d.floor_imu_shocks,
+        d.roll_brakes_seen,
+        d.ramp_entries,
+        d.one_wheel_rail_snags,
+        d.left_rail_snags,
+        d.right_rail_snags,
+        d.momentary_contact_bounces,
+        d.partial_contact_ticks,
+        r.spins,
+        r.retries,
+        r.approach_losses,
+        d.failed_reason.as_deref().unwrap_or("-"),
+    ))
 }
 
 fn main() {
@@ -562,7 +846,9 @@ fn main() {
         .find(|w| w[0] == "--svg")
         .map(|w| w[1].clone());
 
-    let suite = if args.iter().any(|s| s == "--direct-alcove") {
+    let suite = if args.iter().any(|s| s == "--hardware-alcove") {
+        hardware_alcove_suite()
+    } else if args.iter().any(|s| s == "--direct-alcove") {
         direct_alcove_suite()
     } else {
         build_benchmark_suite()
@@ -575,6 +861,9 @@ fn main() {
                 let r = run_homing_dock_trial(&world, &cfg);
                 println!("RESULT: docked={} t={:.1}s stage={} pos=({:.0},{:.0}) yaw={:.0}deg retries={} stalls={}",
                     r.docked, r.sim_secs, r.final_stage, r.final_x_mm, r.final_y_mm, r.final_yaw_deg, r.retries, r.stall_trips);
+                if let Some(line) = format_hardware_diag(&r) {
+                    println!("DIAG:   {}", line);
+                }
                 return;
             }
         }
@@ -649,6 +938,7 @@ fn main() {
         "low_battery_366v",
         "high_latency_slip",
         "direct_dim_alcove",
+        "hardware_alcove",
     ] {
         let sub: Vec<&TrialResult> = results.iter().filter(|r| r.scenario == name).collect();
         if sub.is_empty() { continue; }
@@ -659,16 +949,26 @@ fn main() {
             0.0
         };
         println!("  {:20}: {}/{} docked ({:5.1}%) | avg {:.1}s", name, ok, sub.len(), (ok as f32 / sub.len() as f32) * 100.0, avg);
-        for f in sub.iter().filter(|r| !r.docked) {
-            println!(
-                "    FAIL seed={} stage={} pos=({:.0},{:.0}) yaw={:.0}deg retries={} stalls={} log=\"{}\"",
-                f.seed, f.final_stage, f.final_x_mm, f.final_y_mm, f.final_yaw_deg, f.retries, f.stall_trips, f.last_log
-            );
+        if name == "hardware_alcove" {
+            for r in &sub {
+                if let Some(line) = format_hardware_diag(r) {
+                    println!("    {}", line);
+                }
+            }
+        } else {
+            for f in sub.iter().filter(|r| !r.docked) {
+                println!(
+                    "    FAIL seed={} stage={} pos=({:.0},{:.0}) yaw={:.0}deg retries={} stalls={} log=\"{}\"",
+                    f.seed, f.final_stage, f.final_x_mm, f.final_y_mm, f.final_yaw_deg, f.retries, f.stall_trips, f.last_log
+                );
+            }
         }
     }
 
     if let Some(p) = svg_path {
-        write_svg_report(&p, &World::living_room(85.0), &results);
+        let default_world = World::living_room(85.0);
+        let svg_world = suite.first().map(|(w, _)| w).unwrap_or(&default_world);
+        write_svg_report(&p, svg_world, &results);
         println!("Saved trajectory SVG replay -> {}", p);
     }
 }
@@ -683,9 +983,48 @@ mod tests {
         assert_eq!(suite.len(), 6);
         for (world, cfg) in suite {
             assert!(cfg.direct_dock && cfg.breadcrumbs.is_empty());
+            assert!(cfg.hardware.is_none());
             assert!(!world.collides(cfg.start_x_mm, cfg.start_y_mm, cfg.start_yaw_rad));
             assert_eq!(world.dock.contact_state(cfg.start_x_mm, cfg.start_y_mm, cfg.start_yaw_rad),
                        world::DockContact::None);
+        }
+    }
+
+    #[test]
+    fn legacy_suite_keeps_hardware_profile_disabled() {
+        let suite = build_benchmark_suite();
+        assert_eq!(suite.len(), 54);
+        assert!(suite.iter().all(|(_, cfg)| cfg.hardware.is_none()));
+    }
+
+    #[test]
+    fn hardware_alcove_cases_are_deterministic_and_start_clear() {
+        let suite = hardware_alcove_suite();
+        assert_eq!(suite.len(), 10);
+        let mut seeds = std::collections::HashSet::new();
+        for (world, cfg) in suite {
+            assert_eq!(cfg.scenario, "hardware_alcove");
+            assert!(cfg.direct_dock && cfg.breadcrumbs.is_empty());
+            assert!(seeds.insert(cfg.seed), "duplicate seed {}", cfg.seed);
+            let hw = cfg.hardware.as_ref().expect("hardware profile set");
+            let ratio = cfg.right_wheel_scale / cfg.left_wheel_scale;
+            assert!((1.15..=1.25).contains(&ratio), "unexpected R/L ratio {}", ratio);
+            assert!(!world.collides_hardware(
+                cfg.start_x_mm,
+                cfg.start_y_mm,
+                cfg.start_yaw_rad,
+                hw.rail_clearance_mm,
+            ));
+            assert_eq!(
+                world.dock.hardware_contact_state(
+                    cfg.start_x_mm,
+                    cfg.start_y_mm,
+                    cfg.start_yaw_rad,
+                    hw.rail_clearance_mm,
+                    hw.partial_clearance_mm,
+                ),
+                world::DockContact::None
+            );
         }
     }
 

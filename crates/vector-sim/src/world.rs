@@ -78,6 +78,30 @@ impl CliffRect {
     }
 }
 
+/// Provisional Vector 2.0 charger dock and chassis dimensions used by `--hardware-alcove`.
+/// Derived from existing `ChargerDock` geometry and live alcove encoder deltas; pending caliper verification.
+pub const PROVISIONAL_DOCK_BACKPLATE_X_MM: f32 = -48.0;
+pub const PROVISIONAL_RAIL_FRONT_X_MM: f32 = 34.0;
+/// Provisional half-opening between inner dock side rails (76 mm total opening).
+pub const PROVISIONAL_RAIL_HALF_OPENING_MM: f32 = 38.0;
+/// Provisional robot tread outer half-width (56 mm total width).
+pub const PROVISIONAL_BODY_HALF_WIDTH_MM: f32 = 28.0;
+/// Provisional nominal lateral half-clearance inside dock rails (`38 - 28 = ±10 mm`).
+pub const PROVISIONAL_NOMINAL_CLEARANCE_MM: f32 =
+    PROVISIONAL_RAIL_HALF_OPENING_MM - PROVISIONAL_BODY_HALF_WIDTH_MM;
+/// Provisional matte-black charger ramp front lip X (~88 mm rear-sensor travel to x=0).
+pub const PROVISIONAL_RAMP_LIP_X_MM: f32 = 60.0;
+/// Provisional outer half-width of the matte-black charger dock base.
+pub const PROVISIONAL_RAMP_HALF_WIDTH_MM: f32 = 52.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RailSide {
+    /// +Y side rail (robot's left when facing +X out of the dock).
+    Left,
+    /// -Y side rail (robot's right when facing +X out of the dock).
+    Right,
+}
+
 /// Physical Vector 2.0 charger dock anchored at `(0, 0)` facing `+X` out into the room.
 /// Models the matte-black backplate (`x = -48 mm`), raised side rails that deflect/snag misaligned
 /// rear entries, and rear charging contacts.
@@ -90,8 +114,8 @@ pub struct ChargerDock {
 impl Default for ChargerDock {
     fn default() -> Self {
         Self {
-            backplate_x: -48.0,
-            rail_front_x: 34.0,
+            backplate_x: PROVISIONAL_DOCK_BACKPLATE_X_MM,
+            rail_front_x: PROVISIONAL_RAIL_FRONT_X_MM,
         }
     }
 }
@@ -127,6 +151,32 @@ impl ChargerDock {
         } else {
             DockContact::None
         }
+    }
+
+    /// Opt-in hardware contact check using tighter provisional lateral clearance windows.
+    pub fn hardware_contact_state(
+        &self,
+        x: f32,
+        y: f32,
+        yaw_rad: f32,
+        full_y_mm: f32,
+        partial_y_mm: f32,
+    ) -> DockContact {
+        let yaw_err = vector_brain::map::normalize_angle(yaw_rad).abs();
+        if x >= -24.0 && x <= 26.0 && y.abs() <= full_y_mm && yaw_err <= 0.24 {
+            DockContact::Full
+        } else if x >= -24.0 && x <= 32.0 && y.abs() <= partial_y_mm && yaw_err <= 0.36 {
+            DockContact::Partial
+        } else {
+            DockContact::None
+        }
+    }
+
+    /// True when a downward cliff sensor at `(sx, sy)` is over the matte-black charger ramp/tray.
+    pub fn on_ramp_sensor(&self, sx: f32, sy: f32) -> bool {
+        sx >= self.backplate_x
+            && sx <= PROVISIONAL_RAMP_LIP_X_MM
+            && sy.abs() <= PROVISIONAL_RAMP_HALF_WIDTH_MM
     }
 }
 
@@ -319,7 +369,103 @@ impl World {
         (best_d, best_col, best_lbl)
     }
 
+    /// Opt-in hardware rail collision check identifying which raised side rail was struck
+    /// under the provisional `lateral_clearance_mm` (nominal ±10 mm) slot width.
+    pub fn rail_collision_side(
+        &self,
+        x: f32,
+        y: f32,
+        yaw_rad: f32,
+        lateral_clearance_mm: f32,
+    ) -> Option<RailSide> {
+        let yaw_err = vector_brain::map::normalize_angle(yaw_rad).abs();
+        let base_r = (PROVISIONAL_RAIL_HALF_OPENING_MM - lateral_clearance_mm).clamp(18.0, 32.0);
+        let eff_r = base_r + 18.0 * yaw_err.sin().abs();
+        let mut hit_l = false;
+        let mut hit_r = false;
+        for o in &self.obstacles {
+            if o.label == "dock_rail_l" && o.contains_circle(x, y, eff_r) {
+                hit_l = true;
+            } else if o.label == "dock_rail_r" && o.contains_circle(x, y, eff_r) {
+                hit_r = true;
+            }
+        }
+        match (hit_l, hit_r) {
+            (true, false) => Some(RailSide::Left),
+            (false, true) => Some(RailSide::Right),
+            (true, true) => Some(if y >= 0.0 { RailSide::Left } else { RailSide::Right }),
+            (false, false) => None,
+        }
+    }
+
+    /// Collision check against all non-rail solid obstacles (walls, furniture legs, dock backstop).
+    pub fn collides_non_rail(&self, x: f32, y: f32) -> bool {
+        let r_body = 31.0;
+        for o in &self.obstacles {
+            if o.label.starts_with("dock_rail") {
+                continue;
+            } else if o.label == "dock_back" {
+                if o.contains_circle(x, y, 22.0) {
+                    return true;
+                }
+            } else if o.contains_circle(x, y, r_body) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Opt-in hardware collision check using provisional rail clearance without altering legacy `collides()`.
+    pub fn collides_hardware(
+        &self,
+        x: f32,
+        y: f32,
+        yaw_rad: f32,
+        lateral_clearance_mm: f32,
+    ) -> bool {
+        self.rail_collision_side(x, y, yaw_rad, lateral_clearance_mm).is_some()
+            || self.collides_non_rail(x, y)
+    }
+
     pub fn is_cliff(&self, x: f32, y: f32) -> bool {
         self.cliffs.iter().any(|c| c.contains(x, y))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provisional_rail_geometry_and_side_classification() {
+        assert!((PROVISIONAL_NOMINAL_CLEARANCE_MM - 10.0).abs() < 1e-4);
+        let w = World::alcove_4leg_table(8.0);
+        assert_eq!(w.rail_collision_side(10.0, 0.0, 0.0, PROVISIONAL_NOMINAL_CLEARANCE_MM), None);
+        assert_eq!(
+            w.rail_collision_side(10.0, 14.0, 0.0, PROVISIONAL_NOMINAL_CLEARANCE_MM),
+            Some(RailSide::Left)
+        );
+        assert_eq!(
+            w.rail_collision_side(10.0, -14.0, 0.0, PROVISIONAL_NOMINAL_CLEARANCE_MM),
+            Some(RailSide::Right)
+        );
+        assert!(w.collides_hardware(10.0, 14.0, 0.0, PROVISIONAL_NOMINAL_CLEARANCE_MM));
+        // Legacy collides() remains unchanged at ±17mm clearance for legacy suites
+        assert!(!w.collides(10.0, 14.0, 0.0));
+    }
+
+    #[test]
+    fn ramp_sensor_footprint_and_hardware_contact_windows() {
+        let dock = ChargerDock::default();
+        assert!(dock.on_ramp_sensor(55.0, 0.0));
+        assert!(dock.on_ramp_sensor(0.0, -30.0));
+        assert!(!dock.on_ramp_sensor(110.0, 0.0));
+        assert!(!dock.on_ramp_sensor(20.0, 70.0));
+
+        assert_eq!(dock.hardware_contact_state(0.0, 6.0, 0.0, 10.0, 15.0), DockContact::Full);
+        assert_eq!(dock.hardware_contact_state(0.0, 13.0, 0.0, 10.0, 15.0), DockContact::Partial);
+        assert_eq!(dock.hardware_contact_state(0.0, 18.0, 0.0, 10.0, 15.0), DockContact::None);
+        // Legacy contact_state remains untouched
+        assert_eq!(dock.contact_state(0.0, 15.0, 0.0), DockContact::Full);
     }
 }
