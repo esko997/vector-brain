@@ -3,6 +3,7 @@
 //! Run: `cargo run --release -p vector-sim -- --svg /tmp/vector-sim-report.svg`
 
 mod camera_fixture;
+mod field_tray;
 mod render;
 mod sim;
 mod train_cnn;
@@ -1826,7 +1827,9 @@ fn main() {
             .windows(2)
             .any(|w| w[0] == "--suite" && (w[1] == "paired" || w[1] == "paired-alcove"));
 
-    let suite = if args.iter().any(|s| s == "--survey-approach") {
+    let suite = if args.iter().any(|s| s == "--field-approach") {
+        field_tray::suite()
+    } else if args.iter().any(|s| s == "--survey-approach") {
         survey_approach_suite()
     } else if paired_opt_in {
         paired_alcove_suite()

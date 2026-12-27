@@ -237,6 +237,8 @@ impl LipProfile {
 /// and traction factors are provisional simulator approximations.
 #[derive(Debug, Clone)]
 pub struct SeatProfile {
+    /// Additional full-voltage, deeper-contact test variants only.
+    pub field: Option<crate::field_tray::FieldTray>,
     /// Longitudinal X (mm) where reversing across the upper tray lip triggers brake oscillation.
     pub upper_lip_x_mm: f32,
     /// Traction scale applied during bounded apron-seating pulses (`~0.72` => ~6.3 mm per 100 ms
@@ -253,6 +255,7 @@ pub struct SeatProfile {
 impl Default for SeatProfile {
     fn default() -> Self {
         Self {
+            field: None,
             upper_lip_x_mm: 43.0,
             tray_traction_scale: 0.72,
             sustained_tilt_g: None,
@@ -491,12 +494,10 @@ fn compute_ramp_cliffs(
             //   (-14..=34]  bright matte-gray center stripe (|y| <= 18: ~420 rear / ~375 front)
             //               flanked by dark matte-black tray channels (~135)
             //   [-48..=-14] dark rear contact bay (~185)
-            let seat_upper_apron = hw
-                .ramp_model
-                .as_ref()
-                .and_then(|rp| rp.seat_model.as_ref())
-                .is_some();
-            let base = if seat_upper_apron && i >= 2 && sx <= 22.0 {
+            let seat = hw.ramp_model.as_ref().and_then(|rp| rp.seat_model.as_ref());
+            let base = if let Some(field) = seat.and_then(|s| s.field) {
+                field.reflectance(i, sx, sy)
+            } else if seat.is_some() && i >= 2 && sx <= 22.0 {
                 // Upper recessed tray pad behind the center stripe reads dark on both rear channels.
                 if i == 2 { 135.0 } else { 225.0 }
             } else if sx > 34.0 {
@@ -1230,7 +1231,13 @@ fn command_ms(now: u64, substep: u64, deadline: u64) -> u64 {
 /// Run one full headless Return-Home -> Visual-Docking trial against the real `vector-brain`
 /// `SpatialMap`, `vision::analyze_rgb_gray`, `HomingController`, and `DockingController`.
 pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
-    let mut rng = SimpleRng::new(cfg.seed);
+    let field = cfg.hardware.as_ref()
+        .and_then(|h| h.ramp_model.as_ref())
+        .and_then(|rp| rp.seat_model.as_ref())
+        .and_then(|s| s.field);
+    // Matched noise as well as matched poses across each field tray variant.
+    let noise_seed = if field.is_some() { 1900 + cfg.seed % 100 } else { cfg.seed };
+    let mut rng = SimpleRng::new(noise_seed);
 
     // True physical state of simulated Vector
     let mut true_x = cfg.start_x_mm;
@@ -1383,8 +1390,15 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
             } else {
                 1.0
             };
-            let vl = eff_l * MAX_WHEEL_MM_S * cfg.left_wheel_scale * seat_pulse_scale;
-            let vr = eff_r * MAX_WHEEL_MM_S * cfg.right_wheel_scale * seat_pulse_scale;
+            let (vl, vr) = if let Some(model) = field.filter(|_| {
+                final_stage == "seating_ramp" && ml < 0. && mr < 0.
+            }) {
+                let (left, right) = model.gains(true_x);
+                (eff_l * left, eff_r * right)
+            } else {
+                (eff_l * MAX_WHEEL_MM_S * cfg.left_wheel_scale * seat_pulse_scale,
+                 eff_r * MAX_WHEEL_MM_S * cfg.right_wheel_scale * seat_pulse_scale)
+            };
             // Shag rug / slip zone attenuates true body motion while wheel encoders keep spinning!
             let slip = world.slip_factor(true_x, true_y);
             let traction = 1.0 - slip;
@@ -1629,6 +1643,11 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
                 && normalize_angle(true_yaw).abs() <= 0.24
             {
                 raw = DockContact::None;
+            }
+            if let Some(model) = field {
+                let centered = true_y.abs() <= h.rail_clearance_mm
+                    && normalize_angle(true_yaw).abs() <= 0.24;
+                raw = model.contact(true_x, centered, raw);
             }
             let (eff, bounced) = hw_contact.step(raw, h, &mut true_x);
             if bounced {
