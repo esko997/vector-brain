@@ -24,6 +24,8 @@ Keeps stock WireOS intact as a one-command fallback (`systemctl start anki-robot
 
 Open `/map` on the brain to inspect stored occupancy, edit routes, pin walkthrough landmarks and compare travel with stuck incidents. The [map and route guide](docs/map-routes.md) covers coordinate frames, safety checks, private storage, the API and the aggregate metrics endpoint.
 
+Under **Activity**, choose **Save JSON** to export a [recent motion trace](docs/dock-trace.md) with wheel commands, sensor packets and docking decisions.
+
 ## Quickstart
 
 ### 1. Build

@@ -148,6 +148,7 @@ pub fn capabilities_payload() -> Value {
             "map_reset": true,
             "map_routes": true,
             "range_survey": true,
+            "dock_trace": true,
             "ask": true,
             "say": true
         }
@@ -803,6 +804,7 @@ mod tests {
         assert_eq!(caps["features"]["two_point_cliff_calib"], true);
         assert_eq!(caps["features"]["scheduled_mapping"], true);
         assert_eq!(caps["features"]["dock_stats"], true);
+        assert_eq!(caps["features"]["dock_trace"], true);
         assert_eq!(caps["features"]["battery_gauge"], true);
         assert_eq!(caps["features"]["battery_reading"], true);
         assert_eq!(caps["features"]["map_reset"], true);

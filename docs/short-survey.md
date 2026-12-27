@@ -20,6 +20,8 @@ A map or journal error pauses automatic departures until storage recovers. If a 
 
 This option accepts only a decoded ID 0 with at most one corrected bit for visual acquisition. An ordinary image match cannot substitute for the tag. The print can guide a search, but alignment for the final turn still needs independent evidence from the backplate. If the first search sweep misses the marker, Vector stops with `dock_tag_not_found` without driving to try another vantage point. **He may be off power and need assistance.** Test while present, especially if the lighting or mount has changed.
 
+After a run, use **Activity → Save JSON** on the map to inspect the [recent motion trace](dock-trace.md). Save it before restarting the brain or beginning a long trip.
+
 ## Isolated loopback test
 
 Build both release binaries and run the test with Node.js 22 or newer. The test creates a temporary private map and uses only loopback sockets. It launches its own brain process with an isolated configuration. It cannot attach to an existing robot. The two-cycle option takes a little over 20 real minutes, including the production interval between launches.
@@ -39,6 +41,7 @@ target/release/vector-sim --survey-approach --report /tmp/vector-survey.json
 - With `--short-survey` the pack remains above the low threshold throughout the outbound leg. The script requires a distinct short-survey return for each launch.
 - Add `--stop-on-exit` to a single short survey to send an emergency stop mid-rollout and verify five seconds with no further drive.
 - Add `--cutoff` to two short surveys to model 30 seconds of low charge, five minutes of varying high readings, then a floating supply. The second launch must record that it used charge history.
+- Add `--check-trace` for a single trip to compare the motion record against wheel commands received by the simulated body and match decision timestamps to sensor packets. This also works for `--body-rate --two-cycles --cutoff --interrupt-recharge`, where the missing sample must be visible and only one trip should launch.
 - Add `--body-rate` to run at the 50 ms telemetry period used by vector-body. The default fixture samples twice that often to exercise brief interruptions.
 - Use `--block-save=schedule`, `--block-save=map` or `--block-save=journal` with `--short-survey` to block a single write after saving an enabled schedule in the disposable test directory. Each test waits past the earliest permitted launch, checks that the status page and metric agree, and fails on any wheel command. A failed schedule write leaves the previous file on disk. Disable and save again after fixing storage.
 - Add `--contact-flicker` to a single short survey to drop one power packet during the contact check. The dock attempt must fail without advancing the return counter.
