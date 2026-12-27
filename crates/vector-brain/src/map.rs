@@ -1,4 +1,4 @@
-use crate::vision::{VisualFingerprint, CAM_HFOV_RAD};
+use crate::vision::VisualFingerprint;
 use serde::{Deserialize, Serialize};
 use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -595,28 +595,8 @@ impl SpatialMap {
             let range_mm = r_mm as f32;
             if range_mm >= 35.0 && range_mm <= 850.0 {
                 let hit = range_mm < 650.0;
-                self.raycast_angle(self.pose.yaw_rad, range_mm.min(650.0), hit, -5, 18, 100);
+                self.integrate_tof_ray(self.pose.yaw_rad, range_mm.min(650.0), hit);
             }
-        }
-    }
-
-    /// Gently project wide-FOV monocular floor-obstacle rays into the 2D occupancy grid.
-    /// Capped at +14 (below OCC_THRESH=20) so hardwood plank seams and dark-room grain NEVER create
-    /// fake impassable hard walls — only the metric 940nm ToF laser can paint hard walls!
-    pub fn project_vision_obstacles(&mut self, rays_mm: &[Option<f32>; 16]) {
-        if self.picked_up {
-            return;
-        }
-        for (col, maybe_d) in rays_mm.iter().enumerate() {
-            let Some(dist) = *maybe_d else { continue };
-            if dist < 110.0 || dist > 1100.0 {
-                continue;
-            }
-            let cx_norm = ((col as f32 + 0.5) / 16.0) * 2.0 - 1.0;
-            let bearing = -(cx_norm * CAM_HFOV_RAD * 0.5);
-            let world_angle = self.pose.yaw_rad + bearing;
-            let mark_hit = dist < 850.0;
-            self.raycast_angle(world_angle, dist.min(850.0), mark_hit, -1, 4, 14);
         }
     }
 
@@ -625,25 +605,9 @@ impl SpatialMap {
         self.grid[idx] = self.grid[idx].saturating_add(delta).clamp(-100, 100);
     }
 
-    fn adjust_cell_capped(&mut self, cx: usize, cy: usize, delta: i8, max_pos: i8) {
-        let idx = cy * GRID_W + cx;
-        let cur = self.grid[idx];
-        if delta > 0 && cur >= max_pos {
-            return;
-        }
-        let next = cur.saturating_add(delta).clamp(-100, max_pos.max(cur));
-        self.grid[idx] = next;
-    }
-
-    fn raycast_angle(
-        &mut self,
-        angle_rad: f32,
-        dist_mm: f32,
-        mark_hit: bool,
-        free_delta: i8,
-        hit_delta: i8,
-        hit_cap: i8,
-    ) {
+    /// The scanning camera also supplies a short-lived brake signal. Its
+    /// apparent depths have no authority to clear cells along the beam.
+    fn integrate_tof_ray(&mut self, angle_rad: f32, dist_mm: f32, mark_hit: bool) {
         let steps = (dist_mm / (CELL_MM * 0.5)).ceil() as usize;
         let cos = angle_rad.cos();
         let sin = angle_rad.sin();
@@ -662,13 +626,13 @@ impl SpatialMap {
             let wy = self.pose.y_mm + d * sin;
             if let Some(cell) = Self::world_to_cell(wx, wy) {
                 if Some(cell) != previous && Some(cell) != hit {
-                    self.adjust_cell(cell.0, cell.1, free_delta);
+                    self.adjust_cell(cell.0, cell.1, -5);
                 }
                 previous = Some(cell);
             }
         }
         if let Some((cx, cy)) = hit {
-            self.adjust_cell_capped(cx, cy, hit_delta, hit_cap);
+            self.adjust_cell(cx, cy, 18);
         }
     }
 
@@ -2378,7 +2342,7 @@ mod tests {
         m.pose.x_mm = 550.;
         m.pose.y_mm = 275.;
         for _ in 0..2 {
-            m.raycast_angle(0., 550., true, -5, 18, 100);
+            m.integrate_tof_ray(0., 550., true);
         }
         let leg = idx(1100., 275.);
         assert!(m.grid[leg] > OCC_THRESH);
@@ -2399,7 +2363,7 @@ mod tests {
         assert_eq!(m.grid[weak], 14);
         assert!(m.grid == expected);
         // A later measured ray may still contradict the old point.
-        m.raycast_angle(3. * std::f32::consts::FRAC_PI_4, 300., true, -5, 18, 100);
+        m.integrate_tof_ray(3. * std::f32::consts::FRAC_PI_4, 300., true);
         assert_eq!(m.grid[leg], 31);
     }
 
@@ -2407,7 +2371,7 @@ mod tests {
     fn a_single_ray_votes_once_in_each_cell_including_the_endpoint() {
         for (yaw, length) in [(0.0_f32, 221.), (0.73, 277.), (-2.18, 365.)] {
             let mut map = SpatialMap::default();
-            map.raycast_angle(yaw, length, true, -5, 18, 100);
+            map.integrate_tof_ray(yaw, length, true);
             let (x, y) = SpatialMap::world_to_cell(length * yaw.cos(), length * yaw.sin()).unwrap();
             assert_eq!(map.grid[y * GRID_W + x], 18);
             assert!(map.grid.iter().any(|&v| v == -5));
@@ -2697,18 +2661,8 @@ mod tests {
     }
 
     #[test]
-    fn monocular_vision_never_creates_hard_walls_and_home_planner_uses_fallbacks() {
+    fn home_planner_uses_fallbacks() {
         let mut map = SpatialMap::default();
-        // Repeatedly project noisy monocular rays -> must stay capped below OCC_THRESH (20)
-        let rays = [Some(300.0f32); 16];
-        for _ in 0..20 {
-            map.project_vision_obstacles(&rays);
-        }
-        assert!(
-            map.grid.iter().all(|&v| v <= OCC_THRESH),
-            "monocular vision must never create hard walls > OCC_THRESH"
-        );
-
         // Enclose charger + 460mm staging point with soft speckles (40) and no breadcrumbs -> relaxed A* kicks in!
         const C: usize = GRID_W / 2;
         map.pose = Pose2D { x_mm: -750.0, y_mm: -750.0, yaw_rad: 0.5 };

@@ -26,6 +26,8 @@ const sensor=sensors[0]?.slice('--sensor='.length);
 const stopExit = options.includes('--stop-on-exit');
 const marked = options.includes('--require-tag');
 const hideTag = options.includes('--hide-tag');
+const weakIr = options.includes('--weak-ir');
+if(weakIr && !hideTag)throw Error('--weak-ir needs --hide-tag');
 if(marked && !short)throw Error('--require-tag needs --short-survey');
 if(hideTag && (!marked || two || stopExit))throw Error('--hide-tag needs a single marked return');
 if(cutoff && !(short && two))throw Error('--cutoff needs --short-survey --two-cycles');
@@ -33,8 +35,8 @@ if(cancel && !cutoff)throw Error('--cancel-recharge needs --cutoff');
 if(stopExit && (!short || two))throw Error('--stop-on-exit needs a single --short-survey');
 const firstReadyMs = powerCheck ? 13500 : 5000;
 if (!simPath || typeof WebSocket === 'undefined' ||
-    options.some(o => !/^--sensor=(full|half|third|quarter)$/.test(o) && !['--two-cycles', '--trace', '--no-stripe', '--power-check', '--short-survey', '--cutoff', '--cancel-recharge', '--stop-on-exit', '--field-tray', '--require-tag', '--hide-tag'].includes(o))) {
-  throw Error('node scripts/test-dock-cycles.mjs BRAIN SIM [--two-cycles] [--no-stripe] [--power-check] [--short-survey] [--cutoff [--cancel-recharge]] [--stop-on-exit] [--field-tray] [--require-tag [--hide-tag]] [--sensor=full|half|third|quarter] [--trace]');
+    options.some(o => !/^--sensor=(full|half|third|quarter)$/.test(o) && !['--two-cycles', '--trace', '--no-stripe', '--power-check', '--short-survey', '--cutoff', '--cancel-recharge', '--stop-on-exit', '--field-tray', '--require-tag', '--hide-tag', '--weak-ir'].includes(o))) {
+  throw Error('node scripts/test-dock-cycles.mjs BRAIN SIM [--two-cycles] [--no-stripe] [--power-check] [--short-survey] [--cutoff [--cancel-recharge]] [--stop-on-exit] [--field-tray] [--require-tag [--hide-tag [--weak-ir]]] [--sensor=full|half|third|quarter] [--trace]');
 }
 
 for (const path of [brainPath, simPath]) accessSync(resolve(path), constants.X_OK);
@@ -48,8 +50,14 @@ const env = {
   VECTOR_QUIET_START: '0', VECTOR_QUIET_END: '0', TOKIO_WORKER_THREADS: '2', RUST_LOG: 'warn'
 };
 const origin = {x_mm: 0, y_mm: 0, yaw_rad: 0};
+// In the weak-IR control, a missing print still leaves the room and
+// the backplate in view. Leave the rollout clear and seed the surrounding
+// cells with alternating unknowns and marginal obstacles.
+const track = i => Math.abs(Math.floor(i/400)-200)<=1 && i%400>=199 && i%400<=211;
+const initialGrid = Array.from({length:160000},(_,i) =>
+  !weakIr || track(i) ? -100 : i%3===0 ? 22 : 0);
 writeFileSync(join(root,'spatial_map.json'), JSON.stringify({
-  pose: origin, charger_pose: origin, epoch: 73, grid: Array(160000).fill(-100)
+  pose: origin, charger_pose: origin, epoch: 73, grid: initialGrid
 }));
 const brain = spawn(resolve(brainPath), [], {env, cwd:root, stdio:['ignore','ignore','inherit']});
 const camera = spawn(resolve(simPath), ['--camera-stdio'], {env, cwd:root, stdio:['pipe','pipe','inherit']});
@@ -286,7 +294,7 @@ function sample() {
   // same range. Supply a small ambient fluctuation between integrations.
   t.prox.ambient=40+(t.seq%3);
   t.prox.raw_range_mm=face?Math.round(ray):65;
-  t.prox.signal_rate_mcps=face?5300:360;
+  t.prox.signal_rate_mcps=face&&!weakIr?5300:360;
   t.timestamp_ms=now;
   t.seq++;
   send(t);
@@ -432,6 +440,16 @@ async function test() {
         } else if(Date.now()-rejectedAt>4000) {
           assert.equal(mode,'idle');
           assert.equal(d.active_run_scheduled,false);
+          if(weakIr) {
+            const grid=await api('map');
+            assert.equal(grid.epoch,73);
+            assert.equal(grid.cells.length,initialGrid.length);
+            const changed=grid.cells.filter((v,i)=>!track(i)&&v!==initialGrid[i]);
+            assert.equal(changed.length,0,'Cells changed outside the rollout with no valid range');
+            const ranges=await api('survey');
+            assert.equal(ranges.survey.trips.length,0);
+            log('Weak IR and camera sweep preserved all cells outside the rollout');
+          }
           log('Passed hidden tag, no translation, no relocation or retry, one failed attempt');
           return;
         }

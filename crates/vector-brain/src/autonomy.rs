@@ -236,12 +236,10 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                                 }
                             }
                         }
-                        // Dark-room vision guard: below cam_luma < 14 (pitch dark without flashlight),
-                        // skip noisy monocular floor projection & visual keyframes and trust active IR ToF + IMU!
+                        // Floor appearance has no measured depth or capture-time
+                        // pose. Keep it local to the live brake below. In particular
+                        // the visor lighting up cannot confirm a clear path.
                         let vision_usable = telem.cam_luma >= 14.0 || telem.flashlight != FlashlightMode::Off;
-                        if survey && vision_usable && !telem.on_charger && !picked_up {
-                            map.project_vision_obstacles(&vres.obstacle_rays_mm);
-                        }
                         // Tag-free visual keyframe place recognition & memory recording.
                         // NEVER run coarse keyframe relocalization during `VisualDocking`: stale
                         // alcove keyframes can teleport `map.pose` & yank `yaw_rad` mid-180° spin

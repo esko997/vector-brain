@@ -4,6 +4,8 @@ Open **Map & routes** from the cockpit or visit `/map`. The Android client uses 
 
 Open **[Ranges](range-survey.md)** to inspect individual infrared returns from powered departures and compare nearby hits across trips.
 
+The occupancy grid uses the forward range sensor to clear space along a measured beam. A camera can mistake a reflection, a seam or the lit floor under a dark object for a distant boundary. Camera floor edges can still trigger a live stop, but they cannot clear a stored obstacle or turn unknown space into a clear route. Earlier maps retain their previous estimates. A new measurement can change an existing cell.
+
 ## Plan and follow a route
 
 1. Start at a verified charger position. Check the real floor and keep people and pets out of the path. Calibrate the floor sensors and mark physical drop-offs with keep-out lines before driving near them. A pin covers one point only.

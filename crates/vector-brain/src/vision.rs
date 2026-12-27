@@ -1089,9 +1089,9 @@ pub fn scan_floor_obstacles_rgb(
             let dy_below_horizon = (hy as f32 - horizon_y).max(4.0);
             // Ground-plane projection: dist = cam_height * fy / dy_below_horizon
             let depth_mm = CAM_HEIGHT_MM * fy / dy_below_horizon;
-            // That is forward depth along the optical axis; the map casts each ray along its
-            // column bearing, so convert to range along that bearing (same linear column->bearing
-            // mapping as `SpatialMap::project_vision_obstacles`).
+            // Convert optical-axis depth to approximate range along this
+            // column for the live center-floor warning. This appearance
+            // cue does not update the saved occupancy grid.
             let cx_norm = ((col as f32 + 0.5) / 16.0) * 2.0 - 1.0;
             let bearing = cx_norm * CAM_HFOV_RAD * 0.5;
             let dist_mm = (depth_mm / bearing.cos().max(0.5)).clamp(90.0, 1400.0);
