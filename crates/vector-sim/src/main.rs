@@ -7,7 +7,7 @@ mod sim;
 mod train_cnn;
 mod world;
 
-use sim::{run_homing_dock_trial, HardwareProfile, RampProfile, SimConfig, TrialResult};
+use sim::{run_homing_dock_trial, HardwareProfile, RampProfile, SeatProfile, SimConfig, TrialResult};
 use world::World;
 
 fn build_benchmark_suite() -> Vec<(World, SimConfig)> {
@@ -1063,6 +1063,91 @@ fn ramp_alcove_suite() -> Vec<(World, SimConfig)> {
         .collect()
 }
 
+/// Opt-in upper-lip brake oscillation & apron-seating suite (`--seat-alcove`):
+/// 3 deterministic seeds (`1400..=1402`) exercising `nav_core/seat.rs` (`settling_apron` ->
+/// `seating_apron` bounded straight pulses) without modifying any prior suite (legacy 54,
+/// `--direct-alcove`, `--hardware-alcove`, `--stripe-alcove`, or `--ramp-alcove`).
+fn seat_alcove_suite() -> Vec<(World, SimConfig)> {
+    struct SeatSeed {
+        seed: u64,
+        label: &'static str,
+        seat: SeatProfile,
+    }
+
+    let specs = [
+        SeatSeed {
+            seed: 1400,
+            label: "seat_apron_oscillation_dock",
+            seat: SeatProfile::default(),
+        },
+        SeatSeed {
+            seed: 1401,
+            label: "seat_neg_sustained_tilt",
+            seat: SeatProfile {
+                sustained_tilt_g: Some(-0.18),
+                ..SeatProfile::default()
+            },
+        },
+        SeatSeed {
+            seed: 1402,
+            label: "seat_neg_stalled_apron",
+            seat: SeatProfile {
+                stall_seating_pulses: true,
+                ..SeatProfile::default()
+            },
+        },
+    ];
+
+    specs
+        .into_iter()
+        .map(|s| {
+            let rp = RampProfile {
+                seat_model: Some(s.seat),
+                ..RampProfile::default()
+            };
+            let hw = HardwareProfile {
+                label: s.label,
+                frame_intervals_ticks: [3, 3, 3, 4, 3, 5, 3, 4],
+                floor_cliffs: [700, 835, 650, 695],
+                floor_shock_period_ticks: 0,
+                render_tray_stripe: true,
+                tray_contrast_scale: 1.0,
+                head_speed_rad_s: 8.2,
+                imu_follows_head_pitch: true,
+                ramp_model: Some(rp),
+                ..HardwareProfile::default()
+            };
+            let cfg = SimConfig {
+                scenario: "seat_alcove".to_string(),
+                seed: s.seed,
+                start_x_mm: 208.0,
+                start_y_mm: 0.0,
+                start_yaw_rad: 180.0f32.to_radians(),
+                odom_err_x_mm: 0.0,
+                odom_err_y_mm: 0.0,
+                odom_err_yaw_rad: 0.0,
+                // Guided-tray near-symmetric traction matching measured apron seating pulses.
+                left_wheel_scale: 0.96,
+                right_wheel_scale: 1.04,
+                gyro_bias_dps: 0.25,
+                start_head_pitch_rad: -0.082,
+                start_lift: 0.10,
+                breadcrumbs: Vec::new(),
+                max_sim_secs: 60.0,
+                camera_delay_ticks: 2,
+                battery_volts: 3.84,
+                one_wheel_stiction: 0.36,
+                tof_lift_crosstalk: true,
+                tread_slip_on_collision: true,
+                direct_dock: true,
+                trace: false,
+                hardware: Some(hw),
+            };
+            (World::alcove_4leg_table(8.0), cfg)
+        })
+        .collect()
+}
+
 fn format_hardware_diag(r: &TrialResult) -> Option<String> {
     let d = r.hw_diag.as_ref()?;
     let tray_str = if d.tray_recognized {
@@ -1079,12 +1164,20 @@ fn format_hardware_diag(r: &TrialResult) -> Option<String> {
     } else {
         "no(0)".to_string()
     };
-    let ramp_extra = if r.scenario == "ramp_alcove" {
+    let ramp_extra = if r.scenario == "ramp_alcove" || r.scenario == "seat_alcove" {
         let min_az = d
             .min_ramp_pitch_g
             .map_or_else(|| "-".to_string(), |v| format!("{:+.2}g", v));
+        let seat_extra = if r.scenario == "seat_alcove" {
+            format!(
+                " apron_settle={} seat_pulses={}",
+                d.apron_settling_ticks, d.apron_seating_pulses
+            )
+        } else {
+            String::new()
+        };
         format!(
-            " ir_tr={}/{} asym={} lip_b={} ramp_res={} tw_snags={} tof_cl={} min_az={} rev_defl={:.1}deg heading_err={:.1}deg",
+            " ir_tr={}/{} asym={} lip_b={} ramp_res={} tw_snags={} tof_cl={} min_az={} rev_defl={:.1}deg heading_err={:.1}deg{}",
             d.rl_ramp_transitions,
             d.rr_ramp_transitions,
             d.asym_rear_cliff_ticks,
@@ -1095,6 +1188,7 @@ fn format_hardware_diag(r: &TrialResult) -> Option<String> {
             min_az,
             d.max_rev_yaw_deflect_deg,
             d.max_rev_heading_error_deg,
+            seat_extra,
         )
     } else {
         String::new()
@@ -1223,7 +1317,9 @@ fn main() {
         .find(|w| w[0] == "--svg")
         .map(|w| w[1].clone());
 
-    let suite = if args.iter().any(|s| s == "--ramp-alcove") {
+    let suite = if args.iter().any(|s| s == "--seat-alcove") {
+        seat_alcove_suite()
+    } else if args.iter().any(|s| s == "--ramp-alcove") {
         ramp_alcove_suite()
     } else if args.iter().any(|s| s == "--stripe-alcove") {
         stripe_alcove_suite()
@@ -1322,6 +1418,7 @@ fn main() {
         "hardware_alcove",
         "stripe_alcove",
         "ramp_alcove",
+        "seat_alcove",
     ] {
         let sub: Vec<&TrialResult> = results.iter().filter(|r| r.scenario == name).collect();
         if sub.is_empty() { continue; }
@@ -1332,8 +1429,12 @@ fn main() {
             0.0
         };
         println!("  {:20}: {}/{} docked ({:5.1}%) | avg {:.1}s", name, ok, sub.len(), (ok as f32 / sub.len() as f32) * 100.0, avg);
-        if name == "hardware_alcove" || name == "stripe_alcove" || name == "ramp_alcove" {
-            if name == "stripe_alcove" || name == "ramp_alcove" {
+        if name == "hardware_alcove"
+            || name == "stripe_alcove"
+            || name == "ramp_alcove"
+            || name == "seat_alcove"
+        {
+            if name == "stripe_alcove" || name == "ramp_alcove" || name == "seat_alcove" {
                 let tray_ok = sub
                     .iter()
                     .filter(|r| r.hw_diag.as_ref().is_some_and(|d| d.tray_recognized))
@@ -1490,6 +1591,7 @@ mod tests {
             let hw = cfg.hardware.as_ref().expect("ramp hardware profile set");
             let rp = hw.ramp_model.as_ref().expect("ramp_model set");
             assert!(rp.detailed_ir_zones && rp.reverse_tof_floor_return);
+            assert!(rp.seat_model.is_none());
             if rp.extra_floor_bump_at_x.is_some() {
                 saw_floor_bump = true;
             }
@@ -1660,6 +1762,67 @@ mod tests {
                     assert_eq!(r.retries, 4);
                 }
                 other => panic!("unexpected ramp_alcove seed {}", other),
+            }
+        }
+    }
+
+    #[test]
+    fn seat_alcove_seeds_exercise_seating_and_negative_controls() {
+        let suite = seat_alcove_suite();
+        assert_eq!(suite.len(), 3);
+        let mut seeds = std::collections::HashSet::new();
+        for (world, cfg) in &suite {
+            assert_eq!(cfg.scenario, "seat_alcove");
+            assert!(cfg.direct_dock && cfg.breadcrumbs.is_empty());
+            assert!(seeds.insert(cfg.seed), "duplicate seed {}", cfg.seed);
+            let hw = cfg.hardware.as_ref().expect("seat hardware profile set");
+            let rp = hw.ramp_model.as_ref().expect("ramp_model set");
+            assert!(rp.seat_model.is_some());
+            assert!(!world.collides_hardware(
+                cfg.start_x_mm,
+                cfg.start_y_mm,
+                cfg.start_yaw_rad,
+                hw.rail_clearance_mm,
+            ));
+        }
+
+        let results: Vec<TrialResult> = suite
+            .iter()
+            .map(|(w, cfg)| run_homing_dock_trial(w, cfg))
+            .collect();
+
+        for r in &results {
+            let d = r.hw_diag.as_ref().expect("seat diagnostics present");
+            match r.seed {
+                1400 => {
+                    assert!(r.docked, "1400 upper-lip seating should dock: stage={} log={}", r.final_stage, r.last_log);
+                    assert!(
+                        d.apron_settling_ticks >= 4 && d.apron_seating_pulses >= 2,
+                        "1400 should hold through oscillation and execute bounded pulses: settle={} pulses={}",
+                        d.apron_settling_ticks,
+                        d.apron_seating_pulses
+                    );
+                    assert_eq!(r.retries, 0);
+                }
+                1401 => {
+                    assert!(!r.docked, "1401 sustained tilt must not false-dock");
+                    assert_eq!(
+                        r.final_stage, "apron_limit",
+                        "1401 should stop on apron_limit, got stage={} log={}",
+                        r.final_stage, r.last_log
+                    );
+                    assert!(d.apron_settling_ticks >= 3 && d.apron_seating_pulses == 0);
+                }
+                1402 => {
+                    assert!(!r.docked, "1402 stalled apron must not false-dock");
+                    assert_eq!(
+                        r.final_stage, "apron_no_progress",
+                        "1402 should stop on apron_no_progress, got stage={} log={}",
+                        r.final_stage, r.last_log
+                    );
+                    assert!(d.apron_settling_ticks >= 4 && d.apron_seating_pulses == 1);
+                }
+                other => panic!("unexpected seat_alcove seed {}", other),
             }
         }
     }
