@@ -117,6 +117,29 @@ struct Tracking {
     stable_since: Option<Instant>,
 }
 
+impl Tracking {
+    fn interruption(&self, t: &TelemetryFrame) -> Option<&'static str> {
+        let (rec, seq, time) = self.last?;
+        if rec.elapsed() > Duration::from_millis(750) {
+            return Some("host_gap");
+        }
+        if t.timestamp_ms < time || (t.timestamp_ms == time && t.seq != seq)
+            || t.timestamp_ms - time > crate::map::MAX_ODOM_MS
+        {
+            return Some("body_gap");
+        }
+        if let Some(prev) = self.last_wheels {
+            if prev.iter().zip(&t.encoders).any(|(p, e)| {
+                e.pos.wrapping_sub(*p).unsigned_abs() as f32 * crate::map::WHEEL_MM_PER_TICK
+                    >= crate::map::MAX_ODOM_STEP_MM
+            }) {
+                return Some("encoder_jump");
+            }
+        }
+        None
+    }
+}
+
 struct Live {
     data: Archive,
     tracking: Tracking,
@@ -307,10 +330,9 @@ impl Journal {
     pub(crate) async fn survey_epoch(&self, t: &TelemetryFrame) -> Option<u32> {
         let live = self.live.read().await;
         let tr = &live.tracking;
-        let (at, _, prev) = tr.last?;
         (tr.anchored
-            && at.elapsed() <= Duration::from_millis(750)
-            && t.timestamp_ms.checked_sub(prev)? <= 750
+            && tr.last.is_some()
+            && tr.interruption(t).is_none()
             && SpatialMap::survey_packet(t))
             .then_some(live.data.epoch)
     }
@@ -331,16 +353,11 @@ impl Journal {
             ..
         } = &mut *live;
         let at = Instant::now();
-        if let Some((rec, seq, time)) = tracking.last {
-            if time == t.timestamp_ms && seq == t.seq {
-                return;
-            }
-            if time > t.timestamp_ms
-                || t.timestamp_ms - time > 750
-                || rec.elapsed() > Duration::from_millis(750)
-            {
-                *tracking = Tracking::default()
-            }
+        if tracking.last.is_some_and(|(_, seq, time)| time == t.timestamp_ms && seq == t.seq) {
+            return;
+        }
+        if tracking.interruption(t).is_some() {
+            *tracking = Tracking::default();
         }
         let p = Point::from(pose);
         if matches!(

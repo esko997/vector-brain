@@ -12,6 +12,10 @@ pub const CELL_MM: f32 = 55.0;
 
 /// Vector physical constants from Anki HAL: (0.96 * 29.0 * 0.25 * PI) / 172.3 = 0.1269 mm/tick
 pub(crate) const WHEEL_MM_PER_TICK: f32 = 0.1269;
+/// Long gaps truncate gyro integration. Large wheel jumps are discarded.
+/// Neither can preserve map or survey coordinates across the gap.
+pub(crate) const MAX_ODOM_MS: u64 = 250;
+pub(crate) const MAX_ODOM_STEP_MM: f32 = 120.;
 const WHEELBASE_MM: f32 = 48.0;
 const MAX_VISUAL_KEYFRAMES: usize = 240;
 
@@ -499,11 +503,11 @@ impl SpatialMap {
         }
 
         if let (Some(prev_enc), Some(prev_ts)) = (self.last_enc, self.last_ts_ms) {
-            let dt = ((t.timestamp_ms.saturating_sub(prev_ts)) as f32 / 1000.0).clamp(0.0, 0.25);
+            let dt = t.timestamp_ms.saturating_sub(prev_ts).min(MAX_ODOM_MS) as f32 / 1000.0;
             let dl = l_enc.wrapping_sub(prev_enc[0]) as f32 * WHEEL_MM_PER_TICK;
             let dr = r_enc.wrapping_sub(prev_enc[1]) as f32 * WHEEL_MM_PER_TICK;
 
-            if dr.abs() < 120.0 && dl.abs() < 120.0 {
+            if dr.abs() < MAX_ODOM_STEP_MM && dl.abs() < MAX_ODOM_STEP_MM {
                 // While picked up ignore the encoders entirely (gyro heading only).
                 let (ds, dyaw_wheel) = if picked_up {
                     (0.0, 0.0)

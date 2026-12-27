@@ -355,6 +355,10 @@ async fn grid_and_replay_share_the_anchor_and_the_first_packet_after_a_gap_is_ex
     j.observe(7, p, &t).await;
     let mut fresh = reading(300, 10);
     assert_eq!(j.survey_epoch(&fresh).await, Some(7));
+    assert_eq!(j.survey_epoch(&reading(450, 10)).await, Some(7));
+    assert_eq!(j.survey_epoch(&reading(451, 10)).await, None);
+    assert_eq!(j.survey_epoch(&reading(250, 946)).await, None);
+    assert_eq!(j.survey_epoch(&reading(250, 945)).await, Some(7));
     assert_eq!(j.survey_epoch(&reading(1000, 10)).await, None);
     fresh.cliff_gray_mask = 1;
     assert_eq!(j.survey_epoch(&fresh).await, None);
@@ -449,7 +453,7 @@ async fn saved_ranges_are_scoped_to_one_powered_departure_and_never_resume_midwa
     j.observe(1, p, &t).await;
     p.x_mm = 220.;
     for t in [100, 150, 200] {
-        let mut r = reading(t, 2200);
+        let mut r = reading(t, 700);
         r.prox.raw_range_mm = t as u16 + 48;
         r.prox.signal_rate_mcps = 3000;
         j.observe(1, p, &r).await;
@@ -459,7 +463,7 @@ async fn saved_ranges_are_scoped_to_one_powered_departure_and_never_resume_midwa
     assert_eq!(before["trips"][0]["views"][0]["samples"], 2);
     j.finish_survey().await;
     for t in [250, 300] {
-        let mut r = reading(t, 2200);
+        let mut r = reading(t, 700);
         r.prox.raw_range_mm = t as u16;
         r.prox.signal_rate_mcps = 3000;
         j.observe(1, p, &r).await;

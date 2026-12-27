@@ -141,7 +141,7 @@ impl Scanner {
         }) else {
             return false;
         };
-        if t.timestamp_ms <= prev.time || t.timestamp_ms - prev.time > 500 {
+        if t.timestamp_ms <= prev.time || t.timestamp_ms - prev.time > crate::map::MAX_ODOM_MS {
             self.close();
             return false;
         }
