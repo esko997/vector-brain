@@ -50,6 +50,8 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.esko997.vectorbrain.data.DriveMath
+import io.github.esko997.vectorbrain.data.MapRoutesLogic
+import io.github.esko997.vectorbrain.data.PendingGotoTarget
 import io.github.esko997.vectorbrain.protocol.MapSummary
 import io.github.esko997.vectorbrain.ui.theme.CockpitColors
 import kotlin.math.hypot
@@ -60,7 +62,11 @@ fun WorldMapCard(
     map: MapSummary?,
     mapBitmap: ImageBitmap?,
     lastGotoTargetMm: Pair<Float, Float>?,
-    onTapGoto: (xMm: Float, yMm: Float) -> Unit,
+    pendingGotoTarget: PendingGotoTarget?,
+    gotoBlockedReason: String?,
+    onRequestGoto: (xMm: Float, yMm: Float) -> Unit,
+    onConfirmGoto: () -> Unit,
+    onDismissGoto: () -> Unit,
     onAddKeepout: (x1Mm: Float, y1Mm: Float, x2Mm: Float, y2Mm: Float) -> Unit,
     onClearKeepouts: () -> Unit,
     onClearHazards: () -> Unit,
@@ -96,7 +102,7 @@ fun WorldMapCard(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = if (drawWallMode) "2D MAP — DRAG NO-GO WALL" else "2D WORLD MODEL (TAP TO GO)",
+                    text = if (drawWallMode) "2D MAP — DRAG NO-GO WALL" else "2D WORLD MODEL (TAP TO CONFIRM GO TO)",
                     fontSize = 11.sp,
                     fontWeight = FontWeight.SemiBold,
                     letterSpacing = 0.7.sp,
@@ -158,7 +164,7 @@ fun WorldMapCard(
                                 onTap = { offset ->
                                     val m = map ?: return@detectTapGestures
                                     val (wx, wy) = canvasOffsetToWorld(offset, m)
-                                    onTapGoto(wx, wy)
+                                    onRequestGoto(wx, wy)
                                 },
                             )
                         }
@@ -331,7 +337,7 @@ fun WorldMapCard(
                             drawPath(path, CockpitColors.Accent, style = Stroke(width = 2.dp.toPx()))
                         }
 
-                        // Last tap-to-go target reticle
+                        // Last confirmed tap-to-go target reticle
                         lastGotoTargetMm?.let { (gx, gy) ->
                             val gp = toScreen(gx, gy)
                             drawCircle(
@@ -339,6 +345,30 @@ fun WorldMapCard(
                                 radius = 7.dp.toPx(),
                                 center = gp,
                                 style = Stroke(width = 1.5.dp.toPx()),
+                            )
+                        }
+
+                        // Pending (unconfirmed) tap-to-go target crosshair
+                        pendingGotoTarget?.let { target ->
+                            val gp = toScreen(target.xMm, target.yMm)
+                            val r = 9.dp.toPx()
+                            drawCircle(
+                                color = CockpitColors.Warn,
+                                radius = r,
+                                center = gp,
+                                style = Stroke(width = 2.dp.toPx()),
+                            )
+                            drawLine(
+                                color = CockpitColors.Warn,
+                                start = Offset(gp.x - r - 3.dp.toPx(), gp.y),
+                                end = Offset(gp.x + r + 3.dp.toPx(), gp.y),
+                                strokeWidth = 1.5.dp.toPx(),
+                            )
+                            drawLine(
+                                color = CockpitColors.Warn,
+                                start = Offset(gp.x, gp.y - r - 3.dp.toPx()),
+                                end = Offset(gp.x, gp.y + r + 3.dp.toPx()),
+                                strokeWidth = 1.5.dp.toPx(),
                             )
                         }
 
@@ -405,7 +435,11 @@ fun WorldMapCard(
                     text = if (drawWallMode) "Done Drawing" else "Draw No-Go Wall",
                     active = drawWallMode,
                     danger = drawWallMode,
-                    onClick = { drawWallMode = !drawWallMode },
+                    onClick = {
+                        val next = !drawWallMode
+                        drawWallMode = next
+                        if (next) onDismissGoto()
+                    },
                 )
                 CockpitActionButton(
                     text = "Clear Walls",
@@ -430,6 +464,59 @@ fun WorldMapCard(
                 }
             }
         }
+    }
+
+    if (pendingGotoTarget != null) {
+        val summaryLines = MapRoutesLogic.confirmGotoSummaryLines(pendingGotoTarget, map?.pose)
+        AlertDialog(
+            onDismissRequest = onDismissGoto,
+            containerColor = CockpitColors.Panel,
+            title = {
+                Text(
+                    text = "Confirm Go To",
+                    color = CockpitColors.Text,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    summaryLines.forEachIndexed { idx, line ->
+                        Text(
+                            text = line,
+                            color = when {
+                                idx == 0 -> CockpitColors.Text
+                                idx == summaryLines.lastIndex -> CockpitColors.Warn
+                                else -> CockpitColors.Accent
+                            },
+                            fontSize = if (idx == 0) 13.sp else 12.sp,
+                            fontWeight = if (idx == 0 || idx == summaryLines.lastIndex) FontWeight.Medium else FontWeight.Normal,
+                            fontFamily = if (idx == 1 && summaryLines.size > 2) FontFamily.Monospace else FontFamily.Default,
+                        )
+                    }
+                    if (gotoBlockedReason != null) {
+                        Text(
+                            text = gotoBlockedReason,
+                            color = CockpitColors.Danger,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                CockpitActionButton(
+                    text = "Confirm & Go",
+                    primary = true,
+                    enabled = gotoBlockedReason == null,
+                    onClick = onConfirmGoto,
+                )
+            },
+            dismissButton = {
+                TextButton(onClick = onDismissGoto) {
+                    Text("Cancel", color = CockpitColors.Muted)
+                }
+            },
+        )
     }
 
     if (showRelocateDialog) {

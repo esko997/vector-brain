@@ -1,6 +1,7 @@
 package io.github.esko997.vectorbrain
 
 import io.github.esko997.vectorbrain.data.MapRoutesLogic
+import io.github.esko997.vectorbrain.data.PendingGotoTarget
 import io.github.esko997.vectorbrain.data.RouteDraftState
 import io.github.esko997.vectorbrain.protocol.ActiveRouteStatus
 import io.github.esko997.vectorbrain.protocol.BatteryStatus
@@ -9,6 +10,8 @@ import io.github.esko997.vectorbrain.protocol.JournalLiveStatus
 import io.github.esko997.vectorbrain.protocol.JournalResponse
 import io.github.esko997.vectorbrain.protocol.JournalStats
 import io.github.esko997.vectorbrain.protocol.MapSummary
+import io.github.esko997.vectorbrain.protocol.OkResponse
+import io.github.esko997.vectorbrain.protocol.Pose2D
 import io.github.esko997.vectorbrain.protocol.RobotInfo
 import io.github.esko997.vectorbrain.protocol.SavedRoute
 import io.github.esko997.vectorbrain.protocol.StatusResponse
@@ -368,5 +371,128 @@ class MapRoutesLogicTest {
 
         assertEquals("450 mm", MapRoutesLogic.formatDistance(450f))
         assertEquals("1.23 m", MapRoutesLogic.formatDistance(1234f))
+    }
+
+    @Test
+    fun legacyGotoConfirmationRequiresValidEpochAndClearSafetyChecks() {
+        val onlineClear = StatusResponse(
+            robot = RobotInfo(connected = true, esn = "deadbeef"),
+            telemetry = TelemetryFrame(safetyTrip = "none"),
+            battery = BatteryStatus(volts = 4.0f, reading = "held", warning = null),
+            quietNow = false,
+        )
+        val mapEpoch2 = MapSummary(epoch = 2)
+        val mapEpoch3 = MapSummary(epoch = 3)
+        val mapLegacy = MapSummary(epoch = null)
+
+        val target = PendingGotoTarget(xMm = 600f, yMm = -250f, mapEpoch = 2)
+        assertTrue(MapRoutesLogic.isPendingGotoValidForMap(target, mapEpoch2))
+        assertTrue(MapRoutesLogic.isPendingGotoValidForMap(target, mapLegacy))
+        assertFalse(MapRoutesLogic.isPendingGotoValidForMap(target, mapEpoch3))
+        assertFalse(MapRoutesLogic.isPendingGotoValidForMap(null, mapEpoch2))
+        assertFalse(MapRoutesLogic.isPendingGotoValidForMap(PendingGotoTarget(Float.NaN, 0f, 2), mapEpoch2))
+
+        // Unblocked when online, idle or charging, clear, and matching epoch
+        assertNull(MapRoutesLogic.computeLegacyGotoBlockedReason(true, onlineClear))
+        assertNull(MapRoutesLogic.computeLegacyGotoBlockedReason(true, onlineClear.copy(mode = "charging")))
+        assertTrue(MapRoutesLogic.canConfirmLegacyGoto(target, mapEpoch2, true, onlineClear))
+        assertTrue(MapRoutesLogic.canConfirmLegacyGoto(target, mapEpoch2, true, onlineClear.copy(mode = "charging")))
+        assertFalse(MapRoutesLogic.canConfirmLegacyGoto(target, mapEpoch3, true, onlineClear))
+
+        // Blocked on server unreachable, offline robot, busy modes, quiet hours, safety trip, or battery warning
+        assertNotNull(MapRoutesLogic.computeLegacyGotoBlockedReason(false, onlineClear))
+        assertNotNull(MapRoutesLogic.computeLegacyGotoBlockedReason(true, onlineClear.copy(robot = RobotInfo(connected = false))))
+        val roamingStatus = onlineClear.copy(mode = "curious_roam")
+        assertTrue(MapRoutesLogic.computeLegacyGotoBlockedReason(true, roamingStatus)!!.contains("curious_roam"))
+        assertFalse(MapRoutesLogic.canConfirmLegacyGoto(target, mapEpoch2, true, roamingStatus))
+        val dockingStatus = onlineClear.copy(mode = "dock")
+        assertTrue(MapRoutesLogic.computeLegacyGotoBlockedReason(true, dockingStatus)!!.contains("dock"))
+        assertFalse(MapRoutesLogic.canConfirmLegacyGoto(target, mapEpoch2, true, dockingStatus))
+        val quietStatus = onlineClear.copy(quietNow = true)
+        assertTrue(MapRoutesLogic.computeLegacyGotoBlockedReason(true, quietStatus)!!.lowercase().contains("quiet hours"))
+        assertFalse(MapRoutesLogic.canConfirmLegacyGoto(target, mapEpoch2, true, quietStatus))
+
+        val cliffStatus = onlineClear.copy(telemetry = TelemetryFrame(safetyTrip = "cliff"))
+        assertTrue(MapRoutesLogic.computeLegacyGotoBlockedReason(true, cliffStatus)!!.contains("cliff"))
+
+        val lowBattStatus = onlineClear.copy(battery = BatteryStatus(volts = 3.65f, reading = "held", warning = "low"))
+        assertTrue(MapRoutesLogic.computeLegacyGotoBlockedReason(true, lowBattStatus)!!.contains("low"))
+        assertFalse(MapRoutesLogic.canConfirmLegacyGoto(target, mapEpoch2, true, lowBattStatus))
+
+        // Confirmation summary displays target meters, distance from pose, and watch/clear reminder
+        val lines = MapRoutesLogic.confirmGotoSummaryLines(
+            target = PendingGotoTarget(xMm = 300f, yMm = 400f, mapEpoch = 2),
+            currentPose = Pose2D(xMm = 0f, yMm = 0f, yawRad = 0f),
+        )
+        val joined = lines.joinToString("\n").lowercase()
+        assertTrue(joined.contains("0.30, 0.40"))
+        assertTrue(joined.contains("500 mm"))
+        assertTrue(joined.contains("watch") && joined.contains("keep the area clear"))
+
+        // HTTP 200 ok:false must NOT claim Navigating or overwrite lastGotoTargetMm; ok:true persists it
+        val prevTarget = 100f to 200f
+        val rejected = MapRoutesLogic.resolveLegacyGotoResponse(
+            previousTargetMm = prevTarget,
+            requested = target,
+            response = OkResponse(ok = false, error = "No path to target."),
+        )
+        assertFalse(rejected.accepted)
+        assertEquals(prevTarget, rejected.targetMm)
+        assertEquals("No path to target.", rejected.message)
+        assertFalse(rejected.message.lowercase().contains("navigating"))
+
+        val rejectedBlank = MapRoutesLogic.resolveLegacyGotoResponse(
+            previousTargetMm = null,
+            requested = target,
+            response = OkResponse(ok = false, error = null),
+        )
+        assertFalse(rejectedBlank.accepted)
+        assertNull(rejectedBlank.targetMm)
+        assertEquals("Go To rejected", rejectedBlank.message)
+
+        val accepted = MapRoutesLogic.resolveLegacyGotoResponse(
+            previousTargetMm = prevTarget,
+            requested = target,
+            response = OkResponse(ok = true),
+        )
+        assertTrue(accepted.accepted)
+        assertEquals(600f to -250f, accepted.targetMm)
+        assertTrue(accepted.message.contains("Navigating to (0.60, -0.25) m"))
+    }
+
+    @Test
+    fun quietHoursBlockerIsExplicitOnNewMapEvenWithoutLiveBlockedString() {
+        val onlineClear = StatusResponse(
+            robot = RobotInfo(connected = true, esn = "deadbeef"),
+            telemetry = TelemetryFrame(safetyTrip = "none"),
+            battery = BatteryStatus(volts = 4.0f, reading = "held", warning = null),
+            quietNow = false,
+        )
+        val liveQuietOnly = JournalResponse(
+            epoch = 2,
+            live = JournalLiveStatus(connected = true, anchored = true, quiet = true, blocked = null),
+        )
+        assertTrue(MapRoutesLogic.isQuietHoursActive(onlineClear, liveQuietOnly))
+        assertTrue(
+            MapRoutesLogic.computeBlockedReason(true, onlineClear, liveQuietOnly)!!
+                .lowercase()
+                .contains("quiet hours are active"),
+        )
+
+        val liveQuietCode = JournalResponse(
+            epoch = 2,
+            live = JournalLiveStatus(connected = true, anchored = true, quiet = true, blocked = "quiet_hours"),
+        )
+        assertEquals(
+            "Blocked: quiet hours are active",
+            MapRoutesLogic.computeBlockedReason(true, onlineClear, liveQuietCode),
+        )
+
+        val statusQuietOnly = onlineClear.copy(quietNow = true)
+        assertTrue(MapRoutesLogic.isQuietHoursActive(statusQuietOnly, null))
+        assertEquals(
+            "Blocked: quiet hours are active",
+            MapRoutesLogic.computeBlockedReason(true, statusQuietOnly, null),
+        )
     }
 }

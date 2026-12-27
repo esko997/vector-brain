@@ -184,4 +184,36 @@ class VectorApiClientTest {
         assertTrue(client.stopRoute(base).getOrThrow().ok)
         assertEquals("/api/routes/stop", server.takeRequest().path)
     }
+
+    @Test
+    fun gotoPointSendsOptionalEpochAndHandlesRejection() = runBlocking {
+        val base = server.url("").toString().trimEnd('/')
+
+        server.enqueue(
+            MockResponse()
+                .setHeader("Content-Type", "application/json")
+                .setBody("""{"ok":true}"""),
+        )
+        val okResp = client.gotoPoint(base, 420f, -150f, epoch = 5).getOrThrow()
+        assertTrue(okResp.ok)
+        val reqWithEpoch = server.takeRequest()
+        assertEquals("/api/goto", reqWithEpoch.path)
+        val bodyWithEpoch = reqWithEpoch.body.readUtf8()
+        assertTrue(bodyWithEpoch.contains("\"x_mm\":420"))
+        assertTrue(bodyWithEpoch.contains("\"y_mm\":-150"))
+        assertTrue(bodyWithEpoch.contains("\"epoch\":5"))
+
+        server.enqueue(
+            MockResponse()
+                .setHeader("Content-Type", "application/json")
+                .setBody("""{"ok":false,"error":"Map epoch changed."}"""),
+        )
+        val errResp = client.gotoPoint(base, 100f, 50f, epoch = null).getOrThrow()
+        assertFalse(errResp.ok)
+        assertEquals("Map epoch changed.", errResp.error)
+        val reqNoEpoch = server.takeRequest()
+        assertEquals("/api/goto", reqNoEpoch.path)
+        val bodyNoEpoch = reqNoEpoch.body.readUtf8()
+        assertFalse(bodyNoEpoch.contains("\"epoch\""))
+    }
 }

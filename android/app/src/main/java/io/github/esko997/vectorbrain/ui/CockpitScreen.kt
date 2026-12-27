@@ -57,6 +57,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.esko997.vectorbrain.data.BatteryDisplayFormatter
 import io.github.esko997.vectorbrain.data.BatterySeverity
+import io.github.esko997.vectorbrain.data.MapRoutesLogic
 import io.github.esko997.vectorbrain.ui.components.AutonomyAndVoiceCard
 import io.github.esko997.vectorbrain.ui.components.CameraCard
 import io.github.esko997.vectorbrain.ui.components.CockpitActionButton
@@ -117,6 +118,7 @@ fun CockpitScreen(viewModel: CockpitViewModel) {
                         val next = !expandedShowMapRoutes
                         if (next) {
                             viewModel.stopDriveImmediate()
+                            viewModel.dismissConfirmGoto()
                             compactTab = 2
                         } else if (compactTab == 2) {
                             compactTab = 1
@@ -140,6 +142,7 @@ fun CockpitScreen(viewModel: CockpitViewModel) {
                                 selected = compactTab == idx,
                                 onClick = {
                                     if (compactTab == 0 && idx != 0) viewModel.stopDriveImmediate()
+                                    if (compactTab == 1 && idx != 1) viewModel.dismissConfirmGoto()
                                     compactTab = idx
                                     expandedShowMapRoutes = (idx == 2)
                                 },
@@ -486,7 +489,14 @@ private fun ExpandedFoldCockpit(
                 map = state.map,
                 mapBitmap = state.mapBitmap,
                 lastGotoTargetMm = state.lastGotoTargetMm,
-                onTapGoto = viewModel::gotoWorldPoint,
+                pendingGotoTarget = state.pendingGotoTarget,
+                gotoBlockedReason = MapRoutesLogic.computeLegacyGotoBlockedReason(
+                    serverReachable = state.serverReachable,
+                    status = state.status,
+                ),
+                onRequestGoto = viewModel::requestConfirmGoto,
+                onConfirmGoto = viewModel::confirmPendingGoto,
+                onDismissGoto = viewModel::dismissConfirmGoto,
                 onAddKeepout = viewModel::addKeepoutLine,
                 onClearKeepouts = viewModel::clearKeepouts,
                 onClearHazards = viewModel::clearHazards,
@@ -581,7 +591,14 @@ private fun CompactCoverCockpit(
                     map = state.map,
                     mapBitmap = state.mapBitmap,
                     lastGotoTargetMm = state.lastGotoTargetMm,
-                    onTapGoto = viewModel::gotoWorldPoint,
+                    pendingGotoTarget = state.pendingGotoTarget,
+                    gotoBlockedReason = MapRoutesLogic.computeLegacyGotoBlockedReason(
+                        serverReachable = state.serverReachable,
+                        status = state.status,
+                    ),
+                    onRequestGoto = viewModel::requestConfirmGoto,
+                    onConfirmGoto = viewModel::confirmPendingGoto,
+                    onDismissGoto = viewModel::dismissConfirmGoto,
                     onAddKeepout = viewModel::addKeepoutLine,
                     onClearKeepouts = viewModel::clearKeepouts,
                     onClearHazards = viewModel::clearHazards,
