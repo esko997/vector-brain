@@ -258,6 +258,9 @@ function sample() {
   });
   const ray=(x+48)/(-c)-34;
   const face=c<-.4 && Math.abs(y+(ray+34)*s)<55 && ray<650;
+  // Consecutive integrations from a stationary sensor can have the
+  // same range. Supply a small ambient fluctuation between integrations.
+  t.prox.ambient=40+(t.seq%3);
   t.prox.raw_range_mm=face?Math.round(ray):65;
   t.prox.signal_rate_mcps=face?5300:360;
   t.timestamp_ms=now;
@@ -391,6 +394,18 @@ async function test() {
       const j=await api('journal');
       log('Verified 30 seconds, cumulative travel mm',Math.round(j.stats.travel_mm));
       assert.ok(j.stats.travel_mm>500*completed);
+      const ranges=await api('survey');
+      assert.equal(ranges.epoch,j.epoch);
+      const trips=ranges.survey.trips;
+      assert.equal(trips.length,completed,'One range history per powered survey');
+      const observations=trips.at(-1).views;
+      assert.ok(observations.length>0 && observations.length<=192);
+      for(const p of observations) {
+        assert.equal(p.signal_rate_mcps,5300,'Reject lift reflections and weak samples');
+        assert.ok(p.range_mm>=35 && p.range_mm<650 && p.samples>0 && p.samples<=9);
+        assert.ok(p.x_mm>=145 && Math.cos(p.yaw_rad)<-.35);
+      }
+      log('Recorded distinct range views',observations.length);
       if(completed===(two?2:1))break;
     }
     if(Date.now()-started>(two?1410000:165000))throw Error('Cycle timeout');

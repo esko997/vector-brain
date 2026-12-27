@@ -2,6 +2,8 @@
 
 Open **Map & routes** from the cockpit or visit `/map`. The Android client uses the same server catalog and history. Keep this service on a trusted LAN. The map, routes and room descriptions are private household information. The service can control a physical robot.
 
+Open **[Ranges](range-survey.md)** to inspect individual infrared returns from powered departures and compare nearby hits across trips.
+
 ## Plan and follow a route
 
 1. Start at a verified charger position. Check the real floor and keep people and pets out of the path. Calibrate the floor sensors and mark physical drop-offs with keep-out lines before driving near them. A pin covers one point only.

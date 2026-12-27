@@ -125,6 +125,13 @@ try{
  await boot();
  assert.equal((await api('map')).epoch,epoch);
  assert.equal((await api('capabilities')).features.map_routes,true);
+ assert.equal((await api('capabilities')).features.range_survey,true);
+ assert.equal((await api('survey?window=bad')).ok,false);
+ for(const window of ['all','24h','7d']){
+  const r=await api('survey?window='+window);
+  assert.equal(r.epoch,epoch);assert.equal(r.window,window);
+  assert.deepEqual(r.survey.trips,[]);
+ }
  assert.equal((await journal()).landmarks.length,3);
  assert.equal((await api('journal?window=bad')).ok,false);
  assert.equal((await api('routes/save',{...route,epoch:epoch+1})).ok,false);

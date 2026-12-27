@@ -178,7 +178,7 @@ footer{font-size:12px;color:var(--sub);padding:16px 0}
   <div class="row tele" id="telemetry"></div>
  </section>
  <aside class="panel">
-  <div class="segments" id="tabs" aria-label="Side panel"><button data-value="route" aria-pressed="true">Routes</button><button data-value="events">Activity</button></div>
+  <div class="segments" id="tabs" aria-label="Side panel"><button data-value="route" aria-pressed="true">Routes</button><button data-value="events">Activity</button><button data-value="ranges">Ranges</button></div>
   <div class="stack scroll" id="side">
    <div class="stack" id="routePanel">
     <div class="spread"><h2 id="routeTitle">Plan a route</h2><button id="new" class="thin bare">+ New</button></div>
@@ -197,6 +197,23 @@ footer{font-size:12px;color:var(--sub);padding:16px 0}
     <button id="run" class="primary" disabled>Start saved route</button>
     <small id="block"></small>
     <div class="line stack smallgap"><div class="spread"><h3>Saved routes</h3><small id="savedCount"></small></div><div id="saved" class="list"></div></div>
+   </div>
+   <div class="stack" id="rangePanel" hidden>
+    <div class="spread"><h2>Range points</h2><button class="thin" id="rangeExport" disabled>Export CSV</button></div>
+    <p id="rangeSummary" class="sub" role="status"></p>
+    <div class="row key" style="padding:0"><span><i class="swatch" style="--c:#c75e27"></i>One trip</span><span><i class="swatch" style="--c:#22998d"></i>Repeated</span></div>
+    <label class="inline"><input type="checkbox" id="rangeRepeat"> Only repeated points</label>
+    <small>Each departure counts once within 30 mm. Empty areas are unknown. These observations do not change planned paths.</small>
+    <div class="stack smallgap">
+     <label class="spread" for="rangeShift">Forward offset <output id="rangeOffset">0 mm</output></label>
+     <input id="rangeShift" type="range" min="0" max="34" step="1" value="0">
+     <small>Explore sensor placement. The adjustment affects only this view and the CSV.</small>
+    </div>
+    <div class="spread">
+     <button class="thin" id="rangeFit" disabled>Fit points</button>
+     <div class="inline smallgap"><button class="thin" id="rangePrev" aria-label="Previous range" disabled>←</button><button class="thin" id="rangeNext" aria-label="Next range" disabled>→</button></div>
+    </div>
+    <p class="sub" id="rangeRead" aria-live="polite"></p>
    </div>
    <div class="stack" id="eventPanel" hidden>
     <div class="spread"><h2>Activity</h2><button id="download" class="thin">Export CSV</button></div>
@@ -342,6 +359,122 @@ function drawHeat(j){
   words(c.stuck,x,y,'#fff5da',10,700)
  }
 }
+// Range observations are a separate read-only layer. No endpoints enter
+// the route editor, planner, anchor set or occupancy estimates.
+const ranges={key:'',token:0,fetched:0,raw:[],points:[],selected:null};
+function rangeMode(){return S.view==='map'&&S.tab==='ranges'}
+function clearRanges(message){
+ ranges.raw=[];ranges.points=[];ranges.selected=null;
+ text('rangeSummary',message);text('rangeRead','');
+ for(const id of ['rangeFit','rangeExport','rangePrev','rangeNext'])el(id).disabled=true;
+}
+function prepareRanges(){
+ const bias=Number(el('rangeShift').value);
+ text('rangeOffset',bias+' mm');
+ const cells=new Map(),all=[];
+ const key=(x,y)=>x+','+y;
+ for(const t of ranges.raw)for(let i=0;i<t.views.length;i++){
+  const r=t.views[i];
+  if(!valid(r)||!Number.isFinite(r.yaw_rad)||!Number.isFinite(r.range_mm))continue;
+  const d=r.range_mm+bias;
+  const p={...pt(r.x_mm+d*Math.cos(r.yaw_rad),r.y_mm+d*Math.sin(r.yaw_rad)),ray:r,trip:t.id,id:t.id+'/'+i};
+  p.ix=Math.floor(p.x_mm/30);p.iy=Math.floor(p.y_mm/30);
+  const k=key(p.ix,p.iy);
+  if(!cells.has(k))cells.set(k,[]);
+  cells.get(k).push(p);all.push(p)
+ }
+ for(const p of all){
+  const seen=new Set([p.trip]);
+  for(let dx=-1;dx<=1;dx++)for(let dy=-1;dy<=1;dy++){
+   for(const q of cells.get(key(p.ix+dx,p.iy+dy))||[]){
+    if(!seen.has(q.trip)&&(q.x_mm-p.x_mm)**2+(q.y_mm-p.y_mm)**2<=900)seen.add(q.trip)
+   }
+  }
+  p.count=seen.size
+ }
+ const repeat=el('rangeRepeat').checked;
+ ranges.points=all.filter(p=>!repeat||p.count>=2);
+ const n=ranges.points.length,m=ranges.raw.length;
+ text('rangeSummary',all.length?n+' of '+all.length+' views · '+m+(m===1?' trip':' trips'):'No qualifying ranges in this window. A trip needs a steady start on the charger.');
+ if(!ranges.points.some(p=>p.id===ranges.selected))ranges.selected=null;
+ el('rangeFit').disabled=el('rangeExport').disabled=el('rangePrev').disabled=el('rangeNext').disabled=!n;
+ readRange();draw()
+}
+function readRange(){
+ const p=ranges.points.find(p=>p.id===ranges.selected);
+ if(!p){text('rangeRead',ranges.points.length?'Select a dot or step through the views.':'');return}
+ const r=p.ray;
+ text('rangeRead','Trip '+p.trip+' · '+date(r.at_ms)+' '+clock(r.at_ms)+' · '+p.count+(p.count===1?' trip':' trips')+' within 30 mm. Measured '+r.range_mm+' mm. Endpoint '+coords(p)+'. '+r.samples+' sample'+(r.samples===1?'':'s')+' with '+r.spread_mm+' mm spread.')
+}
+async function loadRanges(force=false){
+ if(!rangeMode()||!S.j||S.span!==S.j.window)return;
+ const j=S.j,key=j.epoch+'/'+j.window+'/'+j.since_ms;
+ if(ranges.key===key&&!force&&Date.now()-ranges.fetched<3800)return;
+ if(ranges.key!==key){clearRanges('Reading recorded ranges…');ranges.key=key;draw()}
+ const token=++ranges.token;ranges.fetched=Date.now();
+ try{
+  const v=offline?offline.surveys?.[j.window]:await request('survey?window='+j.window);
+  if(token!==ranges.token||j.epoch!==S.j?.epoch||j.window!==S.span||j.since_ms!==S.j?.since_ms)return;
+  if(!v||v.epoch!==j.epoch||v.window!==j.window||v.since_ms!==j.since_ms||v.version!==1||!Array.isArray(v.survey?.trips)){
+   clearRanges(offline?'This snapshot has no matching range history.':'Waiting for matching map and range history.');draw();return
+  }
+  ranges.raw=v.survey.trips;prepareRanges()
+ }catch(err){
+  if(token===ranges.token){clearRanges('Ranges unavailable. '+err.message);draw()}
+ }
+}
+function drawRanges(){
+ if(!rangeMode())return;
+ const sel=ranges.points.find(p=>p.id===ranges.selected);
+ if(sel){
+  line([XY(sel.ray),XY(sel)],'#602970',2.2);
+  circle(...XY(sel.ray),4,'#fff','#602970',1.6);
+  circle(...XY(sel),30*S.z,null,'#60297099',1.4)
+ }
+ for(const p of ranges.points){
+  const c=p.count>1?'#006b64':'#b64c13';
+  circle(...XY(p),Math.max(2.4,Math.min(5,4*S.z)),c,'#fff',.9)
+ }
+ if(sel)circle(...XY(sel),8,null,'#602970',2)
+}
+function selectRange(x,y){
+ let nearest=null,best=18;
+ for(const p of ranges.points){
+  const [u,v]=XY(p),d=Math.hypot(u-x,v-y);
+  if(d<best){nearest=p.id;best=d}
+ }
+ ranges.selected=nearest;readRange();draw()
+}
+function stepRange(delta){
+ const points=ranges.points;if(!points.length)return;
+ const i=points.findIndex(p=>p.id===ranges.selected);
+ const p=points[((i<0&&delta<0?0:i)+delta+points.length)%points.length];
+ ranges.selected=p.id;
+ const [x,y]=XY(p);
+ if(x<20||y<32||x>S.w-46||y>S.h-32){S.cx=p.x_mm;S.cy=p.y_mm}
+ readRange();draw()
+}
+el('rangePrev').onclick=()=>stepRange(-1);el('rangeNext').onclick=()=>stepRange(1);
+el('rangeRepeat').onchange=prepareRanges;
+el('rangeShift').oninput=prepareRanges;
+el('rangeShift').onchange=prepareRanges;
+el('rangeFit').onclick=()=>{
+ const points=ranges.points;if(!points.length)return;
+ const x=points.map(p=>p.x_mm),y=points.map(p=>p.y_mm);
+ const a=Math.min(...x),b=Math.max(...x),c=Math.min(...y),d=Math.max(...y);
+ S.cx=(a+b)/2;S.cy=(c+d)/2;
+ S.z=Math.max(.01,Math.min((S.w-90)/(b-a+1),(S.h-110)/(d-c+1),3));
+ draw()
+};
+el('rangeExport').onclick=()=>{
+ if(!ranges.points.length)return;
+ const rows=[['epoch','trip','at_ms','stamp_ms','x_mm','y_mm','yaw_rad','range_mm','signal_rate_mcps','spad_count','ambient','sigma_mm','samples','spread_mm','forward_offset_mm','endpoint_x_mm','endpoint_y_mm','trips_within_30_mm']];
+ for(const p of ranges.points){
+  const r=p.ray;
+  rows.push([S.j.epoch,p.trip,r.at_ms,r.stamp_ms,r.x_mm,r.y_mm,r.yaw_rad,r.range_mm,r.signal_rate_mcps,r.spad_count,r.ambient,r.sigma_mm,r.samples,r.spread_mm,Number(el('rangeShift').value),p.x_mm,p.y_mm,p.count])
+ }
+ exportCsv(rows,'vector-ranges-'+S.j.epoch+'-'+S.j.window+'.csv')
+};
 function drawFloor(m,j){
  drawGround(m);drawHeat(j);
  if(el('trail').checked){
@@ -357,6 +490,7 @@ function drawFloor(m,j){
    line([[x,y],[x+Math.cos(p.yaw_rad)*7,y-Math.sin(p.yaw_rad)*7]],'#455969',1.7);
   }
  }
+ drawRanges();
  for(const h of m.hazards){
   const [x,y]=XY(h),r=Math.max(4,h.radius_mm*S.z);
   ctx.setLineDash([4,3]);circle(x,y,r,'#d65b3620','#c04a35',1.2);ctx.setLineDash([]);
@@ -373,7 +507,7 @@ function drawFloor(m,j){
   circle(x,y,5,risk?'#cc4425':'#11776a','#fff',2);tag(p.label,x,y-20,risk?'#9c3823':'#245f5b')
  }
  const active=j.active,selected=active&&j.routes.find(r=>r.id===active.id);
- const points=selected?.points||S.points;
+ const points=selected?.points||(rangeMode()?[]:S.points);
  const path=active?.path||S.plan?.path||[m.pose,...points];
  const approved=Boolean(active?.path||S.plan?.path);
  if(points.length){
@@ -467,13 +601,14 @@ function setTab(next){
  S.tab=next;mark('tabs',next);
  show('routePanel',S.view==='map'&&next==='route');
  show('eventPanel',S.view==='map'&&next==='events');
+ show('rangePanel',rangeMode());if(rangeMode())loadRanges(true);
  show('tourPanel',S.view==='tour');el('side').scrollTop=0;
  if(S.j){if(S.view==='tour')tour(true);else if(next==='events')events(true)}
  message('');controls()
 }
 function notice(p){
  if(S.view==='tour'||!S.j)return;
- text('hint',p||(S.pin?'Tap to pin '+S.pin.label:S.j.active?'Route in progress':S.tab==='events'?'Select an event to locate it':S.points.length?'Tap for next stop · drag to pan':'Tap to place a stop · drag to pan'))
+ text('hint',p||(S.pin?'Tap to pin '+S.pin.label:S.j.active?'Route in progress':S.tab==='events'?'Select an event to locate it':rangeMode()?'Tap a range point · drag to pan':S.points.length?'Tap for next stop · drag to pan':'Tap to place a stop · drag to pan'))
 }
 function atPlot(e){
  const r=plot.getBoundingClientRect();return [e.clientX-r.left,e.clientY-r.top]
@@ -526,6 +661,7 @@ function endPointer(e){
  if(!S.z)return;
  const p=world(x,y);inspect(x,y);
  if(S.pin)savePin(S.pin,p);
+ else if(rangeMode())selectRange(x,y);
  else if(S.tab==='route'&&!S.j.active)addPoint(p)
 }
 plot.onpointerup=endPointer;plot.onpointercancel=endPointer;plot.onlostpointercapture=endPointer;
@@ -552,7 +688,7 @@ wire('heat',v=>{
  S.heat=v;mark('heat',v);show('intensity',v!=='off');
  document.querySelector('.ramp').classList.toggle('hot',v==='stuck');draw()
 });
-wire('window',v=>{S.span=v;mark('window',v);S.focus=null;refresh()});
+wire('window',v=>{S.span=v;mark('window',v);S.focus=null;ranges.token++;ranges.key='';clearRanges('Reading recorded ranges…');draw();refresh()});
 function desc(title,subtitle){
  const d=node('div','grow');d.append(node('strong','',title),node('small','',subtitle));return d
 }
@@ -776,18 +912,21 @@ function events(force=false){
   b.append(when,desc(label(e.kind),e.detail+' · '+(valid(e)?coords(e):'Position uncertain')));list.append(b)
  }
 }
-el('download').onclick=()=>{
+function exportCsv(rows,name){
  const escape=x=>{
   let v=String(x??'');
   if(typeof x==='string'&&/^\s*[=+@-]/.test(v))v="'"+v;
   return '"'+v.replaceAll('"','""')+'"'
  };
+ const a=node('a','');a.href=URL.createObjectURL(new Blob([rows.map(r=>r.map(escape).join(',')).join('\r\n')],{type:'text/csv;charset=utf-8'}));
+ a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),2000)
+}
+el('download').onclick=()=>{
  const j=S.j,rows=[['record','time_utc','x_mm','y_mm','kind','detail','travel_mm','visits','stuck','break_before']];
  for(const e of j.events)rows.push(['event',new Date(e.at_ms).toISOString(),e.x_mm,e.y_mm,e.kind,e.detail,'','','','']);
  for(const t of j.trail)rows.push(['trail',new Date(t.at_ms).toISOString(),t.x_mm,t.y_mm,'','','','','',t.break_before]);
  for(const c of j.cells)rows.push(['cell','',c.x_mm,c.y_mm,'','',c.travel_mm,c.visits,c.stuck,'']);
- const a=node('a','');a.href=URL.createObjectURL(new Blob([rows.map(r=>r.map(escape).join(',')).join('\r\n')],{type:'text/csv;charset=utf-8'}));
- a.download='vector-'+j.epoch+'-'+j.window+'.csv';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),2000)
+ exportCsv(rows,'vector-'+j.epoch+'-'+j.window+'.csv')
 }
 function telemetry(){
  const j=S.j,l=j.live,m=S.map,p=m.pose;
@@ -874,12 +1013,14 @@ async function refresh(){
   S.map=m;S.j=j;S.online=true;S.last=Date.now();S.error='';
   if(j.active||(!S.busy&&S.pending&&Date.now()-(S.sentAt||0)>6000))S.pending=false;
   if(reset){
+   ranges.token++;ranges.key='';clearRanges('Reading recorded ranges…');
    if(el('confirm').open)el('confirm').close('no');
    S.focus=null;S.pin=null;S.selected=0;loadRoute(null);
    message('The map origin changed. Earlier routes and history remain with the previous map.',true)
   }
   if(first||reset)fit();
   if(S.view==='tour')tour();else if(S.tab==='events')events();
+  if(rangeMode())loadRanges();
   telemetry();status();draw()
  }catch(err){
   if(id!==requestId)return;

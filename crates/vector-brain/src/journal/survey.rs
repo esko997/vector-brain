@@ -29,6 +29,9 @@ struct Ray {
     yaw_rad: f32,
     range_mm: u16,
     signal_rate_mcps: u16,
+    spad_count: u16,
+    ambient: u16,
+    sigma_mm: u8,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -168,6 +171,9 @@ impl Scanner {
             yaw_rad: pose.yaw_rad,
             range_mm,
             signal_rate_mcps: t.prox.signal_rate_mcps,
+            spad_count: t.prox.spad_count,
+            ambient: t.prox.ambient,
+            sigma_mm: t.prox.sigma_mm,
         };
         self.group(survey, pose, ray)
     }
@@ -403,6 +409,9 @@ mod tests {
                     yaw_rad: 0.,
                     range_mm: 200,
                     signal_rate_mcps: 3200,
+                    spad_count: 180,
+                    ambient: 65,
+                    sigma_mm: 2,
                 };
                 assert_eq!(s.group(h, p, r), j < VIEWS);
             }
