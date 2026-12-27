@@ -588,7 +588,9 @@ pub fn analyze_jpeg_stacked(
     let img = image::load_from_memory(jpeg).ok()?;
     let (rgb, gray) = downscale_rgb_gray(&img, 320, 240);
     let Some(st) = stacker else {
-        return Some(analyze_rgb_gray(&rgb, &gray, 320, 240, head_pitch_rad, charger_templates));
+        let mut view = analyze_rgb_gray(&rgb, &gray, 320, 240, head_pitch_rad, charger_templates);
+        retry_house(&mut view, &img, &gray, head_pitch_rad);
+        return Some(view);
     };
     if !st.begin_exposure(vector_proto::camera_stamp::CameraStamp::from_jpeg(jpeg)) {
         return None;
@@ -596,15 +598,45 @@ pub fn analyze_jpeg_stacked(
     let (rgb, gray, n) = st.push_and_stack(rgb, gray, 320, 240, stationary);
     st.depth = n;
     let mut view = analyze_rgb_gray(&rgb, &gray, 320, 240, head_pitch_rad, charger_templates);
+    if n == 1 {
+        retry_house(&mut view, &img, &gray, head_pitch_rad);
+    }
     for tag in &mut view.tags {
         tag.exposures = n as u8;
     }
-    // The next ID 0 confirmation must contain entirely new evidence.
-    // Do not let a rolling average vote twice with the same printed cells.
-    if view.tags.iter().any(|t| t.id == 0) {
+    // A rolling average may not present the same cells or the
+    // same backplate as evidence for two independent observations.
+    if view.charger_detected {
         st.buf.clear();
     }
     Some(view)
+}
+
+/// The 400 x 300 camera stream has 36% of its pixels discarded by
+/// the fast nearest-neighbor path. Recover the four physical ridges
+/// directly from the full exposure on a clean tag-only miss.
+fn retry_house(view: &mut VisionResult, img: &DynamicImage, gray: &[u8], pitch: f32) {
+    if img.width() != 400 || img.height() != 300 || view.charger_source != "apriltag" {
+        return;
+    }
+    let Some(t) = view.tags.iter_mut().find(|t| t.id == 0 && t.bit_errors == 0 && !t.paired) else {
+        return;
+    };
+    let src = img.to_luma8();
+    let tag = t.corners_px.map(|(x, y)| (1.25 * x, 1.25 * y));
+    let Some(mut p) = tag::guided_house(&src, 400, 300, pitch, tag, t.dist_mm) else {
+        return;
+    };
+    p.corners_px = p.corners_px.map(|(x, y)| (0.8 * x, 0.8 * y));
+    p.reproj_err_px *= 0.8;
+    if !tag::paired_house(t.corners_px, t.dist_mm, p) {
+        return;
+    }
+    t.paired = true;
+    view.charger_cx_norm = p.corners_px.iter().map(|q| q.0).sum::<f32>() / 640. - 1.;
+    view.charger_dist_mm = p.dist_mm;
+    view.charger_pose_3d = Some(p);
+    view.tray = crate::tray_stripe::estimate(gray, 320, 240, p.corners_px);
 }
 
 /// Analyze a JPEG frame from Vector by decoding + downscaling to 320x240 and calling `analyze_rgb_gray`.
