@@ -33,6 +33,8 @@ target/release/vector-sim --survey-approach --report /tmp/vector-survey.json
 - With `--short-survey` the pack remains above the low threshold throughout the outbound leg. The script requires a distinct short-survey return for each launch.
 - Add `--stop-on-exit` to a single short survey to send an emergency stop mid-rollout and verify five seconds with no further drive.
 - Add `--cutoff` to two short surveys to model 30 seconds of low charge, five minutes of varying high readings, then a floating supply. The second launch must record that it used charge history.
+- Add `--contact-flicker` to a single short survey to drop one 25 ms power packet during the contact check. The dock attempt must fail without advancing the return counter.
+- Add `--interrupt-recharge` to the two-cycle cutoff test to drop one packet after the measured high and settling windows. The schedule must stay on the dock through the next due time. This test takes at least 20 minutes.
 - Add `--cancel-recharge` to that cutoff test to send a stop after the supply floats. The schedule stays enabled. The fixture checks for zero new motion until ten seconds past the next launch time.
 - Without `--short-survey` a synthetic low reading initiates homing. Use `--power-check` to start with a simulated floating supply, a high reading while disconnected, then a below-threshold charging reading. Only a measured adequate charging sample may start the first run. The subsequent drive presents a held high battery voltage together with the low-power flag.
 - `--no-stripe` weakens the visible tray stripe from the beginning. The second leg of `--two-cycles` always has a weak stripe. The house and tag remain available. `--trace` prints state changes and motor requests.

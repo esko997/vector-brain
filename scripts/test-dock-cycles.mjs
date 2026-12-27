@@ -19,6 +19,9 @@ const powerCheck = options.includes('--power-check');
 const short = options.includes('--short-survey');
 const cutoff = options.includes('--cutoff');
 const cancel = options.includes('--cancel-recharge');
+const interrupt = options.includes('--interrupt-recharge');
+const flicker = options.includes('--contact-flicker');
+let droppedAt = 0;
 const field = options.includes('--field-tray');
 const sensors = options.filter(o => o.startsWith('--sensor='));
 if(sensors.length>1)throw Error('Only one --sensor per run');
@@ -31,12 +34,14 @@ if(weakIr && !hideTag)throw Error('--weak-ir needs --hide-tag');
 if(marked && !short)throw Error('--require-tag needs --short-survey');
 if(hideTag && (!marked || two || stopExit))throw Error('--hide-tag needs a single marked return');
 if(cutoff && !(short && two))throw Error('--cutoff needs --short-survey --two-cycles');
-if(cancel && !cutoff)throw Error('--cancel-recharge needs --cutoff');
+if((cancel || interrupt) && !cutoff)throw Error('A recharge interruption needs --cutoff');
+if(cancel && interrupt)throw Error('Choose one interruption');
+if(flicker && (!short || two || stopExit || hideTag))throw Error('--contact-flicker needs one short return');
 if(stopExit && (!short || two))throw Error('--stop-on-exit needs a single --short-survey');
 const firstReadyMs = powerCheck ? 13500 : 5000;
 if (!simPath || typeof WebSocket === 'undefined' ||
-    options.some(o => !/^--sensor=(full|half|third|quarter)$/.test(o) && !['--two-cycles', '--trace', '--no-stripe', '--power-check', '--short-survey', '--cutoff', '--cancel-recharge', '--stop-on-exit', '--field-tray', '--require-tag', '--hide-tag', '--weak-ir'].includes(o))) {
-  throw Error('node scripts/test-dock-cycles.mjs BRAIN SIM [--two-cycles] [--no-stripe] [--power-check] [--short-survey] [--cutoff [--cancel-recharge]] [--stop-on-exit] [--field-tray] [--require-tag [--hide-tag [--weak-ir]]] [--sensor=full|half|third|quarter] [--trace]');
+    options.some(o => !/^--sensor=(full|half|third|quarter)$/.test(o) && !['--two-cycles', '--trace', '--no-stripe', '--power-check', '--short-survey', '--cutoff', '--cancel-recharge', '--interrupt-recharge', '--contact-flicker', '--stop-on-exit', '--field-tray', '--require-tag', '--hide-tag', '--weak-ir'].includes(o))) {
+  throw Error('node scripts/test-dock-cycles.mjs BRAIN SIM [--two-cycles] [--no-stripe] [--power-check] [--short-survey] [--cutoff [--cancel-recharge|--interrupt-recharge]] [--contact-flicker] [--stop-on-exit] [--field-tray] [--require-tag [--hide-tag [--weak-ir]]] [--sensor=full|half|third|quarter] [--trace]');
 }
 
 for (const path of [brainPath, simPath]) accessSync(resolve(path), constants.X_OK);
@@ -297,7 +302,16 @@ function sample() {
   t.prox.signal_rate_mcps=face&&!weakIr?5300:360;
   t.timestamp_ms=now;
   t.seq++;
-  send(t);
+  // Perturb exactly one input packet, leaving the physical pose and
+  // subsequent telemetry intact. A 100 ms snapshot can miss this.
+  if(!droppedAt && departures===1 && contact &&
+      ((interrupt && now-onSince>=375000) || (flicker && now-onSince>=2475))) {
+    droppedAt=now;
+    log('One-packet power loss', t.seq);
+    send({...t,on_charger:false,charger_volts:0,battery_flags:0,battery_volts:3.99});
+  } else {
+    send(t);
+  }
   if(now>=nextFrame) {
     nextFrame=now+(contact && now-onSince>10000 ? 1000:200);
     camera.stdin.write(JSON.stringify({x,y,yaw,pitch,omega,light:t.flashlight,sensor,
@@ -404,6 +418,24 @@ async function test() {
       cancelled=true;
       log('Revoked measured recharge on the floating supply');
     }
+    if(interrupt && droppedAt && now-droppedAt>1200) {
+      assert.deepEqual([...phases],['charging','high','settling','observed']);
+      assert.equal(p,null,'One packet without charger power must invalidate recharge history');
+      cancelled=true;
+    }
+    if(flicker && droppedAt) {
+      assert.equal(schedule.completed_runs,0);
+      assert.equal(d.successes,0);
+      if(schedule.consecutive_dock_failures) {
+        assert.ok(['contact_interrupted','lost_contact'].includes(d.last_result),d.last_result);
+        assert.equal(departures,1);
+        assert.equal(d.attempts,1);
+        assert.equal(p,null);
+        log('Passed brief contact loss',d.last_result);
+        return;
+      }
+      if(now-droppedAt>7000)throw Error('Missed contact interruption');
+    }
     if(cancelled && now-launches[0]>1210000) {
       assert.equal(mode,'charging');
       assert.equal(schedule.enabled,true);
@@ -503,7 +535,7 @@ async function test() {
     if(!departures && Date.now()-started>firstReadyMs+9000)throw Error('Did not launch: '+JSON.stringify(status.logs.slice(-4)));
     await pause(mode==='charging' && now-onSince>40000?500:80);
   }
-  assert.ok(!stopExit && !cancel, 'Missed the planned cancellation');
+  assert.ok(!stopExit && !cancel && !interrupt && !flicker, 'Missed the planned cancellation');
   if(two) assert.ok(launches[1]-launches[0]>=1199000);
   if(short)assert.equal(fromCutoff,cutoff,'Check which battery evidence authorized the launch');
   if (cutoff) assert.deepEqual([...phases],['charging','high','settling','observed']);

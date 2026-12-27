@@ -28,6 +28,8 @@ Only for an enabled [short survey](short-survey.md) that has just returned succe
 
 This is a conservative inference from a sequence of sampled readings, with no direct measurement of available energy under load. A brief return with immediate cutoff or a single unchanging high reading may leave the schedule waiting for active charge. To prevent future runs, disable the schedule. Use Stop for motion already underway.
 
+The controller evaluates each received body packet. A single observed loss of power during the five-second contact check invalidates that return even if the next controller tick sees a good voltage. An interruption after arming cancels the recharge observation. The journal records the reason as `recharge_interrupted` when the body reports it. A reconnect starts a new observation of contact and discards charge history. Durations use the monotonic host clock and body timestamp. The schedule still uses local wall time.
+
 ## Inspecting a recharge
 
 While a short survey schedule is watching a successful return, the cockpit shows the observation under the schedule. In `GET /api/status`, `charge_progress` is available only with fresh, connected telemetry and an active observation for the current schedule and control session. The four phases are as follows.
