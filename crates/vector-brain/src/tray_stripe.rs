@@ -23,7 +23,7 @@ pub const PROVISIONAL_STRIPE_WIDTH_MM: f32 = 32.0;
 
 /// Estimated charger-frame lateral offset and plane yaw from the tray center stripe.
 /// Sign conventions match `crate::charger_pose::ChargerPose3D`.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct StripeEstimate {
     /// Provisional lateral offset of the camera from the tray stripe centerline (mm).
     /// Positive = camera is on the right side when facing the charger;

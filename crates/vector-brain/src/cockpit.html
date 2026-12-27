@@ -485,7 +485,9 @@ function drawVisionOverlay() {
   const ctx = c.getContext('2d');
   ctx.clearRect(0, 0, c.width, c.height);
   if (!latestVision) return;
-  if (latestVision.charger_detected) {
+  const fitted = !!latestVision.charger_pose_3d;
+  const marker = latestVision.charger_source === 'apriltag';
+  if (latestVision.charger_detected && fitted && !marker) {
     const cx = (latestVision.charger_cx_norm * 0.5 + 0.5) * c.width;
     const sz = Math.max(26, latestVision.charger_size_norm * c.width);
     ctx.strokeStyle = '#00e5a8';
@@ -493,17 +495,35 @@ function drawVisionOverlay() {
     ctx.strokeRect(cx - sz/2, c.height * 0.55 - sz/2, sz, sz);
     ctx.fillStyle = '#00e5a8';
     ctx.font = 'bold 12px monospace';
-    ctx.fillText('CHARGER', cx - sz/2, c.height * 0.55 - sz/2 - 5);
+    ctx.fillText('DOCK FIT', cx - sz/2, c.height * 0.55 - sz/2 - 5);
   }
   for (const t of (latestVision.detected_tags || [])) {
     const tx = (t.cx_norm * 0.5 + 0.5) * c.width;
     const ty = (t.cy_norm * 0.5 + 0.5) * c.height;
-    ctx.strokeStyle = '#38bdf8';
+    const dock = t.id === 0 && marker && fitted;
+    ctx.strokeStyle = dock ? '#00e5a8' : '#38bdf8';
     ctx.lineWidth = 2;
-    ctx.beginPath(); ctx.arc(tx, ty, 16, 0, Math.PI * 2); ctx.stroke();
-    ctx.fillStyle = '#38bdf8';
+    ctx.beginPath();
+    let top = ty - 16;
+    if (t.quad?.length === 4) {
+      top = c.height;
+      t.quad.forEach(([x, y], i) => {
+        if (i) ctx.lineTo(x * c.width, y * c.height);
+        else ctx.moveTo(x * c.width, y * c.height);
+        top = Math.min(top, y * c.height);
+      });
+      ctx.closePath();
+    } else ctx.arc(tx, ty, 16, 0, Math.PI * 2);
+    ctx.stroke();
+    const label = (dock ? 'DOCK #0' : 'TAG ' + t.id) + ' · ' + Math.round(t.dist_mm) + ' mm';
     ctx.font = 'bold 11px monospace';
-    ctx.fillText(`TAG ${t.id} (${(t.dist_mm/1000).toFixed(2)}m)`, tx - 28, ty - 20);
+    const width = ctx.measureText(label).width;
+    const x = Math.max(4, Math.min(tx - width/2, c.width - width - 4));
+    const y = Math.max(14, top - 5);
+    ctx.fillStyle = 'rgba(0,0,0,.72)';
+    ctx.fillRect(x - 3, y - 11, width + 6, 14);
+    ctx.fillStyle = ctx.strokeStyle;
+    ctx.fillText(label, x, y);
   }
 }
 
@@ -711,7 +731,13 @@ async function pollStatus() {
     }
     latestVision = s.vision;
     const vb = document.getElementById('visBadge');
-    if (s.vision.charger_detected) { vb.textContent = `CHARGER (${s.vision.charger_source})`; vb.className = 'pill ok'; }
+    if (s.vision.charger_detected && s.vision.charger_pose_3d) {
+      vb.textContent = s.vision.charger_source === 'apriltag' ? 'DOCK · ID 0' : 'DOCK FIT · ' + s.vision.charger_source;
+      vb.className = 'pill ok';
+    } else if (s.vision.charger_detected) {
+      vb.textContent = s.vision.charger_source === 'apriltag' ? 'ID 0 · checking pose' : 'Dock candidate';
+      vb.className = 'pill';
+    }
     else if (s.vision.detected_tags.length) { vb.textContent = `TAGS: ${s.vision.detected_tags.map(x=>x.id).join(',')}`; vb.className = 'pill ok'; }
     else if (s.vision.visual_reloc_kf) { vb.textContent = `RELOC KF#${s.vision.visual_reloc_kf} (${Math.round(s.vision.visual_reloc_score*100)}%)`; vb.className = 'pill ok'; }
     else if (s.vision.last_vlm_caption) { vb.textContent = s.vision.last_vlm_caption.slice(0, 28); vb.className = 'pill'; }

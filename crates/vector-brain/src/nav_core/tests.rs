@@ -1511,3 +1511,32 @@ fn a_decoded_id_without_a_close_pose_never_authorizes_a_pivot() {
     }
     panic!("missing pose must time out");
 }
+
+#[test]
+fn a_fitted_tag_locks_the_attempt_and_requires_two_matching_tag_frames() {
+    let mut c = DockingController {
+        active: true,
+        stage: DockStage::Approaching,
+        ..Default::default()
+    };
+    let t = TelemetryFrame::default();
+    let mut m = SpatialMap::default();
+    m.pose.yaw_rad = std::f32::consts::PI;
+    for (seq, src) in [(1, "charger_cnn"), (2, "apriltag"), (3, "native_chevron"),
+                       (4, "charger_cnn"), (5, "apriltag"), (6, "apriltag")] {
+        let ms = seq * 200;
+        let mut v = image(seq, ms, 0.);
+        v.charger_pose_3d.as_mut().unwrap().tz_mm = 200.;
+        v.charger_source = src.into();
+        let a = c.step(ms, &t, &v, true, 0.2, None, &mut m);
+        assert_eq!(c.requires_tag(), seq >= 2);
+        if seq < 6 {
+            assert_eq!(c.stage, DockStage::Approaching, "frame {seq}");
+            assert!(a.motors.is_none_or(|(l, r, ..)| l == 0. && r == 0.));
+        } else {
+            assert_eq!(c.stage, DockStage::Spinning180);
+        }
+    }
+    c.reset();
+    assert!(!c.requires_tag());
+}

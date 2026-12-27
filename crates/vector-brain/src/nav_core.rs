@@ -400,6 +400,7 @@ pub struct DockingController {
     rev_start_enc: Option<[i32; 2]>,
     roll_brake: Option<RollBrake>,
     seating: Option<seat::Seating>,
+    tagged: bool,
     confirmed_tray: bool,
     checked_ramp_at: Option<(u64, [i32; 2])>,
     rev_max_mm: f32,
@@ -455,6 +456,7 @@ impl Default for DockingController {
             rev_start_enc: None,
             roll_brake: None,
             seating: None,
+            tagged: false,
             confirmed_tray: false,
             checked_ramp_at: None,
             rev_max_mm: 270.0,
@@ -490,6 +492,12 @@ impl Default for DockingController {
 }
 
 impl DockingController {
+    /// A fitted ID 0 identifies this dock for the rest of this return,
+    /// including retries facing away from the charger.
+    pub fn requires_tag(&self) -> bool {
+        self.tagged
+    }
+
     /// Signed yaw error from the commanded outward heading while reversing.
     /// A residual spin error is already present before either tread moves.
     pub fn reverse_heading_error(&self, yaw_rad: f32) -> f32 {
@@ -559,7 +567,8 @@ impl DockingController {
         let inconsistent = wrong_way
             || range.is_some_and(|d| d < 190 && vis.charger_dist_mm > 330.)
             || (self.retries > 0 && vis.charger_dist_mm > 425.);
-        let charger_seen = if vis.charger_detected && !inconsistent && vision_fresh && vis.frame_seq != 0
+        let source_ok = !self.tagged || vis.charger_source == "apriltag";
+        let charger_seen = if source_ok && vis.charger_detected && !inconsistent && vision_fresh && vis.frame_seq != 0
             && vis.frame_ms <= now_ms && now_ms - vis.frame_ms <= 700 {
             if vis.charger_source == "apriltag" {
                 true
@@ -615,6 +624,14 @@ impl DockingController {
             1.0
         };
 
+        if !self.tagged && charger_seen && vis.charger_source == "apriltag"
+            && vis.charger_pose_3d.is_some()
+            && matches!(self.stage, DockStage::Searching | DockStage::Approaching) {
+            self.tagged = true;
+            // A classifier crop must not serve as the first of two tag views.
+            self.standoff = StandoffViews::default();
+            self.evidence = PoseEvidence::default();
+        }
         let agreed_pose = self.evidence.update(now_ms, vis, charger_seen);
         let stripe = tray_pose(vis);
         let fresh_pose_3d = stripe.or(vis.charger_pose_3d).filter(|_| {
@@ -742,7 +759,7 @@ impl DockingController {
                         && telem.cliff_mask == 0 && telem.cliff_gray_mask == 0
                         && telem.safety_trip == SafetyTrip::None
                         && range.is_none_or(|d| d > 130) && !vis.visual_slip;
-                    if vis.charger_glimpse && !vis.charger_detected && vision_fresh {
+                    if source_ok && vis.charger_glimpse && !vis.charger_detected && vision_fresh {
                         act.motors = Some((0.0, 0.0, 0.0, head_level_cmd, 220));
                     } else if facing_out {
                         let speed = self.search_dir * 0.46;
@@ -807,7 +824,7 @@ impl DockingController {
                     // Hold DEAD STILL while crisp frames flush the 300ms camera pipeline; if the
                     // charger was near the edge (`|last_seen_cx| > 0.42`) and still missing after
                     // 1000ms, fire one gentle nudge toward `last_seen_cx` to pull it back in view!
-                    if vision_fresh && !vis.charger_glimpse && !self.loss_nudged
+                    if vision_fresh && (!source_ok || !vis.charger_glimpse) && !self.loss_nudged
                         && self.last_seen_cx.abs() > 0.42
                         && (1000..1500).contains(&lost_ms)
                     {

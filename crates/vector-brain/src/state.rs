@@ -165,12 +165,12 @@ pub struct LogEntry {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct VisionOverlay {
-    // Internal evidence only. Keep the public cockpit schema unchanged.
-    #[serde(skip)]
+    // Correlate the overlay with the camera frame, including reused frames.
+    #[serde(default)]
     pub frame_seq: u64,
-    #[serde(skip)]
+    #[serde(default)]
     pub tray: Option<crate::tray_stripe::StripeEstimate>,
-    #[serde(skip)]
+    #[serde(default)]
     pub frame_ms: u64,
     pub charger_detected: bool,
     pub charger_cx_norm: f32,
@@ -197,6 +197,11 @@ pub struct VisionOverlay {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DetectedTagUi {
     pub id: u16,
+    #[serde(default)]
+    pub bit_errors: u32,
+    /// Image fractions, TL, TR, BR, BL, independent of the cockpit size.
+    #[serde(default)]
+    pub quad: Option<[(f32, f32); 4]>,
     pub cx_norm: f32,
     pub cy_norm: f32,
     pub dist_mm: f32,

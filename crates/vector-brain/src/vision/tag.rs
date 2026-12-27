@@ -1,7 +1,7 @@
 //! Refine the outside of a dark square surrounded by the marker's own
 //! white margin. The 36 data cells occupy the inner 6×6 of the black 8×8.
 //! All coordinates refer to pixel centres in the original input.
-use super::{pack_6x6_rotated, LEGACY_CODES, TAG36H11_CODES};
+use super::{pack_6x6_rotated, TAG36H11_CODES};
 
 type P = (f32, f32);
 type Quad = [P; 4];
@@ -202,10 +202,6 @@ pub(super) fn decode(gray: &[u8], w: usize, h: usize, q: Quad) -> Option<(u16, Q
             if errors <= 2 {
                 return Some((id as u16, q, errors));
             }
-        }
-        // Preserve exact reads of previously printed local sheets only.
-        if let Some(id) = LEGACY_CODES.iter().position(|&c| c == code) {
-            return Some((id as u16, q, 0));
         }
     }
     None

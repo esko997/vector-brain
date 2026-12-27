@@ -260,11 +260,13 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                         telem.cam_luma < 8.0
                             && !(telem.flashlight == FlashlightMode::FullWhite && telem.cam_luma >= 1.5)
                     };
-                    let confirmed_charger = if !vres.charger_detected || dark_noisy {
+                    let eligible = vres.charger_detected && !dark_noisy
+                        && (!docking.requires_tag() || vres.charger_source == "apriltag");
+                    let confirmed_charger = if !eligible {
                         charger_confirm = None;
                         false
                     } else if vres.charger_source == "apriltag" {
-                        charger_confirm = Some((vres.charger_cx_norm, 2));
+                        charger_confirm = None;
                         true
                     } else {
                         let streak = match charger_confirm {
@@ -303,7 +305,7 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                     vis.frame_seq = last_jpeg_seq;
                     vis.frame_ms = ts.saturating_sub(frame_at.elapsed().as_millis() as u64);
                     vis.charger_detected = confirmed_charger;
-                    vis.charger_glimpse = vres.charger_detected && !dark_noisy;
+                    vis.charger_glimpse = eligible;
                     vis.charger_cx_norm = if confirmed_charger { vres.charger_cx_norm } else { 0.0 };
                     vis.charger_size_norm = if confirmed_charger { vres.charger_size_norm } else { 0.0 };
                     vis.charger_dist_mm = if confirmed_charger { vres.charger_dist_mm } else { 0.0 };
@@ -372,7 +374,11 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
         if !vision_fresh && !vision_stale_marked {
             vision_stale_marked = true;
             let mut vis = state.vision.write().await;
+            charger_confirm = None;
             vis.charger_detected = false;
+            vis.charger_glimpse = false;
+            vis.tray = None;
+            vis.detected_tags.clear();
             vis.charger_pose_3d = None;
             vis.charger_source = "none".to_string();
         }

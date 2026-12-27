@@ -16,25 +16,6 @@ pub const TAG36H11_CODES: [u64; 16] = [
     0x43a25329a, 0x474b4385f, 0x4e9d243e9, 0x5246149ae,
 ];
 
-const LEGACY_CODES: [u64; 16] = [
-    0x0000_000d_7e00_984b, // 0
-    0x0000_000d_da66_4ca7, // 1
-    0x0000_000d_c4a1_c821, // 2
-    0x0000_000e_17b4_70e9, // 3
-    0x0000_000e_f91d_01b1, // 4
-    0x0000_000f_429c_dd73, // 5
-    0x0000_0000_5da2_9225, // 6
-    0x0000_0001_106c_ba43, // 7
-    0x0000_0002_23be_d79d, // 8
-    0x0000_0002_1f51_213c, // 9
-    0x0000_0003_3eb1_9ca6, // 10
-    0x0000_0003_f76e_b0f8, // 11
-    0x0000_0004_69a9_7414, // 12
-    0x0000_0004_5dcf_e0b0, // 13
-    0x0000_0004_a646_5f72, // 14
-    0x0000_0005_1801_db96, // 15
-];
-
 /// Approximate horizontal & vertical FOV of Vector 2.0 2MP camera.
 pub const CAM_HFOV_RAD: f32 = 1.95; // ~112 deg
 pub const CAM_VFOV_RAD: f32 = 1.46; // ~84 deg
@@ -409,6 +390,7 @@ pub struct DetectedTag {
     pub id: u16,
     pub corners_px: [(f32, f32); 4],
     pub bit_errors: u32,
+    pub quad: [(f32, f32); 4],
     pub cx_norm: f32,
     pub cy_norm: f32,
     pub width_norm: f32,
@@ -420,6 +402,8 @@ impl DetectedTag {
     pub fn to_ui(&self) -> DetectedTagUi {
         DetectedTagUi {
             id: self.id,
+            bit_errors: self.bit_errors,
+            quad: Some(self.quad),
             cx_norm: self.cx_norm,
             cy_norm: self.cy_norm,
             dist_mm: self.dist_mm,
@@ -1085,6 +1069,7 @@ fn detect_apriltags(gray: &[u8], w: usize, h: usize) -> Vec<DetectedTag> {
                 found.push(DetectedTag {
                     id: tag_id,
                     corners_px: q,
+                    quad: q.map(|(u, v)| (u / w as f32, v / h as f32)),
                     bit_errors: errors,
                     cx_norm,
                     cy_norm,
@@ -1770,9 +1755,8 @@ p {{ font-size: 12px; color: #444; margin: 0 0 12px; }}
 mod tests {
     use super::*;
 
-    fn synthesize_tag_gray(w: usize, h: usize, tag_id: usize, x0: usize, y0: usize, cell: usize, rot: usize) -> Vec<u8> {
+    fn synthesize_tag_gray(w: usize, h: usize, code: u64, x0: usize, y0: usize, cell: usize, rot: usize) -> Vec<u8> {
         let mut gray = vec![220u8; w * h];
-        let code = TAG36H11_CODES[tag_id];
         let mut bits = [false; 36];
         for i in 0..36 {
             bits[i] = ((code >> (35 - i)) & 1) == 1;
@@ -1807,11 +1791,25 @@ mod tests {
     fn detects_tag36h11_across_ids_and_all_four_rotations() {
         for tag_id in 0..16 {
             for rot in 0..4 {
-                let gray = synthesize_tag_gray(320, 240, tag_id, 110, 70, 8, rot);
+                let gray = synthesize_tag_gray(320, 240, TAG36H11_CODES[tag_id], 110, 70, 8, rot);
                 let tags = detect_apriltags(&gray, 320, 240);
                 assert!(tags.iter().any(|t| t.id == tag_id as u16));
             }
         }
+    }
+
+    #[test]
+    fn wrong_code_layout_and_three_corrupted_cells_are_not_a_dock_id() {
+        for word in [0xd7e00984b, TAG36H11_CODES[0] ^ 7] {
+            let gray = synthesize_tag_gray(320, 240, word, 104, 80, 5, 0);
+            assert!(detect_apriltags(&gray, 320, 240).is_empty());
+        }
+        let gray = synthesize_tag_gray(320, 240, TAG36H11_CODES[0] ^ 3, 104, 80, 5, 3);
+        let tags = detect_apriltags(&gray, 320, 240);
+        assert_eq!(tags.len(), 1);
+        let ui = tags[0].to_ui();
+        assert_eq!((ui.id, ui.bit_errors), (0, 2));
+        assert!(ui.quad.unwrap().iter().all(|&(x,y)| (0.3..0.5).contains(&x) && (0.3..0.55).contains(&y)));
     }
 
     #[test]
