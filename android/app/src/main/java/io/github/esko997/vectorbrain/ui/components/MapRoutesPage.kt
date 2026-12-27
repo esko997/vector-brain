@@ -1955,40 +1955,34 @@ private fun ActivityDiagnosticsCard(
                 ) {
                     Column(
                         modifier = Modifier.padding(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(5.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                text = "WEB MOTION RECORDING",
-                                color = CockpitColors.Muted,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                letterSpacing = 0.7.sp,
-                            )
-                            CockpitActionButton(
-                                text = "Open motion history",
-                                onClick = {
-                                    openBrowserError = null
-                                    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(webMapUrl)).apply {
-                                        addCategory(Intent.CATEGORY_BROWSABLE)
-                                    }
-                                    val launched = runCatching {
-                                        context.startActivity(intent)
-                                    }.isSuccess
-                                    if (!launched) {
-                                        openBrowserError = "No browser available to open $webMapUrl"
-                                    }
-                                },
-                            )
-                        }
                         Text(
-                            text = "Opens /map in your browser. Choose Activity → Recent motion to export dock traces.",
+                            text = "WEB MOTION RECORDING",
+                            color = CockpitColors.Muted,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            letterSpacing = 0.7.sp,
+                        )
+                        Text(
+                            text = "Opens /map#motion in your browser. On older servers, choose Activity → Recent motion.",
                             color = CockpitColors.Muted,
                             fontSize = 11.sp,
+                        )
+                        CockpitActionButton(
+                            text = "Open motion history",
+                            onClick = {
+                                openBrowserError = null
+                                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(webMapUrl)).apply {
+                                    addCategory(Intent.CATEGORY_BROWSABLE)
+                                }
+                                val launched = runCatching {
+                                    context.startActivity(intent)
+                                }.isSuccess
+                                if (!launched) {
+                                    openBrowserError = "No browser available to open motion history."
+                                }
+                            },
                         )
                         openBrowserError?.let { err ->
                             Text(

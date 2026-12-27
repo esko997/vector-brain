@@ -49,20 +49,20 @@ class DriveMathTest {
 
     @Test
     fun buildWebMapUrlPreservesBasePathAndRejectsUnsafeInputs() {
-        assertEquals("http://192.168.1.50:8765/map", DriveMath.buildWebMapUrl("http://192.168.1.50:8765"))
-        assertEquals("http://192.168.1.50:8765/map", DriveMath.buildWebMapUrl("http://192.168.1.50:8765/"))
-        assertEquals("https://vector.example.com/map", DriveMath.buildWebMapUrl("HTTPS://vector.example.com"))
-        assertEquals("https://vector.example.com/brain/map", DriveMath.buildWebMapUrl("https://vector.example.com/brain"))
-        assertEquals("https://vector.example.com/brain/map", DriveMath.buildWebMapUrl("https://vector.example.com/brain/"))
-        assertEquals("https://vector.example.com/brain/map", DriveMath.buildWebMapUrl("https://vector.example.com/brain/map"))
-        assertEquals("http://[::1]:8765/sub/map", DriveMath.buildWebMapUrl("http://[::1]:8765/sub/"))
+        assertEquals("http://192.168.1.50:8765/map#motion", DriveMath.buildWebMapUrl("http://192.168.1.50:8765"))
+        assertEquals("http://192.168.1.50:8765/map#motion", DriveMath.buildWebMapUrl("http://192.168.1.50:8765/"))
+        assertEquals("https://vector.example.com/map#motion", DriveMath.buildWebMapUrl("HTTPS://vector.example.com"))
+        assertEquals("https://vector.example.com/brain/map#motion", DriveMath.buildWebMapUrl("https://vector.example.com/brain"))
+        assertEquals("https://vector.example.com/brain/map#motion", DriveMath.buildWebMapUrl("https://vector.example.com/brain/"))
+        assertEquals("https://vector.example.com/brain/map#motion", DriveMath.buildWebMapUrl("https://vector.example.com/brain/map"))
+        assertEquals("http://[::1]:8765/sub/map#motion", DriveMath.buildWebMapUrl("http://[::1]:8765/sub/"))
 
         // Reject credentials in URL
         assertNull(DriveMath.buildWebMapUrl("http://user:pass@192.168.1.50:8765"))
         assertNull(DriveMath.buildWebMapUrl("https://token@vector.example.com/brain"))
         assertNull(DriveMath.buildWebMapUrl("http://@vector.example.com"))
 
-        // Reject missing/non-http(s) schemes, blank hosts, queries, fragments, and traversal
+        // Reject missing/non-http(s) schemes, blank hosts, queries, input fragments, and traversal
         assertNull(DriveMath.buildWebMapUrl(""))
         assertNull(DriveMath.buildWebMapUrl("   "))
         assertNull(DriveMath.buildWebMapUrl("192.168.1.50:8765"))
@@ -75,6 +75,7 @@ class DriveMathTest {
         assertNull(DriveMath.buildWebMapUrl("http://vector.example.com/%2e%2e/admin"))
         assertNull(DriveMath.buildWebMapUrl("http://vector.example.com:8765?debug=1"))
         assertNull(DriveMath.buildWebMapUrl("http://vector.example.com:8765#top"))
+        assertNull(DriveMath.buildWebMapUrl("http://vector.example.com/map#motion"))
         assertNull(DriveMath.buildWebMapUrl("http://vector.example.com:99999"))
     }
 }

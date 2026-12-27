@@ -101,8 +101,8 @@ object DriveMath {
 
     /**
      * Validates a configured `http://` or `https://` server URL and returns the browser URL
-     * for its `/map` page, preserving any clean base path while rejecting credentials,
-     * non-HTTP(S) schemes, queries, fragments, and path traversal.
+     * for its `/map#motion` deep link, preserving any clean base path while rejecting credentials,
+     * non-HTTP(S) schemes, queries, input fragments, and path traversal.
      */
     fun buildWebMapUrl(rawServerUrl: String): String? {
         val trimmed = rawServerUrl.trim()
@@ -130,6 +130,6 @@ object DriveMath {
             "$cleanBasePath/map"
         }
         val portSuffix = if (uri.port != -1) ":${uri.port}" else ""
-        return "$scheme://$host$portSuffix$finalPath"
+        return "$scheme://$host$portSuffix$finalPath#motion"
     }
 }
