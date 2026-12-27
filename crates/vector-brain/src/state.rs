@@ -334,6 +334,7 @@ pub struct BrainState {
     // already be a newer generation than the packet used for a decision.
     telemetry_link: AtomicU64,
     pub latest_jpeg: RwLock<(u64, Vec<u8>, Instant)>,
+    pub(crate) capture_history: RwLock<crate::vision::CaptureHistory>,
     pub mode: RwLock<AutonomyMode>,
     pub flashlight_policy: RwLock<FlashlightPolicy>,
     pub schedule: RwLock<MappingSchedule>,
@@ -398,6 +399,7 @@ impl BrainState {
             telemetry: RwLock::new(TelemetryFrame::default()),
             telemetry_link: AtomicU64::new(0),
             latest_jpeg: RwLock::new((0, Vec::new(), Instant::now())),
+            capture_history: RwLock::default(),
             mode: RwLock::new(AutonomyMode::Idle),
             flashlight_policy: RwLock::new(FlashlightPolicy::Auto),
             schedule: RwLock::new(schedule),

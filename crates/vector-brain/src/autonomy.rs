@@ -330,7 +330,8 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                 last_jpeg_seq = jpg_seq;
                 // Compare timestamps only within one clock domain. Legacy bodies
                 // have no APP15 segment, so receive time is the best lower bound.
-                let age = vector_proto::camera_stamp::CameraStamp::from_jpeg(&jpg_bytes)
+                let stamp = vector_proto::camera_stamp::CameraStamp::from_jpeg(&jpg_bytes);
+                let age = stamp
                     .map(|s| Duration::from_millis(telem.timestamp_ms.saturating_sub(s.acquired_ms)))
                     .unwrap_or_default().max(received_at.elapsed());
                 let captured = Instant::now() - age.min(Duration::from_secs(60));
@@ -358,8 +359,15 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                 let charger_tpls = state.map.read().await.charger_keyframes.clone();
                 let stacker = Arc::clone(&frame_stacker);
                 let dim_retry = docking.dim_retry(now_ms());
+                let exposure = if stationary && dim_retry == vision::DimRetry::FindPrint {
+                    let history = state.capture_history.read().await;
+                    stamp.map(|s| (history.clone(), s.acquired_ms))
+                } else { None };
                 let handle = tokio::task::spawn_blocking(move || {
                     let mut guard = stacker.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some((history, ms)) = exposure {
+                        guard.check_native_pair(&history, ms);
+                    }
                     vision::analyze_docking_jpeg(
                         &jpg_bytes,
                         head_pitch_rad,

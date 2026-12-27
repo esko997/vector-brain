@@ -1778,6 +1778,9 @@ pub fn run_trial(world: &World, cfg: &SimConfig, wheels: WheelModel) -> TrialRes
             head_enc_pos,
         ];
         let stream = hw.and_then(|h| h.camera_stream);
+        if stream.is_some_and(|s| s.stack) {
+            burst.capture.record(now_ms, enc_pos, map.pose.yaw_rad, last_yaw_dps, flashlight, !on_charger);
+        }
         let cam_pitch = head_pitch - stream.map_or(0.20, |s| s.drop_rad);
         let mut cam_luma = world.ambient_luma;
         let should_capture = if let Some(h) = hw {
@@ -1863,6 +1866,7 @@ pub fn run_trial(world: &World, cfg: &SimConfig, wheels: WheelModel) -> TrialRes
                 let quiet = !wheels_moving_this_tick && last_yaw_dps.abs() < 4.5;
                 let stationary = if camera.stack {
                     crate::stream::stamp(&mut jpeg, vis.frame_seq, vis.frame_ms);
+                    burst.stack.check_native_pair(&burst.capture, vis.frame_ms);
                     burst.still(enc_pos, flashlight, quiet && prev_enc_pos == Some(enc_pos),
                         now_ms.saturating_sub(vis.frame_ms))
                 } else {

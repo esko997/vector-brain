@@ -542,6 +542,7 @@ async fn handle_body_socket(socket: WebSocket, state: Arc<BrainState>) {
         state.robot.write().await.connected = true;
     }
     state.schedule.write().await.clear_station();
+    state.capture_history.write().await.clear();
     state.reset_route_link().await;
     state.map.write().await.reset_odometry_baseline();
     state.log("body", "Vector body WebSocket connected!").await;
@@ -661,6 +662,7 @@ async fn handle_body_socket(socket: WebSocket, state: Arc<BrainState>) {
     };
     if was_current {
         state.schedule.write().await.clear_station();
+        state.capture_history.write().await.clear();
         state.reset_route_link().await;
         state.log("body", "Vector body disconnected").await;
     } else {
@@ -729,6 +731,11 @@ async fn handle_body_event(state: &Arc<BrainState>, generation: u64, ev: BodyEve
                 map.integrate_telemetry(&t, anchored);
                 (map.epoch, map.pose, before_snap)
             };
+            let speed = t.imu.gyro_dps.iter().map(|v| v*v).sum::<f32>().sqrt();
+            state.capture_history.write().await.record(
+                t.timestamp_ms, std::array::from_fn(|i|t.encoders[i].pos), pose.yaw_rad,
+                speed, t.flashlight, !t.on_charger && t.safety_trip == vector_proto::SafetyTrip::None,
+            );
             state.journal.observe(epoch, pose, &t, before_snap).await;
             let unsafe_packet = t.safety_trip != vector_proto::SafetyTrip::None || t.button_pressed
                 || t.cliff_mask != 0 || t.cliff_gray_mask != 0 || crate::power::motion_inhibited(&t)

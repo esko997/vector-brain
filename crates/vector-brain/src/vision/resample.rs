@@ -350,6 +350,41 @@ impl PrintFrame {
         Self { raw, pitch, stamp }
     }
 
+    pub(super) fn acquired_ms(&self) -> u64 {
+        self.stamp.acquired_ms
+    }
+
+    // An external light change, moving foreground or long exposure
+    // can escape the encoder and lamp checks. Compare 40 x 30 block
+    // means to avoid treating individual noisy photosites as motion.
+    fn consistent(&self, earlier: &Self) -> bool {
+        let mut blocks = [0i32; 1200];
+        let mut a = 0u32;
+        let mut b = 0u32;
+        for (y, (row, old)) in self
+            .raw
+            .as_raw()
+            .chunks_exact(400)
+            .zip(earlier.raw.as_raw().chunks_exact(400))
+            .enumerate()
+        {
+            for (x, (&p, &q)) in row.iter().zip(old).enumerate() {
+                blocks[(y / 10) * 40 + x / 10] += i32::from(p) - i32::from(q);
+                a += u32::from(p);
+                b += u32::from(q);
+            }
+        }
+        if a.abs_diff(b) > 300_000u32.max(a.max(b) / 10) {
+            return false;
+        }
+        let offset = (a as f32 - b as f32) / 1200.;
+        blocks
+            .iter()
+            .map(|&v| (v as f32 - offset).abs())
+            .sum::<f32>()
+            <= 300_000.
+    }
+
     pub(super) fn combine(&self, earlier: Self) -> Option<DetectedTag> {
         let dt = self
             .stamp
@@ -365,6 +400,9 @@ impl PrintFrame {
         {
             return None;
         }
+        if !self.consistent(&earlier) {
+            return None;
+        }
         let mut pair = self.raw.clone();
         for (a, &b) in pair.as_mut().iter_mut().zip(earlier.raw.as_raw()) {
             *a = (*a as u16 + b as u16).div_ceil(2) as u8;
@@ -377,5 +415,32 @@ impl PrintFrame {
         tag::paper_gain(&earlier.raw, 400, 300, q)?;
         t.exposures = 2;
         Some(t)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vector_proto::camera_stamp::CameraStamp;
+
+    #[test]
+    fn texture_check_rejects_lighting_and_foreground_steps() {
+        let make = |left, right| {
+            PrintFrame::new(
+                image::GrayImage::from_fn(400, 300, |x, _| {
+                    image::Luma([if x < 200 { left } else { right }])
+                }),
+                0.,
+                CameraStamp {
+                    frame_id: 1,
+                    sensor_timestamp: 1,
+                    acquired_ms: 600,
+                },
+            )
+        };
+        let a = make(17, 23);
+        assert!(a.consistent(&make(18, 25)));
+        assert!(!a.consistent(&make(21, 27)));
+        assert!(!a.consistent(&make(23, 17)));
     }
 }

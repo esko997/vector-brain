@@ -2025,6 +2025,8 @@ fn a_second_look_at_a_distant_print_is_excluded_from_close_maneuvers() {
     c.tagged = true;
     c.last_seen_dist = 410.;
     c.observe_after_ms = 1300;
+    assert_eq!(c.dim_retry(1350), DimRetry::None);
+    c.approach_lost_since_ms = Some(1100);
     assert_eq!(c.dim_retry(1200), DimRetry::None);
     assert_eq!(c.dim_retry(1350), DimRetry::FindPrint);
     c.last_seen_dist = 270.;

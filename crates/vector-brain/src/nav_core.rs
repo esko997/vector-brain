@@ -636,7 +636,8 @@ impl DockingController {
         // Permit the same read after braking at long range. Keep it out
         // of every close-range, clearance and recovery decision.
         let far = self.stage == DockStage::Approaching
-            && self.tagged && self.last_seen_dist >= 290.
+            && self.tagged && self.approach_lost_since_ms.is_some()
+            && self.last_seen_dist >= 290.
             && self.waiting_for_plate.is_none() && self.rejected_since.is_none()
             && self.clearance_start.is_none() && self.retries == 0
             && now_ms >= self.observe_after_ms;

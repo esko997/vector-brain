@@ -154,6 +154,7 @@ pub fn varied(batch: u32) -> Vec<(World, SimConfig)> {
 #[derive(Default)]
 pub(crate) struct Burst {
     pub stack: vector_brain::vision::FrameStacker,
+    pub capture: vector_brain::vision::CaptureHistory,
     previous: Option<([i32; 4], vector_proto::FlashlightMode)>,
 }
 

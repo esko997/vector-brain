@@ -3,6 +3,8 @@ use image::DynamicImage;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
+mod capture;
+pub use capture::CaptureHistory;
 mod contrast;
 mod resample;
 mod tag;
@@ -434,6 +436,14 @@ pub struct FrameStacker {
 }
 
 impl FrameStacker {
+    /// Check the interval when the pixels were exposed. An offline
+    /// stationary replay supplies this guarantee by construction.
+    pub fn check_native_pair(&mut self, history: &CaptureHistory, acquired_ms: u64) {
+        if self.print_frame.as_ref().is_some_and(|prev| !history.permits(prev.acquired_ms(), acquired_ms)) {
+            self.print_frame = None;
+        }
+    }
+
     pub fn push_and_stack(
         &mut self,
         rgb: Vec<u8>,
