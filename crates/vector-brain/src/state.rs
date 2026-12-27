@@ -199,6 +199,9 @@ pub struct DetectedTagUi {
     pub id: u16,
     #[serde(default)]
     pub bit_errors: u32,
+    /// ID 0 and the factory plate were independently localized together.
+    #[serde(default)]
+    pub paired: bool,
     /// Image fractions, TL, TR, BR, BL, independent of the cockpit size.
     #[serde(default)]
     pub quad: Option<[(f32, f32); 4]>,

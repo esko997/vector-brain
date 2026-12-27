@@ -390,6 +390,7 @@ pub struct DetectedTag {
     pub id: u16,
     pub corners_px: [(f32, f32); 4],
     pub bit_errors: u32,
+    pub paired: bool,
     pub quad: [(f32, f32); 4],
     pub cx_norm: f32,
     pub cy_norm: f32,
@@ -403,6 +404,7 @@ impl DetectedTag {
         DetectedTagUi {
             id: self.id,
             bit_errors: self.bit_errors,
+            paired: self.paired,
             quad: Some(self.quad),
             cx_norm: self.cx_norm,
             cy_norm: self.cy_norm,
@@ -595,30 +597,29 @@ pub fn analyze_rgb_gray(
         crate::tray_stripe::estimate(gray, w, h, p.corners_px)
     };
 
-    // The square sits directly above the factory symbol, centred on the
-    // same vertical plane. Fit its metric pose using the actual head pitch.
-    // Never interpret a tag edge or its white margin as the charger stripe.
+    // The backplate locates the rails. A valid ID still identifies the
+    // charger if the elevated paper tag is slightly tilted or recessed.
     if let Some(t0) = tags.iter_mut().find(|t| t.id == 0) {
-        let pose = crate::charger_pose::solve_upright_square_pose(
+        let paper = crate::charger_pose::solve_upright_square_pose(
             t0.corners_px, w, h, head_pitch_rad, TAG_PHYSICAL_MM,
         ).filter(|p| p.reproj_err_px <= 1.60 && p.normal_yaw_rad.abs() < 0.93);
-        if let Some(p) = pose {
+        if let Some(p) = paper {
             t0.dist_mm = p.dist_mm;
             t0.bearing_rad = -p.tx_mm.atan2(p.tz_mm);
         }
-        // Use the factory symbol for the stripe footprint only when the
-        // independently fitted backplate is consistent with the tag.
-        let tray = pose.and_then(|p| {
-            let house = crate::charger_outline::localize(gray, w, h, head_pitch_rad)?;
-            let below = house.corners_px[0].1 > p.corners_px[3].1 - 3.;
-            (below && (house.tx_mm - p.tx_mm).abs() < 22.
-                && (house.tz_mm - p.tz_mm).abs() < 45.).then_some(house).and_then(tray_at)
+        let house = crate::charger_outline::localize(gray, w, h, head_pitch_rad)
+            .filter(|&p| tag::paired_house(t0.corners_px, t0.dist_mm, p));
+        t0.paired = house.is_some();
+        let pose = house.or(paper);
+        let tray = house.and_then(tray_at);
+        let cx = house.map_or(t0.cx_norm, |p| {
+            p.corners_px.iter().map(|q| q.0).sum::<f32>() * 0.5 / w as f32 - 1.
         });
         return VisionResult {
             charger_detected: true,
-            charger_cx_norm: t0.cx_norm,
+            charger_cx_norm: cx,
             charger_size_norm: t0.width_norm,
-            charger_dist_mm: t0.dist_mm,
+            charger_dist_mm: pose.map_or(t0.dist_mm, |p| p.dist_mm),
             charger_source: "apriltag",
             charger_pose_3d: pose,
             tray,
@@ -1071,6 +1072,7 @@ fn detect_apriltags(gray: &[u8], w: usize, h: usize) -> Vec<DetectedTag> {
                     corners_px: q,
                     quad: q.map(|(u, v)| (u / w as f32, v / h as f32)),
                     bit_errors: errors,
+                    paired: false,
                     cx_norm,
                     cy_norm,
                     width_norm: width_px / w as f32,

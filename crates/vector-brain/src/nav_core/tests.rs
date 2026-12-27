@@ -1501,6 +1501,9 @@ fn a_decoded_id_without_a_close_pose_never_authorizes_a_pivot() {
     m.pose.yaw_rad = std::f32::consts::PI;
     let mut v = image(1, 100, 0.);
     v.charger_source = "apriltag".into();
+    // A previous code path could turn into an alignment maneuver
+    // before checking the ID-only sighting.
+    m.pose.yaw_rad -= 0.29;
     v.charger_pose_3d = None;
     for ms in (100..=1500).step_by(100) {
         v.frame_ms = ms;

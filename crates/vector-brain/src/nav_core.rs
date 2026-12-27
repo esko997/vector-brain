@@ -494,7 +494,7 @@ impl Default for DockingController {
 }
 
 impl DockingController {
-    /// A fitted ID 0 identifies this dock for the rest of this return,
+    /// A decoded ID 0 identifies this dock for the rest of this return,
     /// including retries facing away from the charger.
     pub fn requires_tag(&self) -> bool {
         self.tagged
@@ -627,7 +627,6 @@ impl DockingController {
         };
 
         if !self.tagged && charger_seen && vis.charger_source == "apriltag"
-            && vis.charger_pose_3d.is_some()
             && matches!(self.stage, DockStage::Searching | DockStage::Approaching) {
             self.tagged = true;
             // A classifier crop must not serve as the first of two tag views.
@@ -889,6 +888,22 @@ impl DockingController {
                 self.last_seen_cx = cx;
                 self.last_seen_dist = est_dist;
 
+                // An ID is useful for search even if a partly visible or
+                // distorted square cannot provide a safe reverse pose.
+                let is_tag = vis.charger_source == "apriltag";
+                if is_tag && fresh_pose_3d.is_none() && (est_dist < 255.
+                    || range.is_some_and(|mm| mm < 185)) {
+                    self.standoff = StandoffViews::default();
+                    act.stop_motors = true;
+                    act.dock_stage = Some("checking_axis");
+                    let start = *self.rejected_since.get_or_insert(now_ms);
+                    if now_ms.saturating_sub(start) > 1200 {
+                        self.reset();
+                        return failed_stop("tag_pose_missing");
+                    }
+                    return act;
+                }
+
                 if est_dist < 145. && cx.abs() < 0.36 && self.clearance_count < 2
                     && range.is_some_and(|d| (65..165).contains(&d))
                     && fresh_pose_3d.is_some_and(|p| p.dist_mm < 165. && p.tz_mm > 60.) {
@@ -1047,21 +1062,6 @@ impl DockingController {
                 }
 
                 let is_cnn = vis.charger_source == "charger_cnn";
-                // An ID is useful for search even if a partly visible or
-                // distorted square cannot provide a safe reverse pose.
-                let is_tag = vis.charger_source == "apriltag";
-                if is_tag && fresh_pose_3d.is_none() && (est_dist < 255.
-                    || range.is_some_and(|mm| mm < 185)) {
-                    self.standoff = StandoffViews::default();
-                    act.stop_motors = true;
-                    act.dock_stage = Some("checking_axis");
-                    let start = *self.rejected_since.get_or_insert(now_ms);
-                    if now_ms.saturating_sub(start) > 1200 {
-                        self.reset();
-                        return failed_stop("tag_pose_missing");
-                    }
-                    return act;
-                }
                 let prox_close = telem.prox.filtered_range_mm().map_or(false, |d| d < 185)
                     && fresh_pose_3d.map_or(!is_cnn || vis.charger_dist_mm < 210.0, |p| p.forward_mm < 240.0);
                 let vision_close = if let Some(p3) = fresh_pose_3d {
@@ -1100,7 +1100,13 @@ impl DockingController {
                 self.rejected_since = None;
                 if spin_candidate {
                     let sight = if let Some(p) = fresh_pose_3d {
-                        let motion = if stripe.is_some() { Maneuver::StripeTurn } else { Maneuver::PlaqueTurn };
+                        let motion = if stripe.is_some() {
+                            Maneuver::StripeTurn
+                        } else if is_tag && vis.detected_tags.iter().any(|t| t.id == 0 && t.paired) {
+                            Maneuver::PairedTurn
+                        } else {
+                            Maneuver::PlaqueTurn
+                        };
                         let Some(pair) = self.standoff.accept(vis, p, motion) else {
                             act.stop_motors = true;
                             act.dock_stage = Some("confirming_standoff");

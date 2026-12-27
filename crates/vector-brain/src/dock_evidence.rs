@@ -182,6 +182,7 @@ pub(crate) enum Maneuver {
     Recenter,
     StripeTurn,
     PlaqueTurn,
+    PairedTurn,
 }
 
 /// A second view must be distinct, later, and geometrically consistent with

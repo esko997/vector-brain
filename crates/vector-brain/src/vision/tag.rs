@@ -206,3 +206,62 @@ pub(super) fn decode(gray: &[u8], w: usize, h: usize, q: Quad) -> Option<(u16, Q
     }
     None
 }
+
+/// A paper square above a dock can sit behind the plastic face and a few
+/// millimetres off centre. Use its code for identity and the factory
+/// square for the contact frame only when they form a plausible pair.
+pub(super) fn paired_house(
+    tag: Quad,
+    tag_range: f32,
+    house: crate::charger_pose::ChargerPose3D,
+) -> bool {
+    let centre = |q: Quad| {
+        let x = q.iter().map(|p| p.0).sum::<f32>() * 0.25;
+        let y = q.iter().map(|p| p.1).sum::<f32>() * 0.25;
+        let width = (q[1].0 - q[0].0 + q[2].0 - q[3].0) * 0.5;
+        (x, y, width)
+    };
+    let (tx, ty, tw) = centre(tag);
+    let (cx, cy, cw) = centre(house.corners_px);
+    tw > 14.
+        && house.normal_yaw_rad.abs() <= 0.83
+        && house.reproj_err_px <= 1.95
+        && (0.80..=1.40).contains(&(cw / tw))
+        && (1.0..=1.92).contains(&((cy - ty) / tw))
+        && (cx - tx).abs() < tw * 0.33
+        && house.corners_px[0].1.min(house.corners_px[1].1)
+            > tag[2].1.max(tag[3].1) - 3.
+        && (house.dist_mm - tag_range).abs() < (tag_range * 0.24).min(53.)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::charger_pose::ChargerPose3D;
+
+    fn square(x: f32, y: f32, w: f32) -> Quad {
+        [(x, y), (x + w, y), (x + w, y + w), (x, y + w)]
+    }
+
+    #[test]
+    fn house_must_be_below_and_aligned_with_the_correct_tag() {
+        let q = square(143., 78., 40.);
+        for (x, y, width, range, yes) in [
+            (133., 123., 51., 170., true),
+            (139., 131., 45., 197., true),
+            (143., 78., 40., 197., false),
+            (115., 123., 51., 170., false),
+            (143., 120., 28., 175., false),
+            (133., 120., 51., 113., false),
+            (133., 181., 51., 187., false),
+            (133., 10., 51., 187., false),
+        ] {
+            let house = ChargerPose3D {
+                corners_px: square(x, y, width),
+                dist_mm: range,
+                ..Default::default()
+            };
+            assert_eq!(paired_house(q, 198., house), yes);
+        }
+    }
+}
