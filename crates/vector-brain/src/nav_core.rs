@@ -2,7 +2,7 @@
 //! Shared verbatim between the real `vector-brain` autonomy loop and the headless `vector-sim`
 //! physics simulator so every improvement tested in simulation runs identically on the real robot.
 
-use crate::dock_evidence::{rail_aim, ContactDwell, PoseEvidence};
+use crate::dock_evidence::{rail_aim, ContactDwell, PoseEvidence, StandoffViews, TurnAim};
 use crate::map::{normalize_angle, SpatialMap};
 use crate::state::{AutonomyMode, VisionOverlay};
 use crate::vision::VisualFingerprint;
@@ -376,6 +376,11 @@ pub struct DockingController {
     stage_since_ms: u64,
     started_at_ms: u64,
     spin_target_yaw: f32,
+    turn_aim: Option<TurnAim>,
+    settle_after_ms: u64,
+    still_at: Option<(u32, u64)>,
+    observe_after_ms: u64,
+    standoff: StandoffViews,
     rev_start_enc: Option<[i32; 2]>,
     roll_brake: Option<(u64, u32, u64)>,
     rev_max_mm: f32,
@@ -413,6 +418,11 @@ impl Default for DockingController {
             stage_since_ms: 0,
             started_at_ms: 0,
             spin_target_yaw: 0.0,
+            turn_aim: None,
+            settle_after_ms: 0,
+            still_at: None,
+            observe_after_ms: 0,
+            standoff: StandoffViews::default(),
             rev_start_enc: None,
             roll_brake: None,
             rev_max_mm: 270.0,
@@ -509,7 +519,11 @@ impl DockingController {
                     let dx = charger_pose.x_mm - pose.x_mm;
                     let dy = charger_pose.y_mm - pose.y_mm;
                     let seen_yaw = pose.yaw_rad - vis.charger_cx_norm.atan();
-                    vis.charger_dist_mm >= 270.0 && dx.hypot(dy) >= 60.0
+                    // A map that puts the body behind the backplate after
+                    // slipping on the ramp cannot corroborate a distant crop.
+                    let outward = -dx * charger_pose.yaw_rad.cos() - dy * charger_pose.yaw_rad.sin();
+                    self.retries == 0 && outward >= 0.0
+                        && vis.charger_dist_mm >= 270.0 && dx.hypot(dy) >= 60.0
                         && normalize_angle(seen_yaw - dy.atan2(dx)).abs() < 0.75
                 }
             } else {
@@ -599,6 +613,8 @@ impl DockingController {
                     self.stage_since_ms = now_ms;
                     self.approach_lost_since_ms = None;
                     self.search_last_yaw = None;
+                    self.standoff = StandoffViews::default();
+                    self.observe_after_ms = now_ms + 70;
                     act.dock_stage = Some(self.stage.as_str());
                     act.log = Some((
                         "dock",
@@ -648,7 +664,14 @@ impl DockingController {
                 }
             }
             DockStage::Approaching => {
+                // A delayed image from before the last turn must never
+                // trigger another pulse or a blind reverse.
+                if charger_seen && vis.frame_ms < self.observe_after_ms {
+                    act.stop_motors = true;
+                    return act;
+                }
                 if !charger_seen {
+                    self.standoff = StandoffViews::default();
                     let lost_since = *self.approach_lost_since_ms.get_or_insert(now_ms);
                     let lost_ms = now_ms.saturating_sub(lost_since);
                     // Hold DEAD STILL while crisp frames flush the 300ms camera pipeline; if the
@@ -659,6 +682,7 @@ impl DockingController {
                         && (1000..1500).contains(&lost_ms)
                     {
                         self.loss_nudged = true;
+                        self.observe_after_ms = now_ms + 200;
                         let s = self.last_seen_cx.signum();
                         let p = (0.42 * batt_boost).min(0.56);
                         act.motors = Some((p * s, -p * s, 0.0, head_level_cmd, 120));
@@ -826,9 +850,13 @@ impl DockingController {
                 // Image centering alone cannot override an off-axis pose. Hold
                 // for a new observation; never relax this veto after retries.
                 let spin_candidate = close_enough && cx.abs() < 0.16;
+                if !spin_candidate {
+                    self.standoff = StandoffViews::default();
+                }
                 let aim = fresh_pose_3d.and_then(rail_aim);
                 if spin_candidate && ((fresh_pose_3d.is_some() && aim.is_none())
                     || (self.rejected_since.is_some() && fresh_pose_3d.is_none())) {
+                    self.standoff = StandoffViews::default();
                     let start = *self.rejected_since.get_or_insert(now_ms);
                     if now_ms.saturating_sub(start) >= 1200 {
                         self.reset();
@@ -844,16 +872,31 @@ impl DockingController {
                 }
                 self.rejected_since = None;
                 if spin_candidate {
+                    let sight = if let Some(p) = fresh_pose_3d {
+                        let Some(pair) = self.standoff.accept(vis, p) else {
+                            act.stop_motors = true;
+                            act.dock_stage = Some("confirming_standoff");
+                            return act;
+                        };
+                        Some(pair)
+                    } else {
+                        None
+                    };
+                    self.turn_aim = sight.and_then(|p| TurnAim::from_plaque(
+                        (pose.x_mm, pose.y_mm), pose.yaw_rad, p, p.reproj_err_px <= 1.6,
+                    ));
+                    if is_cnn && self.turn_aim.is_none() {
+                        act.stop_motors = true;
+                        return act;
+                    }
                     if let Some(fp) = latest_fp {
                         map.save_charger_template(fp.clone());
                     }
-                    // Translate the image bearing from the backplate to the
-                    // rail midpoint only when independent close poses agree.
-                    let adjustment = agreed_pose.and_then(rail_aim).unwrap_or(0.0);
-                    let bear_to_charger = -(cx * (crate::charger_pose::POSE_HFOV_RAD * 0.5).tan()).atan()
-                        + adjustment;
-                    self.spin_target_yaw =
-                        normalize_angle(pose.yaw_rad + bear_to_charger + std::f32::consts::PI);
+                    let bearing = -(cx * (crate::charger_pose::POSE_HFOV_RAD * 0.5).tan()).atan();
+                    self.spin_target_yaw = self.turn_aim.and_then(|a| a.outward_yaw(pose.x_mm, pose.y_mm))
+                        .unwrap_or_else(|| normalize_angle(pose.yaw_rad + bearing + std::f32::consts::PI));
+                    self.settle_after_ms = 0;
+                    self.still_at = None;
                     act.stop_motors = true;
                     self.stage = DockStage::Spinning180;
                     self.stage_since_ms = now_ms;
@@ -882,22 +925,17 @@ impl DockingController {
                         act.motors = Some((0.0, 0.0, 0.0, head_level_cmd, 220));
                     }
                 } else if close_enough || cx.abs() > 0.34 {
-                    // Latency-safe 800ms pivot cycle calibrated for real rubber-tread skid-steer!
-                    let pulse_ms = if cx.abs() > 0.55 { 190 } else if cx.abs() >= 0.36 { 140 } else { 110 };
-                    let phase_ms = now_ms.saturating_sub(self.stage_since_ms) % 800;
-                    if phase_ms < pulse_ms {
-                        if cx.abs() < 0.36 {
-                            let p = (0.48 * batt_boost).min(0.60);
-                            let (ml, mr) = if cx > 0.0 { (0.0, -p) } else { (-p, 0.0) };
-                            act.motors = Some((ml, mr, 0.0, head_level_cmd, 110));
-                        } else {
-                            let s = cx.signum();
-                            let p = (0.48 * batt_boost).min(0.62);
-                            act.motors = Some((p * s, -p * s, 0.0, head_level_cmd, pulse_ms as u32 + 10));
-                        }
+                    // One motion per settled observation. A 110 ms phase
+                    // sampled every 100 ms used to issue two full turns.
+                    let pulse_ms = if cx.abs() > 0.55 { 175 } else if cx.abs() >= 0.36 { 130 } else { 95 };
+                    self.observe_after_ms = now_ms + pulse_ms + 90;
+                    let p = (0.48 * batt_boost).min(0.60);
+                    let (ml, mr) = if cx.abs() < 0.36 {
+                        if cx > 0.0 { (0.0, -p) } else { (-p, 0.0) }
                     } else {
-                        act.motors = Some((0.0, 0.0, 0.0, head_level_cmd, 220));
-                    }
+                        (p * cx.signum(), -p * cx.signum())
+                    };
+                    act.motors = Some((ml, mr, 0.0, head_level_cmd, pulse_ms as u32));
                 } else {
                     // Closed-loop approach: if 3D pose is available, steer smoothly toward lateral=0;
                     // otherwise fall back to gentle odometry axis-centering only when fresh (<= 36 deg).
@@ -918,6 +956,9 @@ impl DockingController {
                     if near_pause {
                         act.motors = Some((0.0, 0.0, 0.0, head_level_cmd, 220));
                     } else {
+                        if est_dist < 360.0 {
+                            self.observe_after_ms = now_ms + 210;
+                        }
                         let base_fwd = (0.44 * batt_boost).min(0.56);
                         act.motors = Some((
                             (base_fwd + steer).clamp(0.32, 0.62),
@@ -1011,9 +1052,33 @@ impl DockingController {
                 }
             }
             DockStage::Spinning180 => {
+                if let Some(aim) = self.turn_aim {
+                    let Some(adjusted) = aim.outward_yaw(pose.x_mm, pose.y_mm) else {
+                        self.reset();
+                        return failed_stop("pivot_displaced");
+                    };
+                    self.spin_target_yaw = adjusted;
+                }
                 let err = normalize_angle(self.spin_target_yaw - pose.yaw_rad);
                 let timed_out = now_ms.saturating_sub(self.stage_since_ms) > 6500;
-                if err.abs() < 0.08 || (timed_out && err.abs() < 0.32) {
+                if timed_out {
+                    self.reset();
+                    return failed_stop("pivot_timeout");
+                }
+                let stopped = telem.imu.gyro_dps[0].abs() < 6.0;
+                if now_ms < self.settle_after_ms || (err.abs() < 0.23 && !stopped) {
+                    self.still_at = None;
+                    act.stop_motors = true;
+                    return act;
+                }
+                if err.abs() < 0.041 {
+                    // Confirm at rest on a different body packet. Never trade
+                    // an approaching deadline for extra heading tolerance.
+                    let (seq, ts) = *self.still_at.get_or_insert((telem.seq, telem.timestamp_ms));
+                    if seq == telem.seq || telem.timestamp_ms.saturating_sub(ts) < 70 {
+                        act.stop_motors = true;
+                        return act;
+                    }
                     act.stop_motors = true;
                     self.stage = DockStage::BackingOntoDock;
                     self.stage_since_ms = now_ms;
@@ -1028,21 +1093,19 @@ impl DockingController {
                     self.rev_r_progress_ms = now_ms;
                     act.dock_stage = Some(self.stage.as_str());
                     act.face = Some((Emotion::Docking, Some("REVERSING IN".to_string()), (0.0, 0.0)));
-                } else if timed_out {
-                    self.retry_anchor_yaw = pose.yaw_rad;
-                    self.stage = DockStage::RetryPullout;
-                    self.stage_since_ms = now_ms;
-                    act.dock_stage = Some(self.stage.as_str());
-                    act.log = Some(("dock", "180° spin obstructed -> pulling clear to re-align".to_string()));
-                } else if err.abs() < 0.28 {
+                    act.log = Some(("dock", format!(
+                        "Settled turn at {:+.1}deg, target {:+.1}deg, residual {:+.1}deg",
+                        pose.yaw_rad.to_degrees(), self.spin_target_yaw.to_degrees(), err.to_degrees()
+                    )));
+                } else if err.abs() < 0.30 {
+                    self.still_at = None;
                     let s = err.signum();
-                    if (now_ms % 200) < 100 {
-                        let spd = (0.42 * batt_boost).min(0.56);
-                        act.motors = Some((-spd * s, spd * s, 0.0, 0.0, 180));
-                    } else {
-                        act.motors = Some((0.0, 0.0, 0.0, 0.0, 180));
-                    }
+                    let ttl = if err.abs() < 0.095 { 55 } else { 95 };
+                    let spd = (0.415 * batt_boost).min(0.55);
+                    act.motors = Some((-spd * s, spd * s, 0.0, 0.0, ttl));
+                    self.settle_after_ms = now_ms + 180;
                 } else {
+                    self.still_at = None;
                     let s = err.signum();
                     let spd = ((0.43 + err.abs() * 0.05) * batt_boost).clamp(0.43, 0.60);
                     act.motors = Some((-spd * s, spd * s, 0.0, 0.0, 220));
@@ -1155,15 +1218,15 @@ impl DockingController {
                         self.reset();
                     } else {
                         self.retry_anchor_yaw = self.spin_target_yaw;
-                        // Determine exact rail side directly from per-wheel stall / yaw deflection:
-                        // - Right tread pinned (or CW negative yaw deflect): hit RIGHT rail -> shift LEFT (-1.0)
-                        // - Left tread pinned (or CCW positive yaw deflect): hit LEFT rail -> shift RIGHT (+1.0)
+                        // In reverse, a pinned left tread and a moving right
+                        // tread produce negative yaw. Shift right on pullout.
+                        // A pinned right tread gives the opposite response.
                         let known_side = if right_stalled && !left_stalled {
                             Some(-1.0f32)
                         } else if left_stalled && !right_stalled {
                             Some(1.0f32)
                         } else if rev_yaw_deflect.abs() > 0.14 {
-                            Some(rev_yaw_deflect.signum())
+                            Some(-rev_yaw_deflect.signum())
                         } else {
                             None
                         };

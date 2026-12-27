@@ -406,7 +406,15 @@ fn furniture_matches_cannot_authorize_an_unposed_close_approach() {
         let mut v = image(2, 500, 0.);
         v.charger_dist_mm = range;
         v.charger_pose_3d = None;
-        c.step(500, &TelemetryFrame::default(), &v, true, 0.2, None, &mut map);
+        c.step(
+            500,
+            &TelemetryFrame::default(),
+            &v,
+            true,
+            0.2,
+            None,
+            &mut map,
+        );
         assert_eq!(c.stage == DockStage::Approaching, accept);
     }
 }
@@ -436,10 +444,88 @@ fn ramp_twist_stops_reverse_with_both_encoders_running() {
         assert_eq!(a.motors.is_none(), snag);
         assert_eq!(c.stage == DockStage::RetryPullout, snag);
         if snag {
+            assert_eq!(c.retry_shift_dir, -angle.signum());
             t.prox.raw_range_mm = 80;
             t.prox.signal_rate_mcps = 4600;
             let b = step(&mut c, 1000, &t, &VisionOverlay::default());
             assert!(b.stop_motors && b.motors.is_none());
         }
     }
+}
+
+#[test]
+fn lens_offset_and_measured_pivot_motion_change_the_reverse_heading() {
+    let p = ChargerPose3D {
+        forward_mm: 220.,
+        tz_mm: 220.,
+        tx_mm: 15.,
+        lateral_mm: -15.,
+        ..Default::default()
+    };
+    let aim = TurnAim::from_plaque((100., 50.), std::f32::consts::PI, p, true).unwrap();
+    assert!((aim.outward_yaw(100., 50.).unwrap() + 15_f32.atan2(189.)).abs() < 0.0001);
+    assert!((aim.outward_yaw(100., 45.).unwrap() + 20_f32.atan2(189.)).abs() < 0.0001);
+    assert!(aim.outward_yaw(100., 10.).is_none());
+}
+
+#[test]
+fn require_two_independent_standoff_views_after_motion() {
+    let mut c = DockingController {
+        active: true,
+        stage: DockStage::Approaching,
+        observe_after_ms: 240,
+        ..Default::default()
+    };
+    let mut map = SpatialMap::default();
+    map.pose.yaw_rad = std::f32::consts::PI;
+    for (now, seq, stamp, tx) in [
+        (300, 1, 200, 0.),
+        (400, 2, 310, 15.),
+        (500, 2, 310, 15.),
+        (600, 3, 520, 1.),
+        (800, 4, 710, 1.),
+    ] {
+        let mut v = image(seq, stamp, 1.);
+        let p = v.charger_pose_3d.as_mut().unwrap();
+        p.tz_mm = 200.;
+        p.tx_mm = tx;
+        let a = c.step(
+            now,
+            &TelemetryFrame::default(),
+            &v,
+            true,
+            0.2,
+            None,
+            &mut map,
+        );
+        assert!(a.stop_motors && a.motors.is_none());
+        assert_eq!(c.stage == DockStage::Spinning180, now == 800);
+    }
+}
+
+#[test]
+fn spin_waits_for_two_fresh_quiet_packets_and_fails_closed_on_timeout() {
+    let mut c = DockingController {
+        active: true,
+        stage: DockStage::Spinning180,
+        ..Default::default()
+    };
+    let mut timeout = c.clone();
+    timeout.spin_target_yaw = 0.20;
+    let mut t = TelemetryFrame::default();
+    let v = VisionOverlay::default();
+    let a = step(&mut timeout, 6600, &t, &v);
+    assert!(a.stop_motors && a.dock_failed_reason == Some("pivot_timeout"));
+    t.imu.gyro_dps[0] = -21.;
+    assert!(step(&mut c, 200, &t, &v).stop_motors);
+    t.imu.gyro_dps[0] = 0.;
+    t.seq = 1;
+    t.timestamp_ms = 310;
+    step(&mut c, 310, &t, &v);
+    step(&mut c, 420, &t, &v);
+    assert_eq!(c.stage, DockStage::Spinning180);
+    t.seq = 2;
+    t.timestamp_ms = 530;
+    step(&mut c, 530, &t, &v);
+    assert_eq!(c.stage, DockStage::BackingOntoDock);
 }

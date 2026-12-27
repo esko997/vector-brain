@@ -114,3 +114,86 @@ pub fn rail_aim(p: ChargerPose3D) -> Option<f32> {
     let edge = HALF_RUN * slope.abs() + HALF_WIDTH * slope.hypot(1.0);
     (edge + RESERVE < HALF_OPENING).then(|| slope.atan() - p.lateral_mm.atan2(p.forward_mm))
 }
+
+/// Effective offset fitted from changes in bearing across paired stationary
+/// views on either side of a pivot. It is specific to this camera model.
+const LENS_AHEAD_MM: f32 = 34.0;
+
+/// Pin a point in the slot, then recompute the required heading after the
+/// differential-drive pivot has moved the center of the chassis. Keep this
+/// local to one turn so earlier map translation errors cancel.
+#[derive(Debug, Clone, Copy)]
+pub struct TurnAim {
+    origin: (f32, f32),
+    target: (f32, f32),
+}
+
+impl TurnAim {
+    pub fn from_plaque(
+        origin: (f32, f32),
+        yaw: f32,
+        p: ChargerPose3D,
+        use_normal: bool,
+    ) -> Option<Self> {
+        if !p.tx_mm.is_finite()
+            || !(82.0..=320.0).contains(&p.tz_mm)
+            || !p.normal_yaw_rad.is_finite()
+            || rail_aim(p).is_none()
+        {
+            return None;
+        }
+        // The classifier measures from the lens. Use the midpoint of the
+        // provisional rail travel only when successive plane estimates agree.
+        let run = if use_normal { 48.0 + 17.0 } else { 0.0 };
+        let fwd = p.tz_mm + LENS_AHEAD_MM - run * p.normal_yaw_rad.cos();
+        let right = p.tx_mm + run * p.normal_yaw_rad.sin();
+        let (s, c) = yaw.sin_cos();
+        Some(Self {
+            origin,
+            target: (
+                origin.0 + c * fwd + s * right,
+                origin.1 + s * fwd - c * right,
+            ),
+        })
+    }
+
+    pub fn outward_yaw(&self, x: f32, y: f32) -> Option<f32> {
+        if (x - self.origin.0).hypot(y - self.origin.1) > 18.0 {
+            return None;
+        }
+        let a = (y - self.target.1).atan2(x - self.target.0);
+        a.is_finite().then_some(a)
+    }
+}
+
+/// A second view must be distinct, later, and geometrically consistent with
+/// the first. A small change of sign around zero lateral error is harmless.
+#[derive(Debug, Default, Clone)]
+pub struct StandoffViews(Option<(u64, u64, ChargerPose3D)>);
+
+impl StandoffViews {
+    pub fn accept(&mut self, v: &VisionOverlay, p: ChargerPose3D) -> Option<ChargerPose3D> {
+        let previous = self.0;
+        if previous.is_some_and(|(id, time, _)| v.frame_seq <= id || v.frame_ms <= time) {
+            return None;
+        }
+        self.0 = Some((v.frame_seq, v.frame_ms, p));
+        let (_, time, q) = previous?;
+        if v.frame_ms - time > 850
+            || (p.tx_mm - q.tx_mm).abs() > 6.0
+            || (p.tz_mm - q.tz_mm).abs() > 13.0
+            || (p.lateral_mm - q.lateral_mm).abs() > 20.0
+        {
+            return None;
+        }
+        Some(ChargerPose3D {
+            tx_mm: 0.5 * (p.tx_mm + q.tx_mm),
+            tz_mm: 0.5 * (p.tz_mm + q.tz_mm),
+            lateral_mm: 0.5 * (p.lateral_mm + q.lateral_mm),
+            forward_mm: 0.5 * (p.forward_mm + q.forward_mm),
+            normal_yaw_rad: 0.5 * (p.normal_yaw_rad + q.normal_yaw_rad),
+            reproj_err_px: p.reproj_err_px.max(q.reproj_err_px),
+            ..p
+        })
+    }
+}
