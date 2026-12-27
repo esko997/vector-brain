@@ -1383,7 +1383,8 @@ fn ramp_exit_never_probes_a_flat_floor_stale_packet_or_unsafe_chassis() {
                 16 => t.encoders[0].pos += 4,
                 17 => t.battery_flags = 0x20,
                 18 => t.safety_trip = SafetyTrip::Stall,
-                _ => c.pullout = lip::Pullout::new(false),
+                _ if ms == 900 => c.pullout = lip::Pullout::new(false),
+                _ => (),
             }
             let a = step(&mut c, ms, &t, &v);
             assert!(a.stop_motors && a.motors.is_none(), "case {case} t={ms}");

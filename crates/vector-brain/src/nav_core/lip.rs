@@ -245,7 +245,7 @@ impl Pullout {
         };
         let mut p = match self.probe {
             Some(p) => {
-                let [l, r] = reverse_mm(p.prev.at.wheels, at.wheels);
+                let [l, r] = reverse_mm(at.wheels, p.prev.at.wheels);
                 if !(2.5..=19.).contains(&l) || !(2.5..=19.).contains(&r) || (l - r).abs() > 5. {
                     return Some(blocked("no straight progress or obstacle closing"));
                 }
