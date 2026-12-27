@@ -15,9 +15,11 @@ const [brainPath, simPath, ...options] = process.argv.slice(2);
 const two = options.includes('--two-cycles');
 const trace = options.includes('--trace');
 const stripe = !options.includes('--no-stripe');
+const powerCheck = options.includes('--power-check');
+const firstReadyMs = powerCheck ? 13500 : 5000;
 if (!simPath || typeof WebSocket === 'undefined' ||
-    options.some(o => !['--two-cycles', '--trace', '--no-stripe'].includes(o))) {
-  throw Error('node scripts/test-dock-cycles.mjs BRAIN SIM [--two-cycles] [--no-stripe] [--trace]');
+    options.some(o => !['--two-cycles', '--trace', '--no-stripe', '--power-check'].includes(o))) {
+  throw Error('node scripts/test-dock-cycles.mjs BRAIN SIM [--two-cycles] [--no-stripe] [--power-check] [--trace]');
 }
 
 for (const path of [brainPath, simPath]) accessSync(resolve(path), constants.X_OK);
@@ -92,7 +94,7 @@ function command({data}) {
     cmd=c;
     until=Date.now()+(c.ttl_ms||0);
     if(c.left||c.right) {
-      if(t.on_charger && Date.now()-onSince < (departures ? 30000 : 5000)) {
+      if(t.on_charger && Date.now()-onSince < (departures ? 30000 : firstReadyMs)) {
         fault=Error('Drive before verified launch');
       }
       if(trace)log('PWM',c.left.toFixed(2),c.right.toFixed(2),c.ttl_ms);
@@ -146,6 +148,20 @@ function sample() {
   t.charger_volts=contact?5.02:0;
   t.battery_flags=contact?3:0;
   t.battery_volts=contact?(departures&&now-onSince<30000?3.89:4.06):(turnBack?3.61:4.06);
+  if(powerCheck) {
+    const age = now - onSince;
+    if(contact && !departures && age < firstReadyMs) {
+      // After five seconds of real power, a floating supply, a high
+      // disconnected reading, and a low charging sample must all inhibit launch.
+      t.battery_flags=age<11000?5:3;
+      t.battery_volts=age<8000?3.565:age<11000?4.09:3.89;
+    }
+    if(!contact && turnBack) {
+      // The firmware can hold the last high voltage throughout the drive.
+      t.battery_volts=4.06;
+      t.battery_flags=0x20;
+    }
+  }
   const c=Math.cos(yaw),s=Math.sin(yaw);
   t.cliffs=[28,28,-28,-28].map((d,i)=>{
     const side=i%2?-22:22;
@@ -221,7 +237,7 @@ async function test() {
       if(completed===(two?2:1))break;
     }
     if(Date.now()-started>(two?1410000:165000))throw Error('Cycle timeout');
-    if(!departures && Date.now()-started>14000)throw Error('Did not launch: '+JSON.stringify(status.logs.slice(-4)));
+    if(!departures && Date.now()-started>firstReadyMs+9000)throw Error('Did not launch: '+JSON.stringify(status.logs.slice(-4)));
     await pause(mode==='charging' && now-onSince>40000?500:80);
   }
   if(two) assert.ok(launches[1]-launches[0]>=1199000);
