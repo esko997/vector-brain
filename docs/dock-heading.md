@@ -39,3 +39,31 @@ The table records five-second simulated contacts. The revised controller is revi
 The first four suites informed development. The varied grid was defined after the lean calculation was frozen. In that grid all 58 original successes remained and nine more docked. Three runs stopped at a rail, one lacked a verified pose and one timed out searching. Individual regressions remain in other grids. The first stream experiment using only the horizontal edges dropped to 29/40 despite improving the uncompressed results.
 
 Repeated starts, correlated errors and incomplete models of wheel slip and illumination make these unsuitable for estimating the physical docking rate. Verify the installed marker, floor and charger in supervised trials before enabling the [short survey schedule](short-survey.md).
+
+## Same-exposure checks in the dim stream
+
+A tag-free candidate needs two nearby detections from distinct, increasing exposure times less than a second apart. A valid ID 0 can confirm directly. Lighting checks match between the simulator and the brain. Once a charger has been identified by ID, a later unlabelled crop cannot steer that attempt. The filter suppresses charger guidance on power, during the final spin, during reverse and on a retry pullout. It still passes through the underlying images for motion estimation.
+
+A second sample of the same image can resolve an alias at the edge of the print. When the original image already has an outlined factory house at 165–330 mm and at most 1.35 pixels of reprojection error, sample at pixel centres. Require an exact ID 0, its own square pose, size and placement consistent with that house. At forward distance up to 246 mm, require agreement in the direction of the two squares as well. Every check uses the current exposure. The retry supplies identity to the original physical pose.
+
+A new paired observation after a failed rail alignment can begin another stationary check. Repeated frames do not extend the deadline.
+
+| Native detector, varied starts | Previous controller | With the additional checks |
+|---|---:|---:|
+| Original 72 | 67 | 69 |
+| Batches 1 through 5, 360 starts | 342 | 352 |
+| Total, 432 starts | 409 | 421 |
+
+The comparison uses controller revisions `1592492` and `aad2ee2`. The baseline runs the earlier brain with the batch generator from `12ed2f3`. The additional batches are separate deterministic perturbations. They were also used to compare alternate filters, so these totals are development results. Twelve failures changed to a five-second simulated dock. No prior success changed to a failure in these batches. The 40 compressed stream cases went from 36 to 37 docks. The 40 survey, 60 field and 40 offset cases retained their previous totals.
+
+To run multiple batches or exercise the measured pivot asymmetry, use the following commands.
+
+```sh
+for n in 0 1 2 3 4 5
+do
+  target/release/vector-sim --varied-approach --varied-batch "$n" --report "batch-$n.json"
+done
+target/release/vector-sim --varied-approach --varied-batch 1 --pivot-profile median --report pivot.json
+```
+
+The optional `lower`, `median` and `upper` profiles vary the right-to-left encoder travel ratio on counter-rotation while preserving the difference of the two speeds. The three ratios are 1.16, 1.20 and 1.24 for a left turn and 1.20, 1.24 and 1.29 for a right turn. They approximate a sample of 47 half turns. A physical tread can slip. A change in encoder position gives no independent measurement of chassis translation.

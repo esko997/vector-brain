@@ -27,3 +27,20 @@ Only for an enabled [short survey](short-survey.md) that has just returned succe
 3. This evidence expires 30 minutes after cutoff. Both host and body time must advance. Sample gaps over 350 ms, wheel movement, invalid flags, safety warnings, loss of power or connection, a change of control, a schedule edit or a restart discard the evidence. It is never saved to disk. Ordinary active charging can still qualify later.
 
 This is a conservative inference from a sequence of sampled readings, with no direct measurement of available energy under load. A brief return with immediate cutoff or a single unchanging high reading may leave the schedule waiting for active charge. To prevent future runs, disable the schedule. Use Stop for motion already underway.
+
+## Inspecting a recharge
+
+While a short survey schedule is watching a successful return, the cockpit shows the observation under the schedule. In `GET /api/status`, `charge_progress` is available only with fresh, connected telemetry and an active observation for the current schedule and control session. The four phases are as follows.
+
+| Phase | Interpretation |
+|---|---|
+| `charging` | Sampling active charge. The high interval has yet to start or has restarted. |
+| `high` | `high_s` counts continuous high voltage against `high_required_s`. |
+| `settling` | Cutoff was seen. Compare `since_cutoff_s` to `settle_required_s`. |
+| `observed` | The transition qualified. `remaining_s` gives the shorter remaining lifetime on the two clocks. |
+
+The cockpit flags `expires_before_interval` if even the earliest next scheduled time falls beyond the remaining evidence. For example, a five-minute recharge followed by cutoff cannot by itself support a second launch at a 90-minute interval. Active charging can still qualify when it is time. A false value cannot guarantee a launch because time windows, quiet hours and other checks may intervene.
+
+The readout has no control authority and is never restored from the saved schedule. Stop immediately invalidates the observation. The schedule remains a separate setting.
+
+The metrics endpoint exports `vector_mapping_schedule_enabled` and `vector_scheduled_returns_total`. With fresh connected telemetry it also provides gauges named `vector_recharge_tracking`, `vector_recharge_high_seconds`, `vector_recharge_observed`, `vector_recharge_remaining_seconds` and `vector_recharge_expires_before_interval`. A zero tracking value means there is no observation. A missing gauge can also mean the body is offline.
