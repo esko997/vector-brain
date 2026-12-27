@@ -3,6 +3,7 @@
 use crate::render::{
     render_camera_with_options, PairedTagRender, SimpleRng, TrayStripeRender, SIM_H, SIM_W,
 };
+use crate::stream::{Sensor, HEIGHT, WIDTH};
 use crate::world::World;
 use jpeg_encoder::{ColorType, Encoder};
 use std::io::{self, BufRead, Write};
@@ -22,6 +23,8 @@ struct Sample {
     stripe: bool,
     #[serde(default)]
     hide_tag: bool,
+    #[serde(default)]
+    sensor: Option<Sensor>,
 }
 
 fn snap(world: &World, sample: Sample) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
@@ -36,7 +39,12 @@ fn snap(world: &World, sample: Sample) -> Result<Vec<u8>, Box<dyn std::error::Er
     // In stationary close-ups, the house center falls about 0.056 rad
     // above the pitch prediction in pixel coordinates (smaller image y).
     // The renderer already places the house 2 mm below the camera.
-    let (rgb, _, _) = render_camera_with_options(
+    let render = if sample.sensor.is_some() {
+        crate::render::render_at::<WIDTH, HEIGHT>
+    } else {
+        render_camera_with_options
+    };
+    let (mut rgb, _, _) = render(
         world,
         sample.x + 34.0 * cos,
         sample.y + 34.0 * sin,
@@ -50,6 +58,12 @@ fn snap(world: &World, sample: Sample) -> Result<Vec<u8>, Box<dyn std::error::Er
         (!sample.hide_tag).then(PairedTagRender::id0_dim_mount),
         &mut rng,
     );
+    let (width, height) = if let Some(sensor) = sample.sensor {
+        sensor.expose(&mut rgb, sample.frame as u64);
+        (WIDTH, HEIGHT)
+    } else {
+        (SIM_W, SIM_H)
+    };
     let stamp = CameraStamp {
         frame_id: sample.frame,
         sensor_timestamp: sample.acquired_ms,
@@ -58,7 +72,7 @@ fn snap(world: &World, sample: Sample) -> Result<Vec<u8>, Box<dyn std::error::Er
     let mut out = Vec::new();
     let mut enc = Encoder::new(&mut out, 62);
     enc.add_app_segment(15, &stamp.encode())?;
-    enc.encode(&rgb, SIM_W as u16, SIM_H as u16, ColorType::Rgb)?;
+    enc.encode(&rgb, width as u16, height as u16, ColorType::Rgb)?;
     Ok(out)
 }
 
@@ -79,6 +93,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn native_sensor_uses_one_full_size_jpeg_and_preserves_the_capture_stamp() {
+        let room = World::alcove_4leg_table(7.);
+        for profile in ["full", "half", "third", "quarter"] {
+            let sample = serde_json::json!({
+                "x":210., "y":0., "yaw":std::f32::consts::PI, "pitch":0.17, "omega":0.,
+                "frame":13, "acquired_ms":2489, "light":"full_white", "stripe":false,
+                "sensor":profile,
+            });
+            let bytes = snap(&room, serde_json::from_value(sample).unwrap()).unwrap();
+            let stamp = CameraStamp::from_jpeg(&bytes).unwrap();
+            assert_eq!((stamp.frame_id, stamp.acquired_ms), (13, 2489));
+            // Baseline SOF, 8-bit samples, H=0x012c W=0x0190.
+            assert!(bytes
+                .windows(9)
+                .any(|w| w[..2] == [0xff, 0xc0] && w[4..] == [8, 1, 44, 1, 144]));
+            let result = vector_brain::vision::analyze_jpeg(&bytes, 0.17, &[]).unwrap();
+            if profile == "full" {
+                assert!(result.tags.iter().any(|t| t.id == 0));
+            }
+        }
+    }
+
+    #[test]
     fn delayed_body_frame_is_a_decodable_tag_with_its_original_timestamp() {
         let bytes = snap(
             &World::alcove_4leg_table(7.),
@@ -93,6 +130,7 @@ mod tests {
                 light: FlashlightMode::FullWhite,
                 stripe: false,
                 hide_tag: false,
+                sensor: None,
             },
         )
         .unwrap();

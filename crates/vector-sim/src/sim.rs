@@ -1732,7 +1732,7 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
             let paired_render = hw.and_then(|h| h.paired_tag);
             let cam_x = true_x + lens_offset * true_yaw.cos();
             let cam_y = true_y + lens_offset * true_yaw.sin();
-            let (rgb, gray, luma) = if tray_render.is_some() || paired_render.is_some() || stream.is_some() {
+            let (mut rgb, gray, luma) = if tray_render.is_some() || paired_render.is_some() || stream.is_some() {
                 let render = if stream.is_some() {
                     crate::render::render_at::<{crate::stream::WIDTH}, {crate::stream::HEIGHT}>
                 } else {
@@ -1766,6 +1766,9 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
                     &mut rng,
                 )
             };
+            if let Some(camera) = stream {
+                camera.sensor.expose(&mut rgb, tick);
+            }
             let fit_pitch = if stream.is_some() { head_pitch } else { cam_pitch };
             cam_queue.push_back((tick + cfg.camera_delay_ticks as u64, rgb, gray, luma, fit_pitch));
         }

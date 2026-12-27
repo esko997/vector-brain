@@ -1841,7 +1841,7 @@ fn main() {
         args.get(i + 1).and_then(|s| pivot::Profile::parse(s))
             .expect("--pivot-profile requires lower, median or upper")
     });
-    let suite = if args.iter().any(|s| s == "--varied-approach") {
+    let mut suite = if args.iter().any(|s| s == "--varied-approach") {
         let mut scenarios = stream::varied(batch.unwrap_or(0));
         if let Some(profile) = pivot {
             for (_, cfg) in &mut scenarios {
@@ -1875,6 +1875,19 @@ fn main() {
     } else {
         build_benchmark_suite()
     };
+    let mut sensors = args.iter().filter_map(|s| s.strip_prefix("--sensor="));
+    assert!(!args.iter().any(|s| s == "--sensor"), "Use --sensor=full|half|third|quarter");
+    if let Some(name) = sensors.next() {
+        assert!(sensors.next().is_none(), "Only one --sensor per run");
+        let sensor: stream::Sensor = serde_json::from_value(serde_json::Value::String(name.into()))
+            .expect("Use --sensor=full|half|third|quarter");
+        for (_, cfg) in &mut suite {
+            let cam = cfg.hardware.as_mut().and_then(|h| h.camera_stream.as_mut())
+                .expect("--sensor requires --stream-approach or --varied-approach");
+            cam.sensor = sensor;
+        }
+        eprintln!("JPEG sensor profile {sensor:?}");
+    }
     let image_dir = args.iter().position(|a| a == "--trace-images").map(|i| {
         assert!(args.windows(2).any(|w| w[0] == "--trace-seed"),
             "--trace-images requires --trace-seed");

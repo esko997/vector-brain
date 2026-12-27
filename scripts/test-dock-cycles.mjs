@@ -20,6 +20,9 @@ const short = options.includes('--short-survey');
 const cutoff = options.includes('--cutoff');
 const cancel = options.includes('--cancel-recharge');
 const field = options.includes('--field-tray');
+const sensors = options.filter(o => o.startsWith('--sensor='));
+if(sensors.length>1)throw Error('Only one --sensor per run');
+const sensor=sensors[0]?.slice('--sensor='.length);
 const stopExit = options.includes('--stop-on-exit');
 const marked = options.includes('--require-tag');
 const hideTag = options.includes('--hide-tag');
@@ -30,8 +33,8 @@ if(cancel && !cutoff)throw Error('--cancel-recharge needs --cutoff');
 if(stopExit && (!short || two))throw Error('--stop-on-exit needs a single --short-survey');
 const firstReadyMs = powerCheck ? 13500 : 5000;
 if (!simPath || typeof WebSocket === 'undefined' ||
-    options.some(o => !['--two-cycles', '--trace', '--no-stripe', '--power-check', '--short-survey', '--cutoff', '--cancel-recharge', '--stop-on-exit', '--field-tray', '--require-tag', '--hide-tag'].includes(o))) {
-  throw Error('node scripts/test-dock-cycles.mjs BRAIN SIM [--two-cycles] [--no-stripe] [--power-check] [--short-survey] [--cutoff [--cancel-recharge]] [--stop-on-exit] [--field-tray] [--require-tag [--hide-tag]] [--trace]');
+    options.some(o => !/^--sensor=(full|half|third|quarter)$/.test(o) && !['--two-cycles', '--trace', '--no-stripe', '--power-check', '--short-survey', '--cutoff', '--cancel-recharge', '--stop-on-exit', '--field-tray', '--require-tag', '--hide-tag'].includes(o))) {
+  throw Error('node scripts/test-dock-cycles.mjs BRAIN SIM [--two-cycles] [--no-stripe] [--power-check] [--short-survey] [--cutoff [--cancel-recharge]] [--stop-on-exit] [--field-tray] [--require-tag [--hide-tag]] [--sensor=full|half|third|quarter] [--trace]');
 }
 
 for (const path of [brainPath, simPath]) accessSync(resolve(path), constants.X_OK);
@@ -289,7 +292,7 @@ function sample() {
   send(t);
   if(now>=nextFrame) {
     nextFrame=now+(contact && now-onSince>10000 ? 1000:200);
-    camera.stdin.write(JSON.stringify({x,y,yaw,pitch,omega,light:t.flashlight,
+    camera.stdin.write(JSON.stringify({x,y,yaw,pitch,omega,light:t.flashlight,sensor,
       stripe:stripe && departures<2,...(hideTag?{hide_tag:true}:{}),acquired_ms:now,frame:++frame})+'\n');
   }
   while(queued.length&&queued[0].due<=now)ws.send(queued.shift().bytes);

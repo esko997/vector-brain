@@ -12,6 +12,44 @@ pub struct Camera {
     /// Difference between the rendering and fit pitches. This models
     /// observed image height, not a calibration of the physical head.
     pub drop_rad: f32,
+    pub sensor: Sensor,
+}
+
+/// Stress the JPEG input independently from motion, floor and lighting
+/// telemetry. These are digital signal fractions, not measurements of lux.
+/// Use separate random streams to keep the physics identical across settings.
+#[derive(Clone, Copy, Debug, Default, serde::Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Sensor {
+    #[default]
+    Full,
+    Half,
+    Third,
+    Quarter,
+}
+
+impl Sensor {
+    pub fn expose(self, rgb: &mut [u8], frame: u64) {
+        use crate::render::SimpleRng;
+        let (scale, read, pattern) = match self {
+            Self::Full => return,
+            Self::Half => (0.50, 7.6, 2.4),
+            Self::Third => (0.33, 7.2, 2.6),
+            Self::Quarter => (0.25, 6.6, 2.7),
+        };
+        // Four centered uniform deviates, standardized to unit variance.
+        // A fixed offset repeats at the same photosite on every exposure.
+        let unit =
+            |g: &mut SimpleRng| (g.signed() + g.signed() + g.signed() + g.signed()) * 0.8660254;
+        let mut temporal = SimpleRng::new(frame.wrapping_mul(0xa2c79ba3));
+        let mut fixed = SimpleRng::new(81737109);
+        for pixel in rgb.chunks_exact_mut(3) {
+            let offset = unit(&mut temporal) * read + unit(&mut fixed) * pattern;
+            for v in pixel {
+                *v = (*v as f32 * scale + offset).round().clamp(0., 255.) as u8;
+            }
+        }
+    }
 }
 
 pub fn encode(rgb: &[u8]) -> Vec<u8> {
@@ -41,7 +79,10 @@ pub fn suite() -> Vec<(World, SimConfig)> {
             cfg.start_y_mm = [-23., -9., 0., 9., 23.][i / 2 % 5];
             let h = cfg.hardware.as_mut().unwrap();
             h.label = label;
-            h.camera_stream = Some(Camera { drop_rad });
+            h.camera_stream = Some(Camera {
+                drop_rad,
+                sensor: Sensor::Full,
+            });
             let tag = h.paired_tag.as_mut().unwrap();
             tag.offset_y_mm = 6.;
             tag.recess_mm = 15.;
@@ -89,6 +130,7 @@ pub fn varied(batch: u32) -> Vec<(World, SimConfig)> {
         let hw = cfg.hardware.as_mut().unwrap();
         hw.camera_stream = Some(Camera {
             drop_rad: 0.067 + 0.035 * rng.signed(),
+            sensor: Sensor::Full,
         });
         hw.luma_cap = 7. + 3. * rng.signed();
         let tag = hw.paired_tag.as_mut().unwrap();
@@ -106,6 +148,28 @@ pub fn varied(batch: u32) -> Vec<(World, SimConfig)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sensor_changes_with_exposure_but_never_with_thread_order() {
+        let observe = |s: Sensor, tick| {
+            let mut patch = vec![128; 3 * 4096];
+            s.expose(&mut patch, tick);
+            assert!(patch.chunks_exact(3).all(|p| p[0] == p[1] && p[1] == p[2]));
+            patch
+        };
+        assert_eq!(observe(Sensor::Full, 9), vec![128; 3 * 4096]);
+        for (s, target) in [
+            (Sensor::Half, 64.),
+            (Sensor::Third, 42.24),
+            (Sensor::Quarter, 32.),
+        ] {
+            let frame = observe(s, 9);
+            assert_ne!(frame, observe(s, 10));
+            assert_eq!(frame, observe(s, 9));
+            let mean = frame.iter().map(|&p| p as f32).sum::<f32>() / frame.len() as f32;
+            assert!((mean - target).abs() < 0.7);
+        }
+    }
 
     #[test]
     fn varied_grid_breaks_bias_correlation() {

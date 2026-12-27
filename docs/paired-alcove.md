@@ -42,3 +42,23 @@ For the two-square direction estimate, single-JPEG comparisons and the varied st
 | 1614, 1615 | Sustained tilt or stalled tread progress | Stop without another attempt |
 
 A single overall percentage mixes intentional stops, different sensing paths and one unresolved miss. Keep the original partial-contact case and long-strip miss visible alongside the zero-to-full cases. Compare both detectors and inspect the trace before interpreting any change as a physical improvement.
+
+## Stressing the camera with less light
+
+The stream and varied suites accept `--sensor=full`, `--sensor=half`, `--sensor=third` or `--sensor=quarter`. The default stream uses full signal. The [loopback service test](short-survey.md) also accepts these options. Choose one to render at the body's 400 × 300 pixels. Omitting it in loopback preserves the original 320 × 240 fixture.
+
+```sh
+target/release/vector-sim --stream-approach --sensor=half --report half.json
+node scripts/test-dock-cycles.mjs target/release/vector-brain target/release/vector-sim --short-survey --require-tag --field-tray --no-stripe --sensor=half --trace
+```
+
+Each stress profile scales rendered RGB before the one quality-62 JPEG pass. A changing offset per exposure and a fixed offset at each pixel perturb all three channels together. The independent random generators preserve the underlying motion and room draws. Keep the same seed and mount for comparisons.
+
+| Profile | Signal multiplier | Temporal noise σ | Fixed noise σ |
+| --- | ---: | ---: | ---: |
+| full | 1 | 0 | 0 |
+| half | 0.50 | 7.6 | 2.4 |
+| third | 0.33 | 7.2 | 2.6 |
+| quarter | 0.25 | 6.6 | 2.7 |
+
+These are additional noise levels, in 8-bit intensity units before clipping. They approximate the scale of fluctuations in stationary recordings. The renderer also contributes its own noise. Ambient telemetry, exposure control and visor policy remain unchanged. The profiles cannot predict a physical lux threshold. The simulator evaluates single images. The service test passes the JPEGs through the normal camera pipeline, including stationary averaging.
