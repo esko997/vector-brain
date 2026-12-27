@@ -2516,6 +2516,14 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
             }
         };
 
+        if cfg.trace && mode == AutonomyMode::ReturningHome {
+            println!(
+                "home t={} map=({:.1},{:.1},{:+.1}) next={:?} range={:?} ground=({:.1},{:.1},{:+.1}) touch={} trip={:?} request={:?} brake={}",
+                now_ms, map.pose.x_mm, map.pose.y_mm, map.pose.yaw_rad.to_degrees(),
+                waypoints.front(), telem.prox.filtered_range_mm(), true_x, true_y, true_yaw.to_degrees(),
+                collided_this_tick, telem.safety_trip, act.motors.map(|m| (m.0, m.1)), act.stop_motors,
+            );
+        }
         if cfg.trace && (tick % 5 == 0 || act.log.is_some()) {
             println!(
                 "t={:4.1}s mode={:?} stg={} pos=({:.0},{:.0}) yaw={:+.0}deg det={} gl={} src={} cx={:+.2} d={:.0} p3={} slip={} ir={:?} power={:.2} cmd=({:+.2},{:+.2}) log={:?}",
