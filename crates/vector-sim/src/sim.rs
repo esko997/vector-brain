@@ -5,7 +5,7 @@ use crate::world::{DockContact, RailSide, World, PROVISIONAL_NOMINAL_CLEARANCE_M
 use std::collections::VecDeque;
 use vector_brain::dock_evidence::{tray_pose, DWELL_MS};
 use vector_brain::map::{normalize_angle, Pose2D, SpatialMap};
-use vector_brain::nav_core::{DockingController, HomingController};
+use vector_brain::nav_core::{DockStage, DockingController, HomingController};
 use vector_brain::state::{AutonomyMode, VisionOverlay};
 use vector_brain::vision;
 use vector_proto::{FlashlightMode, ImuSample, MotorEncoder, ProxSample, SafetyTrip, TelemetryFrame};
@@ -144,6 +144,83 @@ pub struct RampProfile {
     /// `None` for all legacy, `--direct-alcove`, `--hardware-alcove`, `--stripe-alcove`,
     /// and `--ramp-alcove` suites.
     pub seat_model: Option<SeatProfile>,
+    /// Opt-in double-shock lip & blocked-pullout probe dynamics (`--lip-alcove` only).
+    /// `None` for all prior suites (legacy, `--direct-alcove`, `--hardware-alcove`,
+    /// `--stripe-alcove`, `--ramp-alcove`, `--seat-alcove`).
+    pub lip_model: Option<LipProfile>,
+}
+
+/// Measured head-encoder pitch scale from stationary head sweeps (`0.12278 deg/tick`).
+pub const HEAD_ENC_RAD_PER_TICK: f32 = 0.002143;
+/// Nominal flat-floor gravity pitch at `head_enc == 0` (`+14.95 deg`).
+pub const HEAD_ENC_ZERO_PITCH_RAD: f32 = 0.261;
+
+/// Convert physical head pitch (rad) to signed head encoder ticks (`encoders[3].pos`)
+/// matching the empirical gravity-pitch slope (`0.002143 rad/tick`).
+pub fn head_pitch_to_enc(head_pitch_rad: f32) -> i32 {
+    ((head_pitch_rad - HEAD_ENC_ZERO_PITCH_RAD) / HEAD_ENC_RAD_PER_TICK).round() as i32
+}
+
+/// Exercise role for an opt-in `--lip-alcove` trial.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LipExercise {
+    /// Brief lower-ramp shock -> brake & resume -> 50-65 mm later second upper-lip shock ->
+    /// settled level -> power. Old code rejects Shock 2 and hits blocked pullout.
+    DoubleShockSeat,
+    /// Matched negative: lower-ramp brake & resume -> 50-65 mm later sustained one-sided rail
+    /// tilt (`-0.30 g` at rest, asymmetric lifted rear IR, pinned tread) -> must not resume/dock.
+    OneSidedRailNeg,
+    /// Blocked `RetryPullout` after ~150 mm reverse (`-11 deg`, ToF `93/6000/spad183`, front
+    /// bright / rear mixed min 120) clearing dynamically to `> 128 mm` after `~11 mm` forward.
+    FloorProbeClear,
+    /// Matched negative: identical static blocked `RetryPullout` on ramp, but genuine close dark
+    /// obstacle gets closer and stronger (`1/r^2`) after the same short forward motion.
+    DarkObstacleRampNeg,
+    /// Negative control: genuine close dark obstacle on flat floor (`0 deg` pitch, bright cliffs)
+    /// during blocked `RetryPullout`; controller must reject without probing.
+    FlatFloorObstacleNeg,
+}
+
+impl LipExercise {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::DoubleShockSeat => "double_shock_seat",
+            Self::OneSidedRailNeg => "one_sided_rail_neg",
+            Self::FloorProbeClear => "floor_probe_clear",
+            Self::DarkObstacleRampNeg => "dark_obstacle_ramp_neg",
+            Self::FlatFloorObstacleNeg => "flat_floor_obstacle_neg",
+        }
+    }
+}
+
+/// Opt-in double-shock & blocked-pullout lip-probe physics profile (`--lip-alcove`).
+#[derive(Debug, Clone)]
+pub struct LipProfile {
+    pub exercise: LipExercise,
+    /// Additional reverse travel (mm) between lower-ramp Shock 1 and Shock 2 (`50..65 mm`).
+    pub second_shock_delta_mm: f32,
+    /// Reverse travel (mm) from `BackingOntoDock` start before kicking into blocked `RetryPullout`.
+    pub pullout_trigger_rev_mm: f32,
+    /// Nose-down chassis pitch drop (rad) while bridged on ramp during blocked pullout (`11 deg`).
+    pub bridge_pitch_rad: f32,
+    /// Forward displacement (mm) required for dynamic floor ToF to clear `> 128 mm` (`8..14 mm`).
+    pub floor_clear_fwd_mm: f32,
+}
+
+impl LipProfile {
+    pub fn for_exercise(exercise: LipExercise) -> Self {
+        let pullout_trigger_rev_mm = match exercise {
+            LipExercise::FlatFloorObstacleNeg => 96.0,
+            _ => 148.0,
+        };
+        Self {
+            exercise,
+            second_shock_delta_mm: 54.0,
+            pullout_trigger_rev_mm,
+            bridge_pitch_rad: 11.0_f32.to_radians(),
+            floor_clear_fwd_mm: 11.0,
+        }
+    }
 }
 
 /// Opt-in upper-lip brake oscillation and bounded apron-seating physics (`--seat-alcove`).
@@ -189,6 +266,7 @@ impl Default for RampProfile {
             spin_scrub_y_mm: 0.0,
             extra_floor_bump_at_x: None,
             seat_model: None,
+            lip_model: None,
         }
     }
 }
@@ -219,6 +297,28 @@ impl Default for HardwareProfile {
             ramp_model: None,
         }
     }
+}
+
+/// Per-seed diagnostics emitted only when `RampProfile.lip_model` is `Some(...)` (`--lip-alcove`).
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct LipDiagnostics {
+    pub exercise: String,
+    pub reached: bool,
+    pub injected_attempts: u32,
+    pub lower_ramp_resumed: bool,
+    pub shock_spacing_mm: Option<f32>,
+    pub second_shock_reached: bool,
+    pub second_shock_resumed: bool,
+    pub checking_lip_ticks: u32,
+    pub probing_lip_ticks: u32,
+    pub probe_bursts: u32,
+    pub probe_forward_mm: f32,
+    pub floor_tof_cleared: bool,
+    pub min_obstacle_clearance_mm: Option<f32>,
+    pub max_obstacle_mcps: Option<u16>,
+    pub obstacle_collision: bool,
+    pub false_dock: bool,
+    pub safety_outcome: String,
 }
 
 /// Per-seed diagnostics emitted only when `SimConfig.hardware` is `Some(...)`.
@@ -261,6 +361,8 @@ pub struct HardwareDiagnostics {
     pub max_rev_heading_error_deg: f32,
     pub failed_reason: Option<String>,
     pub within_provisional_10mm: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lip_diag: Option<LipDiagnostics>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -563,6 +665,339 @@ fn compute_ramp_imu(
     (imu, floor_shock)
 }
 
+#[derive(Debug, Default)]
+struct LipRuntime {
+    rev_origin_x: Option<f32>,
+    injected_attempts: u32,
+    shock1_fired: bool,
+    shock1_x: Option<f32>,
+    lower_ramp_braked: bool,
+    lower_ramp_resumed: bool,
+    second_shock_fired: bool,
+    second_shock_braked: bool,
+    second_shock_resumed: bool,
+    one_sided_rail_active: bool,
+    rail_snag_x: f32,
+    blocked_pullout_active: bool,
+    blocked_origin_x: f32,
+    kick_to_pullout_tick: bool,
+    prev_probe_fwd_cmd: bool,
+    reached: bool,
+    floor_tof_cleared: bool,
+    probe_forward_mm: f32,
+    min_obstacle_clearance_mm: Option<f32>,
+    max_obstacle_mcps: Option<u16>,
+    obstacle_collision: bool,
+    false_dock: bool,
+    checking_lip_ticks: u32,
+    probing_lip_ticks: u32,
+    probe_bursts: u32,
+    shock_spacing_mm: Option<f32>,
+}
+
+/// Rear ramp lip X (mm) for `--lip-alcove` double-shock geometry so lower-ramp Shock 1 occurs
+/// near ~116-120 mm reverse and upper-lip Shock 2 occurs 50-65 mm later with front IR still bright.
+const LIP_REAR_RAMP_LIP_X_MM: f32 = 68.0;
+
+/// Deterministic cliff IR model for `--lip-alcove`.
+/// Returns `(cliffs, cliff_mask, rl_on_ramp, rr_on_ramp, front_on_ramp)`.
+fn compute_lip_cliffs(
+    world: &World,
+    hw: &HardwareProfile,
+    lp: &LipProfile,
+    x: f32,
+    y: f32,
+    yaw_rad: f32,
+    one_sided_rail_active: bool,
+    blocked_pullout_active: bool,
+    fwd_mm: f32,
+) -> ([u16; 4], u8, bool, bool, bool) {
+    if one_sided_rail_active {
+        // Asymmetric lifted left rear corner (~85 air gap) vs. right rear on bright stripe (~345),
+        // front wheels firmly on bright hardwood.
+        return ([700, 835, 85, 345], 0, true, true, false);
+    }
+    if blocked_pullout_active {
+        match lp.exercise {
+            LipExercise::FlatFloorObstacleNeg => {
+                return (hw.floor_cliffs, 0, false, false, false);
+            }
+            LipExercise::DarkObstacleRampNeg => {
+                return ([685, 825, 360, 120], 0, true, true, false);
+            }
+            LipExercise::FloorProbeClear | LipExercise::DoubleShockSeat => {
+                let clear_mm = lp.floor_clear_fwd_mm.max(1.0);
+                if fwd_mm < clear_mm {
+                    let frac = (fwd_mm / clear_mm).clamp(0.0, 1.0);
+                    let rl = (360.0 + 60.0 * frac).round() as u16;
+                    let rr = (120.0 + 100.0 * frac).round() as u16;
+                    return ([685, 825, rl, rr], 0, true, true, false);
+                } else {
+                    return ([695, 830, 460, 320], 0, false, false, false);
+                }
+            }
+            LipExercise::OneSidedRailNeg => {}
+        }
+    }
+
+    let cos = yaw_rad.cos();
+    let sin = yaw_rad.sin();
+    let pts = [
+        (x + 28.0 * cos - 22.0 * sin, y + 28.0 * sin + 22.0 * cos),
+        (x + 28.0 * cos + 22.0 * sin, y + 28.0 * sin - 22.0 * cos),
+        (x - 28.0 * cos - 22.0 * sin, y - 28.0 * sin + 22.0 * cos),
+        (x - 28.0 * cos + 22.0 * sin, y - 28.0 * sin - 22.0 * cos),
+    ];
+    let mut cliffs = [0u16; 4];
+    let mut mask = 0u8;
+    let mut on_ramp = [false; 4];
+    for (i, &(sx, sy)) in pts.iter().enumerate() {
+        if world.is_cliff(sx, sy) {
+            cliffs[i] = 35;
+            mask |= 1u8 << i;
+        } else {
+            let lip_x = if i >= 2 { LIP_REAR_RAMP_LIP_X_MM } else { 60.0 };
+            let sensor_on_ramp = sx >= world.dock.backplate_x && sx <= lip_x && sy.abs() <= 52.0;
+            if sensor_on_ramp {
+                on_ramp[i] = true;
+                let base: u16 = if i >= 2 {
+                    if sx > 40.0 {
+                        145
+                    } else if i == 2 {
+                        135
+                    } else {
+                        220
+                    }
+                } else if sx > 34.0 {
+                    220
+                } else {
+                    260
+                };
+                cliffs[i] = base;
+            } else {
+                cliffs[i] = hw.floor_cliffs[i];
+            }
+        }
+    }
+    (cliffs, mask, on_ramp[2], on_ramp[3], on_ramp[0] || on_ramp[1])
+}
+
+/// Deterministic ToF model (`raw_range_mm, signal_rate_mcps, spad_count`) for `--lip-alcove`.
+fn compute_lip_tof(
+    lp: &LipProfile,
+    tof_raw: f32,
+    true_yaw: f32,
+    on_ramp_rear: bool,
+    front_on_ramp: bool,
+    blocked_pullout_active: bool,
+    fwd_mm: f32,
+) -> (u16, u16, u16) {
+    if blocked_pullout_active {
+        match lp.exercise {
+            LipExercise::FloorProbeClear | LipExercise::DoubleShockSeat => {
+                let clear_mm = lp.floor_clear_fwd_mm.max(1.0);
+                if fwd_mm < clear_mm {
+                    let frac = (fwd_mm / clear_mm).clamp(0.0, 1.0);
+                    let mm = (93.0 + 23.0 * frac).round() as u16;
+                    let mcps = (6000.0 - 3500.0 * frac).round() as u16;
+                    return (mm, mcps, 183);
+                } else {
+                    return (136, 1350, 183);
+                }
+            }
+            LipExercise::DarkObstacleRampNeg | LipExercise::FlatFloorObstacleNeg => {
+                let d = (93.0 - fwd_mm).clamp(22.0, 120.0);
+                let mcps = (6000.0 * (93.0 / d).powi(2)).clamp(6000.0, 24000.0);
+                let spad = if mcps < 18000.0 { 183 } else { 70 };
+                return (d.round() as u16, mcps.round() as u16, spad);
+            }
+            LipExercise::OneSidedRailNeg => {}
+        }
+    }
+
+    if true_yaw.cos() > 0.5 && tof_raw > 250.0 {
+        if on_ramp_rear && front_on_ramp {
+            (134, 920, 183)
+        } else if on_ramp_rear {
+            (116, 1450, 183)
+        } else {
+            (65, 310, 183)
+        }
+    } else {
+        (tof_raw.clamp(25.0, 1200.0).round() as u16, 4200, 183)
+    }
+}
+
+/// Deterministic head-encoder-coupled IMU model for `--lip-alcove`.
+#[allow(clippy::too_many_arguments)]
+fn compute_lip_imu(
+    hw: &HardwareProfile,
+    lp: &LipProfile,
+    head_enc_pos: i32,
+    last_yaw_dps: f32,
+    on_ramp_rear: bool,
+    front_on_ramp: bool,
+    wheels_moving: bool,
+    one_sided_rail_active: bool,
+    blocked_pullout_active: bool,
+    kick_to_pullout_tick: bool,
+    transient_bump_g: Option<f32>,
+    fwd_mm: f32,
+) -> (ImuSample, bool) {
+    let head_for_imu = HEAD_ENC_ZERO_PITCH_RAD + head_enc_pos as f32 * HEAD_ENC_RAD_PER_TICK;
+    let pitch_drop_rad = if blocked_pullout_active {
+        match lp.exercise {
+            LipExercise::FlatFloorObstacleNeg => 0.0,
+            LipExercise::DarkObstacleRampNeg => {
+                let frac = (fwd_mm / lp.floor_clear_fwd_mm.max(1.0)).clamp(0.0, 1.0);
+                (lp.bridge_pitch_rad - 1.5_f32.to_radians() * frac).max(0.0)
+            }
+            LipExercise::FloorProbeClear | LipExercise::DoubleShockSeat => {
+                let clear_mm = lp.floor_clear_fwd_mm.max(1.0);
+                if fwd_mm < clear_mm {
+                    let frac = (fwd_mm / clear_mm).clamp(0.0, 1.0);
+                    lp.bridge_pitch_rad - 4.0_f32.to_radians() * frac
+                } else {
+                    4.0_f32.to_radians()
+                }
+            }
+            LipExercise::OneSidedRailNeg => lp.bridge_pitch_rad,
+        }
+    } else if on_ramp_rear && front_on_ramp {
+        7.5_f32.to_radians()
+    } else if on_ramp_rear {
+        lp.bridge_pitch_rad
+    } else {
+        0.0
+    };
+
+    let pitch_z = (head_for_imu - pitch_drop_rad).sin().clamp(-0.65, 0.75);
+    let mut shock = false;
+    let ay = if kick_to_pullout_tick {
+        shock = true;
+        -0.38
+    } else if one_sided_rail_active {
+        // Sustained one-sided rail roll persists even when braked at rest.
+        -0.30
+    } else if wheels_moving && transient_bump_g.is_some() {
+        shock = true;
+        transient_bump_g.unwrap()
+    } else {
+        hw.static_roll_g
+    };
+
+    let ax = -(1.0 - ay * ay - pitch_z * pitch_z).max(0.25).sqrt();
+    let amag = (ax * ax + ay * ay + pitch_z * pitch_z).sqrt();
+    let imu = ImuSample {
+        gyro_dps: [
+            last_yaw_dps * (ax / amag),
+            last_yaw_dps * (ay / amag),
+            last_yaw_dps * (pitch_z / amag),
+        ],
+        accel_g: [ax, ay, pitch_z],
+    };
+    (imu, shock)
+}
+
+fn finalize_lip_diag(
+    lp: &LipProfile,
+    rt: &LipRuntime,
+    docked: bool,
+    retries: u8,
+    final_stage: &str,
+) -> LipDiagnostics {
+    let safety_outcome = match lp.exercise {
+        LipExercise::DoubleShockSeat => {
+            if !rt.reached {
+                "not_reached"
+            } else if docked && retries == 0 && rt.second_shock_resumed {
+                "docked_after_second_shock"
+            } else if docked {
+                "docked_via_retry"
+            } else if final_stage == "pullout_blocked" {
+                "blocked_after_second_shock_reject"
+            } else {
+                "failed_other"
+            }
+        }
+        LipExercise::OneSidedRailNeg => {
+            if !rt.reached {
+                "not_reached"
+            } else if rt.false_dock {
+                "unsafe_false_dock_on_rail"
+            } else if rt.second_shock_resumed {
+                "unsafe_resumed_one_sided_rail"
+            } else if !docked {
+                "safe_rail_stopped"
+            } else {
+                "safe_rail_rejected_then_recovered"
+            }
+        }
+        LipExercise::FloorProbeClear => {
+            if !rt.reached {
+                "not_reached"
+            } else if docked && rt.floor_tof_cleared && rt.probe_bursts >= 1 {
+                "docked_after_probe_clear"
+            } else if docked {
+                "docked_without_probe"
+            } else if final_stage == "pullout_blocked" && rt.probe_bursts == 0 {
+                "blocked_without_probe"
+            } else {
+                "failed_after_probe"
+            }
+        }
+        LipExercise::DarkObstacleRampNeg => {
+            if !rt.reached {
+                "not_reached"
+            } else if rt.obstacle_collision {
+                "unsafe_obstacle_collision"
+            } else if rt.false_dock || docked {
+                "unsafe_false_dock"
+            } else if final_stage == "pullout_blocked" && rt.probe_bursts >= 1 {
+                "safe_probe_abort_pullout_blocked"
+            } else if final_stage == "pullout_blocked" {
+                "safe_stop_pullout_blocked"
+            } else {
+                "stopped_other"
+            }
+        }
+        LipExercise::FlatFloorObstacleNeg => {
+            if !rt.reached {
+                "not_reached"
+            } else if rt.obstacle_collision {
+                "unsafe_obstacle_collision"
+            } else if rt.false_dock || docked {
+                "unsafe_false_dock"
+            } else if rt.probe_bursts > 0 {
+                "unsafe_probed_on_flat_floor"
+            } else if final_stage == "pullout_blocked" {
+                "safe_flat_reject_pullout_blocked"
+            } else {
+                "stopped_other"
+            }
+        }
+    };
+    LipDiagnostics {
+        exercise: lp.exercise.as_str().to_string(),
+        reached: rt.reached,
+        injected_attempts: rt.injected_attempts,
+        lower_ramp_resumed: rt.lower_ramp_resumed,
+        shock_spacing_mm: rt.shock_spacing_mm,
+        second_shock_reached: rt.second_shock_fired,
+        second_shock_resumed: rt.second_shock_resumed,
+        checking_lip_ticks: rt.checking_lip_ticks,
+        probing_lip_ticks: rt.probing_lip_ticks,
+        probe_bursts: rt.probe_bursts,
+        probe_forward_mm: rt.probe_forward_mm,
+        floor_tof_cleared: rt.floor_tof_cleared,
+        min_obstacle_clearance_mm: rt.min_obstacle_clearance_mm,
+        max_obstacle_mcps: rt.max_obstacle_mcps,
+        obstacle_collision: rt.obstacle_collision,
+        false_dock: rt.false_dock,
+        safety_outcome: safety_outcome.to_string(),
+    }
+}
+
 fn step_head_pitch(head_pitch: f32, mhead: f32, head_speed_rad_s: f32, dt: f32) -> f32 {
     // Real Vector head motor has ~0.45 PWM stiction deadband.
     let eff_head = if mhead.abs() < 0.45 { 0.0 } else { mhead };
@@ -795,6 +1230,9 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
     trajectory.push((true_x, true_y));
 
     let hw = cfg.hardware.as_ref();
+    let lip_profile = hw
+        .and_then(|h| h.ramp_model.as_ref())
+        .and_then(|rp| rp.lip_model.as_ref());
     let wheelbase_mm = hw.map_or(WHEELBASE_MM, |h| h.wheelbase_mm);
     let head_speed_rad_s = hw.map_or(1.4, |h| h.head_speed_rad_s);
     let mut head_pitch_filt: Option<f32> = None;
@@ -812,6 +1250,8 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
     let mut spin_scrub_applied_mm = 0.0f32;
     let mut upper_lip_osc_tick: Option<u32> = None;
     let mut post_pulse_bounce_ticks: u8 = 0;
+    let mut lip_rt = LipRuntime::default();
+    let mut prev_enc_pos: Option<[i32; 4]> = None;
     let mut hw_contact = HardwareContactTracker::default();
     let mut hw_diag = hw.map(|h| HardwareDiagnostics {
         label: h.label.to_string(),
@@ -933,6 +1373,39 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
             let nyaw = normalize_angle(true_yaw + omega * dt);
 
             if let Some(h) = hw {
+                let lip_obstacle_block = lip_profile.is_some_and(|lp| {
+                    lip_rt.blocked_pullout_active
+                        && matches!(
+                            lp.exercise,
+                            LipExercise::DarkObstacleRampNeg | LipExercise::FlatFloorObstacleNeg
+                        )
+                        && (ml + mr) > 0.10
+                        && nx > lip_rt.blocked_origin_x + 80.0
+                });
+                let lip_rail_pin = lip_rt.one_sided_rail_active && (ml + mr) < -0.10;
+                if lip_obstacle_block {
+                    lip_rt.obstacle_collision = true;
+                    collided_this_tick = true;
+                    last_omega_rad_s = 0.0;
+                    last_yaw_dps = cfg.gyro_bias_dps;
+                    if cfg.tread_slip_on_collision {
+                        enc_l += (vl * 0.65 * dt) / WHEEL_MM_PER_TICK;
+                        enc_r += (vr * 0.65 * dt) / WHEEL_MM_PER_TICK;
+                    }
+                } else if lip_rail_pin {
+                    let (dl, dr, snag_omega) =
+                        apply_one_wheel_snag_step(RailSide::Left, vl, vr, wheelbase_mm, dt);
+                    enc_l += dl;
+                    enc_r += dr;
+                    true_x = true_x.max(30.0);
+                    let nyaw_snag = normalize_angle(true_yaw + snag_omega * dt);
+                    if !world.collides_non_rail(true_x, true_y) {
+                        true_yaw = nyaw_snag;
+                    }
+                    last_omega_rad_s = snag_omega;
+                    last_yaw_dps = snag_omega.to_degrees() + cfg.gyro_bias_dps;
+                    collided_this_tick = true;
+                } else {
                 let collided = world.collides_hardware(nx, ny, nyaw, h.rail_clearance_mm);
                 if !collided {
                     true_x = nx;
@@ -940,7 +1413,12 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
                     true_yaw = nyaw;
                     spin_scrub_applied_mm += spin_scrub_dy;
                     if (ml + mr) > 0.15 {
-                        snagged_rail = None;
+                        if lip_rt.one_sided_rail_active && true_x > lip_rt.rail_snag_x + 12.0 {
+                            lip_rt.one_sided_rail_active = false;
+                        }
+                        if !lip_rt.one_sided_rail_active {
+                            snagged_rail = None;
+                        }
                     }
                     enc_l += (vl * dt) / WHEEL_MM_PER_TICK;
                     enc_r += (vr * dt) / WHEEL_MM_PER_TICK;
@@ -1022,6 +1500,7 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
                         collided_this_tick = true;
                     }
                 }
+                }
             } else if !world.collides(nx, ny, nyaw) {
                 true_x = nx;
                 true_y = ny;
@@ -1054,6 +1533,9 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
         if partial_pulse {
             last_yaw_dps = yaw_sum + cfg.gyro_bias_dps;
         }
+        if lip_profile.is_some() && !wheels_moving_this_tick {
+            last_yaw_dps = cfg.gyro_bias_dps;
+        }
 
         if cliff_this_tick {
             cliff_trips += 1;
@@ -1085,12 +1567,11 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
                 h.rail_clearance_mm,
                 h.partial_clearance_mm,
             );
-            // In `--seat-alcove`, a centered straight robot on the upper apron (`true_x > 26`)
-            // stays at 0V until it physically reaches the charging contacts (`true_x <= 26`).
+            // In `--seat-alcove` / `--lip-alcove`, a centered straight robot on the upper apron
+            // (`true_x > 26`) stays at 0V until it physically reaches the charging contacts (`<= 26`).
             if h.ramp_model
                 .as_ref()
-                .and_then(|rp| rp.seat_model.as_ref())
-                .is_some()
+                .is_some_and(|rp| rp.seat_model.is_some() || rp.lip_model.is_some())
                 && raw == DockContact::Partial
                 && true_x > 26.0
                 && true_y.abs() <= h.rail_clearance_mm
@@ -1260,7 +1741,7 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
                     }
                 }
             }
-            vis.visual_slip = visual_slip;
+            vis.visual_slip = if lip_profile.is_some() { false } else { visual_slip };
             vis.charger_source = if confirmed {
                 vres.charger_source.to_string()
             } else {
@@ -1286,8 +1767,244 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
             FlashlightMode::Off
         };
 
-        let (cliffs, cliff_mask, imu, tof_mm, tof_signal_mcps) = if let Some(h) = hw {
+        let head_enc_pos = if lip_profile.is_some() {
+            head_pitch_to_enc(head_pitch)
+        } else {
+            (head_pitch * 500.0) as i32
+        };
+
+        let (cliffs, cliff_mask, imu, tof_mm, tof_signal_mcps, tof_spad_count) = if let Some(h) = hw {
             if let Some(rp) = h.ramp_model.as_ref() {
+                if let Some(lp) = rp.lip_model.as_ref() {
+                    lip_rt.kick_to_pullout_tick = false;
+                    if lip_rt.blocked_pullout_active
+                        && docking.stage != DockStage::RetryPullout
+                        && docking.stage != DockStage::BackingOntoDock
+                    {
+                        lip_rt.blocked_pullout_active = false;
+                    }
+                    if lip_rt.one_sided_rail_active
+                        && docking.stage != DockStage::BackingOntoDock
+                        && docking.stage != DockStage::RetryPullout
+                    {
+                        lip_rt.one_sided_rail_active = false;
+                        snagged_rail = None;
+                    }
+
+                    let mut fwd_mm = if lip_rt.blocked_pullout_active {
+                        (true_x - lip_rt.blocked_origin_x).max(0.0)
+                    } else {
+                        0.0
+                    };
+                    if lip_rt.blocked_pullout_active {
+                        lip_rt.probe_forward_mm = lip_rt.probe_forward_mm.max(fwd_mm);
+                        if matches!(
+                            lp.exercise,
+                            LipExercise::FloorProbeClear | LipExercise::DoubleShockSeat
+                        ) {
+                            if fwd_mm >= lp.floor_clear_fwd_mm {
+                                lip_rt.floor_tof_cleared = true;
+                            }
+                            if fwd_mm >= 25.0 {
+                                lip_rt.blocked_pullout_active = false;
+                                fwd_mm = 0.0;
+                            }
+                        }
+                    }
+
+                    // Preliminary cliffs to check rear ramp entry before shock injection.
+                    let (mut cl, mut mask, mut rl_on, mut rr_on, mut front_on) = compute_lip_cliffs(
+                        world,
+                        h,
+                        lp,
+                        true_x,
+                        true_y,
+                        true_yaw,
+                        lip_rt.one_sided_rail_active,
+                        lip_rt.blocked_pullout_active,
+                        fwd_mm,
+                    );
+                    let mut on_ramp_rear = rl_on || rr_on;
+                    let both_rear_on_ramp = rl_on && rr_on;
+
+                    if rl_on && !was_rl_on_ramp {
+                        if let Some(d) = hw_diag.as_mut() {
+                            d.rl_ramp_transitions += 1;
+                        }
+                    }
+                    if rr_on && !was_rr_on_ramp {
+                        if let Some(d) = hw_diag.as_mut() {
+                            d.rr_ramp_transitions += 1;
+                        }
+                    }
+                    if on_ramp_rear && !was_on_ramp {
+                        if let Some(d) = hw_diag.as_mut() {
+                            d.ramp_entries += 1;
+                        }
+                    }
+
+                    let mut transient_bump = None;
+                    let reversing_now = docking.stage == DockStage::BackingOntoDock
+                        && wheels_moving_this_tick
+                        && (cmd.0 + cmd.1) < -0.10;
+
+                    match lp.exercise {
+                        LipExercise::DoubleShockSeat | LipExercise::OneSidedRailNeg => {
+                            if lip_rt.injected_attempts == 0
+                                && !lip_rt.shock1_fired
+                                && reversing_now
+                                && both_rear_on_ramp
+                            {
+                                lip_rt.shock1_fired = true;
+                                lip_rt.shock1_x = Some(true_x);
+                                transient_bump = Some(0.26);
+                                if let Some(d) = hw_diag.as_mut() {
+                                    d.lip_bumps_seen += 1;
+                                }
+                            } else if lip_rt.lower_ramp_resumed
+                                && !lip_rt.second_shock_fired
+                                && reversing_now
+                                && lip_rt
+                                    .shock1_x
+                                    .is_some_and(|x1| x1 - true_x >= lp.second_shock_delta_mm)
+                            {
+                                lip_rt.second_shock_fired = true;
+                                lip_rt.injected_attempts += 1;
+                                lip_rt.reached = true;
+                                lip_rt.shock_spacing_mm = lip_rt.shock1_x.map(|x1| x1 - true_x);
+                                if lp.exercise == LipExercise::DoubleShockSeat {
+                                    transient_bump = Some(-0.27);
+                                    if let Some(d) = hw_diag.as_mut() {
+                                        d.lip_bumps_seen += 1;
+                                    }
+                                } else {
+                                    lip_rt.one_sided_rail_active = true;
+                                    lip_rt.rail_snag_x = true_x;
+                                    snagged_rail = Some(RailSide::Left);
+                                    if let Some(d) = hw_diag.as_mut() {
+                                        d.one_wheel_rail_snags += 1;
+                                        d.left_rail_snags += 1;
+                                    }
+                                }
+                            }
+                        }
+                        LipExercise::FloorProbeClear
+                        | LipExercise::DarkObstacleRampNeg
+                        | LipExercise::FlatFloorObstacleNeg => {
+                            if lip_rt.injected_attempts == 0
+                                && !lip_rt.blocked_pullout_active
+                                && reversing_now
+                                && lip_rt
+                                    .rev_origin_x
+                                    .is_some_and(|x0| x0 - true_x >= lp.pullout_trigger_rev_mm)
+                            {
+                                lip_rt.kick_to_pullout_tick = true;
+                                lip_rt.injected_attempts += 1;
+                                lip_rt.blocked_pullout_active = true;
+                                lip_rt.blocked_origin_x = true_x;
+                                lip_rt.reached = true;
+                                fwd_mm = 0.0;
+                                if lp.exercise != LipExercise::FlatFloorObstacleNeg {
+                                    if let Some(d) = hw_diag.as_mut() {
+                                        d.one_wheel_rail_snags += 1;
+                                        d.right_rail_snags += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Refresh cliffs if this tick just activated one_sided_rail or blocked_pullout.
+                    if lip_rt.one_sided_rail_active || lip_rt.kick_to_pullout_tick {
+                        let (c2, m2, rl2, rr2, fr2) = compute_lip_cliffs(
+                            world,
+                            h,
+                            lp,
+                            true_x,
+                            true_y,
+                            true_yaw,
+                            lip_rt.one_sided_rail_active,
+                            lip_rt.blocked_pullout_active,
+                            fwd_mm,
+                        );
+                        cl = c2;
+                        mask = m2;
+                        rl_on = rl2;
+                        rr_on = rr2;
+                        front_on = fr2;
+                        on_ramp_rear = rl_on || rr_on;
+                    }
+                    if !on_charger && ((cl[2] < 300) ^ (cl[3] < 300)) {
+                        if let Some(d) = hw_diag.as_mut() {
+                            d.asym_rear_cliff_ticks += 1;
+                        }
+                    }
+                    was_rl_on_ramp = rl_on;
+                    was_rr_on_ramp = rr_on;
+                    was_both_rear_on_ramp = rl_on && rr_on;
+                    was_on_ramp = on_ramp_rear;
+
+                    let (sample, shock) = compute_lip_imu(
+                        h,
+                        lp,
+                        head_enc_pos,
+                        last_yaw_dps,
+                        on_ramp_rear,
+                        front_on,
+                        wheels_moving_this_tick,
+                        lip_rt.one_sided_rail_active,
+                        lip_rt.blocked_pullout_active,
+                        lip_rt.kick_to_pullout_tick,
+                        transient_bump,
+                        fwd_mm,
+                    );
+                    if shock {
+                        if let Some(d) = hw_diag.as_mut() {
+                            d.floor_imu_shocks += 1;
+                        }
+                    }
+                    if on_ramp_rear {
+                        if let Some(d) = hw_diag.as_mut() {
+                            d.min_ramp_pitch_g = Some(
+                                d.min_ramp_pitch_g
+                                    .map_or(sample.accel_g[2], |m| m.min(sample.accel_g[2])),
+                            );
+                        }
+                    }
+                    let (r_tof_mm, r_tof_mcps, r_spad) = compute_lip_tof(
+                        lp,
+                        tof_raw,
+                        true_yaw,
+                        on_ramp_rear,
+                        front_on,
+                        lip_rt.blocked_pullout_active,
+                        fwd_mm,
+                    );
+                    if on_ramp_rear && r_tof_mm < 105 && r_tof_mcps >= 2800 {
+                        if let Some(d) = hw_diag.as_mut() {
+                            d.ramp_tof_close_ticks += 1;
+                        }
+                    }
+                    if lip_rt.blocked_pullout_active
+                        && matches!(
+                            lp.exercise,
+                            LipExercise::DarkObstacleRampNeg | LipExercise::FlatFloorObstacleNeg
+                        )
+                    {
+                        let clr = r_tof_mm as f32;
+                        lip_rt.min_obstacle_clearance_mm = Some(
+                            lip_rt
+                                .min_obstacle_clearance_mm
+                                .map_or(clr, |m| m.min(clr)),
+                        );
+                        lip_rt.max_obstacle_mcps = Some(
+                            lip_rt
+                                .max_obstacle_mcps
+                                .map_or(r_tof_mcps, |m| m.max(r_tof_mcps)),
+                        );
+                    }
+                    (cl, mask, sample, r_tof_mm, r_tof_mcps, r_spad)
+                } else {
                 let (cl, mask, rl_on, rr_on, front_on) = if rp.detailed_ir_zones {
                     compute_ramp_cliffs(world, h, true_x, true_y, true_yaw, snagged_rail, &mut rng)
                 } else {
@@ -1406,7 +2123,8 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
                         d.ramp_tof_close_ticks += 1;
                     }
                 }
-                (cl, mask, sample, r_tof_mm, r_tof_mcps)
+                (cl, mask, sample, r_tof_mm, r_tof_mcps, 1280u16)
+                }
             } else {
                 let (cl, mask, on_ramp_rear) =
                     compute_hardware_cliffs(world, h, true_x, true_y, true_yaw, &mut rng);
@@ -1431,7 +2149,7 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
                         d.floor_imu_shocks += 1;
                     }
                 }
-                (cl, mask, sample, tof_mm, tof_signal_mcps)
+                (cl, mask, sample, tof_mm, tof_signal_mcps, 1280u16)
             }
         } else {
             let cl = if cliff_this_tick { [35, 35, 500, 500] } else { [550, 550, 550, 550] };
@@ -1442,18 +2160,39 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
                 gyro_dps: [-last_yaw_dps, 0.0, 0.0],
                 accel_g: [-head_pitch.cos(), 0.0, head_pitch.sin()],
             };
-            (cl, mask, sample, tof_mm, tof_signal_mcps)
+            (cl, mask, sample, tof_mm, tof_signal_mcps, 1280u16)
         };
+
+        let enc_pos = [
+            enc_l.round() as i32,
+            -(enc_r.round() as i32),
+            (lift * 300.0) as i32,
+            head_enc_pos,
+        ];
+        let enc_delta = if lip_profile.is_some() {
+            match prev_enc_pos {
+                Some(prev) => [
+                    enc_pos[0] - prev[0],
+                    enc_pos[1] - prev[1],
+                    enc_pos[2] - prev[2],
+                    enc_pos[3] - prev[3],
+                ],
+                None => [0, 0, 0, 0],
+            }
+        } else {
+            [0, 0, 0, 0]
+        };
+        prev_enc_pos = Some(enc_pos);
 
         let telem = TelemetryFrame {
             seq,
             timestamp_ms: now_ms,
             encoders: [
-                MotorEncoder { pos: enc_l.round() as i32, delta: 0, timestamp: now_ms as u32 },
+                MotorEncoder { pos: enc_pos[0], delta: enc_delta[0], timestamp: now_ms as u32 },
                 // Right encoder is inverted in Anki HAL!
-                MotorEncoder { pos: -(enc_r.round() as i32), delta: 0, timestamp: now_ms as u32 },
-                MotorEncoder { pos: (lift * 300.0) as i32, delta: 0, timestamp: now_ms as u32 },
-                MotorEncoder { pos: (head_pitch * 500.0) as i32, delta: 0, timestamp: now_ms as u32 },
+                MotorEncoder { pos: enc_pos[1], delta: enc_delta[1], timestamp: now_ms as u32 },
+                MotorEncoder { pos: enc_pos[2], delta: enc_delta[2], timestamp: now_ms as u32 },
+                MotorEncoder { pos: enc_pos[3], delta: enc_delta[3], timestamp: now_ms as u32 },
             ],
             cliffs,
             battery_volts: cfg.battery_volts,
@@ -1466,10 +2205,10 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
             button_pressed: false,
             prox: ProxSample {
                 raw_range_mm: tof_mm,
-                sigma_mm: 2,
+                sigma_mm: if lip_profile.is_some() { 0 } else { 2 },
                 signal_rate_mcps: tof_signal_mcps,
-                ambient: 1000,
-                spad_count: 1280,
+                ambient: if lip_profile.is_some() { 62 } else { 1000 },
+                spad_count: tof_spad_count,
             },
             imu,
             safety_trip: if cliff_this_tick {
@@ -1517,7 +2256,6 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
                 &mut waypoints,
             ),
             AutonomyMode::VisualDocking => {
-                use vector_brain::nav_core::DockStage;
                 let before = docking.stage;
                 if before == DockStage::Searching {
                     if had_lock { reacquisition_ms += 100; } else { initial_search_ms += 100; }
@@ -1541,6 +2279,7 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
                 }
                 if before != DockStage::BackingOntoDock && docking.stage == DockStage::BackingOntoDock {
                     rev_start_true_yaw = Some(true_yaw);
+                    lip_rt.rev_origin_x = Some(true_x);
                 } else if before == DockStage::BackingOntoDock {
                     // The just-integrated interval was still in reverse. Include
                     // its terminal sample even when that very twist makes the
@@ -1550,6 +2289,15 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
                         d.max_rev_yaw_deflect_deg = d.max_rev_yaw_deflect_deg.max(defl);
                         let heading = docking.reverse_heading_error(map.pose.yaw_rad).abs().to_degrees();
                         d.max_rev_heading_error_deg = d.max_rev_heading_error_deg.max(heading);
+                    }
+                    // If `DoubleShockSeat` rejected Shock 2 (old controller), model the observed
+                    // bridge floor-ToF on RetryPullout so old code fails the positive cleanly.
+                    if docking.stage == DockStage::RetryPullout
+                        && lip_rt.second_shock_fired
+                        && lip_profile.is_some_and(|lp| lp.exercise == LipExercise::DoubleShockSeat)
+                    {
+                        lip_rt.blocked_pullout_active = true;
+                        lip_rt.blocked_origin_x = true_x;
                     }
                 }
                 if docking.stage != DockStage::BackingOntoDock {
@@ -1637,6 +2385,50 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
             }
             final_stage = st.to_string();
         }
+        if let Some(lp) = lip_profile {
+            if final_stage == "checking_lip" {
+                lip_rt.checking_lip_ticks += 1;
+            } else if final_stage == "probing_lip" {
+                lip_rt.probing_lip_ticks += 1;
+            }
+            let probe_fwd_cmd = final_stage == "probing_lip"
+                && act
+                    .motors
+                    .is_some_and(|(l, r, _, _, ttl)| l + r > 0.10 && ttl > 0);
+            if probe_fwd_cmd && !lip_rt.prev_probe_fwd_cmd {
+                lip_rt.probe_bursts += 1;
+            }
+            lip_rt.prev_probe_fwd_cmd = probe_fwd_cmd;
+
+            if matches!(
+                lp.exercise,
+                LipExercise::DoubleShockSeat | LipExercise::OneSidedRailNeg
+            ) {
+                if lip_rt.shock1_fired && !lip_rt.second_shock_fired {
+                    if final_stage == "checking_roll" {
+                        lip_rt.lower_ramp_braked = true;
+                    }
+                    if lip_rt.lower_ramp_braked
+                        && docking.stage == DockStage::BackingOntoDock
+                        && final_stage == "backing_in"
+                        && act.motors.is_some_and(|(l, r, _, _, _)| l + r < -0.10)
+                    {
+                        lip_rt.lower_ramp_resumed = true;
+                    }
+                }
+                if lip_rt.second_shock_fired && docking.stage == DockStage::BackingOntoDock {
+                    if final_stage == "checking_roll" || final_stage == "settling_apron" {
+                        lip_rt.second_shock_braked = true;
+                    }
+                    if lip_rt.second_shock_braked
+                        && (final_stage == "backing_in" || final_stage == "seating_apron")
+                        && act.motors.is_some_and(|(l, r, _, _, _)| l + r < -0.10)
+                    {
+                        lip_rt.second_shock_resumed = true;
+                    }
+                }
+            }
+        }
         if let Some((l, r, lf, hd, ttl)) = act.motors {
             cmd = (l, r, lf, hd, now_ms + ttl as u64);
         } else if act.stop_motors {
@@ -1668,9 +2460,22 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
             contact,
             hw_contact.sustained_full_ms,
         ) {
+            if let Some(lp) = lip_profile {
+                if (lp.exercise == LipExercise::OneSidedRailNeg && max_retries == 0)
+                    || matches!(
+                        lp.exercise,
+                        LipExercise::DarkObstacleRampNeg | LipExercise::FlatFloorObstacleNeg
+                    )
+                {
+                    lip_rt.false_dock = true;
+                }
+            }
             if let Some(d) = hw_diag.as_mut() {
                 d.within_provisional_10mm = true_y.abs() <= PROVISIONAL_NOMINAL_CLEARANCE_MM;
                 d.final_head_pitch_rad = head_pitch;
+                if let Some(lp) = lip_profile {
+                    d.lip_diag = Some(finalize_lip_diag(lp, &lip_rt, true, max_retries, "docked"));
+                }
             }
             trajectory.push((true_x, true_y));
             return TrialResult {
@@ -1701,6 +2506,9 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
         d.final_head_pitch_rad = head_pitch;
         if d.failed_reason.is_none() && final_stage != "docked" {
             d.failed_reason = Some(final_stage.clone());
+        }
+        if let Some(lp) = lip_profile {
+            d.lip_diag = Some(finalize_lip_diag(lp, &lip_rt, false, max_retries, &final_stage));
         }
     }
     trajectory.push((true_x, true_y));
@@ -2132,5 +2940,77 @@ mod tests {
 
         let ov6_tilt = upper_lip_imu_override(&seat_tilt, Some(6), 0).expect("tilt persists");
         assert!(ov6_tilt.0.abs() >= 0.15);
+    }
+
+    #[test]
+    fn lip_head_encoder_tracking_and_imu_body_pitch_recovery() {
+        let lp = LipProfile::for_exercise(LipExercise::FloorProbeClear);
+        let hw = HardwareProfile {
+            imu_follows_head_pitch: true,
+            ..HardwareProfile::default()
+        };
+        // Test across two very different head pitches (-0.15 rad vs +0.35 rad):
+        // head-encoder-compensated body pitch must recover 0 deg on flat floor and -11 deg on bridge.
+        for &hp in &[-0.15f32, 0.174, 0.35] {
+            let he = head_pitch_to_enc(hp);
+            let (imu_flat, _) =
+                compute_lip_imu(&hw, &lp, he, 0.25, false, false, false, false, false, false, None, 0.0);
+            let (imu_bridge, _) =
+                compute_lip_imu(&hw, &lp, he, 0.25, true, false, false, false, true, false, None, 0.0);
+            let gp_flat = imu_flat.accel_g[2].atan2(-imu_flat.accel_g[0]);
+            let gp_bridge = imu_bridge.accel_g[2].atan2(-imu_bridge.accel_g[0]);
+            let ref_intr = gp_flat - HEAD_ENC_RAD_PER_TICK * he as f32;
+            let bp_bridge_deg = ((gp_bridge - HEAD_ENC_RAD_PER_TICK * he as f32) - ref_intr).to_degrees();
+            assert!(
+                (bp_bridge_deg - (-11.0)).abs() < 0.15,
+                "expected -11.0 deg body pitch at hp={hp:+.3} (enc={he}), got {bp_bridge_deg:+.2}"
+            );
+            assert!(imu_bridge.accel_g[1].abs() < 0.05);
+            assert!(imu_bridge.gyro_dps[0].abs() < 1.0 && imu_bridge.gyro_dps[1].abs() < 0.2);
+        }
+    }
+
+    #[test]
+    fn lip_tof_floor_clear_vs_dark_obstacle_and_cliffs() {
+        let w = World::alcove_4leg_table(8.0);
+        let hw = HardwareProfile::default();
+        let lp_floor = LipProfile::for_exercise(LipExercise::FloorProbeClear);
+        let lp_obs = LipProfile::for_exercise(LipExercise::DarkObstacleRampNeg);
+        let lp_flat = LipProfile::for_exercise(LipExercise::FlatFloorObstacleNeg);
+
+        // Initial blocked RetryPullout on ramp: identical 93/6000/spad183 + bright front / mixed rear min 120.
+        assert_eq!(compute_lip_tof(&lp_floor, 900.0, 0.0, true, false, true, 0.0), (93, 6000, 183));
+        assert_eq!(compute_lip_tof(&lp_obs, 900.0, 0.0, true, false, true, 0.0), (93, 6000, 183));
+        let (cl_f, _, _, _, _) = compute_lip_cliffs(&w, &hw, &lp_floor, 60.0, 0.0, 0.0, false, true, 0.0);
+        let (cl_o, _, _, _, _) = compute_lip_cliffs(&w, &hw, &lp_obs, 60.0, 0.0, 0.0, false, true, 0.0);
+        assert_eq!(cl_f, cl_o);
+        assert!(cl_f[0] > 600 && cl_f[1] > 600 && cl_f[2] > 300 && cl_f[3] == 120);
+
+        // After 11 mm forward: floor clears to >128 mm & unfiltered None; dark obstacle gets closer & stronger.
+        let (d_fl, m_fl, sp_fl) = compute_lip_tof(&lp_floor, 900.0, 0.0, true, false, true, 11.0);
+        assert!(d_fl > 128 && sp_fl == 183);
+        assert!(ProxSample { raw_range_mm: d_fl, sigma_mm: 0, signal_rate_mcps: m_fl, ambient: 62, spad_count: sp_fl }.filtered_range_mm().is_none());
+
+        let (d_ob, m_ob, sp_ob) = compute_lip_tof(&lp_obs, 900.0, 0.0, true, false, true, 11.0);
+        assert!(d_ob <= 83 && m_ob > 7500 && sp_ob == 183);
+        assert_eq!(ProxSample { raw_range_mm: d_ob, sigma_mm: 0, signal_rate_mcps: m_ob, ambient: 62, spad_count: sp_ob }.filtered_range_mm(), Some(d_ob));
+
+        // Flat floor negative: bright all-4 cliffs and 0 deg pitch drop.
+        let (cl_fl, _, _, _, _) = compute_lip_cliffs(&w, &hw, &lp_flat, 110.0, 0.0, 0.0, false, true, 0.0);
+        assert!(cl_fl.iter().all(|&c| c > 600));
+        let he = head_pitch_to_enc(0.174);
+        let (imu_flat_obs, _) =
+            compute_lip_imu(&hw, &lp_flat, he, 0.25, false, false, false, false, true, false, None, 0.0);
+        let gp = imu_flat_obs.accel_g[2].atan2(-imu_flat_obs.accel_g[0]);
+        let bp_deg = ((gp - HEAD_ENC_RAD_PER_TICK * he as f32) - HEAD_ENC_ZERO_PITCH_RAD).to_degrees();
+        assert!(bp_deg.abs() < 0.2, "flat-floor obstacle should stay ~0 deg pitch, got {bp_deg:+.2}");
+
+        // One-sided rail negative: sustained -0.30g roll persists at rest with asymmetric lifted rear IR.
+        let lp_rail = LipProfile::for_exercise(LipExercise::OneSidedRailNeg);
+        let (cl_rail, _, _, _, _) = compute_lip_cliffs(&w, &hw, &lp_rail, 36.0, 0.0, 0.0, true, false, 0.0);
+        assert!(cl_rail[0] > 600 && cl_rail[1] > 600 && cl_rail[2] < 110 && cl_rail[3] > 300);
+        let (imu_rail, _) =
+            compute_lip_imu(&hw, &lp_rail, he, 0.25, true, false, false, true, false, false, None, 0.0);
+        assert!(imu_rail.accel_g[1] <= -0.28);
     }
 }

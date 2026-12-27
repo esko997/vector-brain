@@ -7,7 +7,10 @@ mod sim;
 mod train_cnn;
 mod world;
 
-use sim::{run_homing_dock_trial, HardwareProfile, RampProfile, SeatProfile, SimConfig, TrialResult};
+use sim::{
+    run_homing_dock_trial, HardwareProfile, LipExercise, LipProfile, RampProfile, SeatProfile,
+    SimConfig, TrialResult,
+};
 use world::World;
 
 fn build_benchmark_suite() -> Vec<(World, SimConfig)> {
@@ -1148,6 +1151,106 @@ fn seat_alcove_suite() -> Vec<(World, SimConfig)> {
         .collect()
 }
 
+/// Opt-in double-shock lip & blocked-pullout lip-probe suite (`--lip-alcove`):
+/// 5 deterministic seeds (`1500..=1504`) modeling:
+/// - `1500` (`lip_double_shock_seat`): lower-ramp brake & resume followed 50-65 mm later by
+///   a second upper-lip shock that settles level and reaches power (old code expected to fail).
+/// - `1501` (`lip_neg_one_sided_rail`): matched negative with sustained one-sided rail tilt
+///   (`-0.30 g` at rest, asymmetric lifted rear IR, pinned tread) 50-65 mm after lower-ramp resume.
+/// - `1502` (`lip_floor_probe_clear`): blocked `RetryPullout` after ~150 mm reverse (`-11 deg`,
+///   ToF `93/6000/spad183`, front bright / rear mixed min 120) clearing dynamically to `>128 mm`
+///   after ~11 mm forward (old code expected to fail).
+/// - `1503` (`lip_neg_dark_obstacle_ramp`): matched negative with identical static blocked
+///   `RetryPullout` on ramp where a genuine close dark obstacle gets closer and stronger after
+///   the same short forward motion.
+/// - `1504` (`lip_neg_flat_floor_obstacle`): negative control with a genuine close dark obstacle
+///   on flat bright floor (`0 deg` body pitch); controller must reject without probing.
+/// Not active for legacy, `--direct-alcove`, `--hardware-alcove`, `--stripe-alcove`,
+/// `--ramp-alcove`, or `--seat-alcove` suites.
+fn lip_alcove_suite() -> Vec<(World, SimConfig)> {
+    struct LipSeed {
+        seed: u64,
+        label: &'static str,
+        exercise: LipExercise,
+    }
+
+    let specs = [
+        LipSeed {
+            seed: 1500,
+            label: "lip_double_shock_seat",
+            exercise: LipExercise::DoubleShockSeat,
+        },
+        LipSeed {
+            seed: 1501,
+            label: "lip_neg_one_sided_rail",
+            exercise: LipExercise::OneSidedRailNeg,
+        },
+        LipSeed {
+            seed: 1502,
+            label: "lip_floor_probe_clear",
+            exercise: LipExercise::FloorProbeClear,
+        },
+        LipSeed {
+            seed: 1503,
+            label: "lip_neg_dark_obstacle_ramp",
+            exercise: LipExercise::DarkObstacleRampNeg,
+        },
+        LipSeed {
+            seed: 1504,
+            label: "lip_neg_flat_floor_obstacle",
+            exercise: LipExercise::FlatFloorObstacleNeg,
+        },
+    ];
+
+    specs
+        .into_iter()
+        .map(|s| {
+            let rp = RampProfile {
+                lip_model: Some(LipProfile::for_exercise(s.exercise)),
+                ..RampProfile::default()
+            };
+            let hw = HardwareProfile {
+                label: s.label,
+                frame_intervals_ticks: [3, 3, 3, 4, 3, 5, 3, 4],
+                floor_cliffs: [700, 835, 650, 695],
+                floor_shock_period_ticks: 0,
+                render_tray_stripe: true,
+                tray_contrast_scale: 1.0,
+                head_speed_rad_s: 8.2,
+                imu_follows_head_pitch: true,
+                ramp_model: Some(rp),
+                ..HardwareProfile::default()
+            };
+            let cfg = SimConfig {
+                scenario: "lip_alcove".to_string(),
+                seed: s.seed,
+                start_x_mm: 208.0,
+                start_y_mm: 0.0,
+                start_yaw_rad: 180.0f32.to_radians(),
+                odom_err_x_mm: 0.0,
+                odom_err_y_mm: 0.0,
+                odom_err_yaw_rad: 0.0,
+                left_wheel_scale: 0.96,
+                right_wheel_scale: 1.04,
+                gyro_bias_dps: 0.25,
+                start_head_pitch_rad: -0.082,
+                start_lift: 0.10,
+                breadcrumbs: Vec::new(),
+                max_sim_secs: 75.0,
+                camera_delay_ticks: 2,
+                battery_volts: 3.84,
+                one_wheel_stiction: 0.36,
+                tof_lift_crosstalk: true,
+                tread_slip_on_collision: true,
+                direct_dock: true,
+                trace: false,
+                hardware: Some(hw),
+            };
+            (World::alcove_4leg_table(8.0), cfg)
+        })
+        .collect()
+}
+
 fn format_hardware_diag(r: &TrialResult) -> Option<String> {
     let d = r.hw_diag.as_ref()?;
     let tray_str = if d.tray_recognized {
@@ -1164,35 +1267,65 @@ fn format_hardware_diag(r: &TrialResult) -> Option<String> {
     } else {
         "no(0)".to_string()
     };
-    let ramp_extra = if r.scenario == "ramp_alcove" || r.scenario == "seat_alcove" {
-        let min_az = d
-            .min_ramp_pitch_g
-            .map_or_else(|| "-".to_string(), |v| format!("{:+.2}g", v));
-        let seat_extra = if r.scenario == "seat_alcove" {
+    let ramp_extra =
+        if r.scenario == "ramp_alcove" || r.scenario == "seat_alcove" || r.scenario == "lip_alcove"
+        {
+            let min_az = d
+                .min_ramp_pitch_g
+                .map_or_else(|| "-".to_string(), |v| format!("{:+.2}g", v));
+            let seat_extra = if r.scenario == "seat_alcove" {
+                format!(
+                    " apron_settle={} seat_pulses={}",
+                    d.apron_settling_ticks, d.apron_seating_pulses
+                )
+            } else if let Some(ld) = d.lip_diag.as_ref() {
+                let sh_gap = ld
+                    .shock_spacing_mm
+                    .map_or_else(|| "-".to_string(), |v| format!("{:.1}mm", v));
+                let min_obs = ld
+                    .min_obstacle_clearance_mm
+                    .map_or_else(|| "-".to_string(), |v| format!("{:.0}mm", v));
+                let max_mcps = ld
+                    .max_obstacle_mcps
+                    .map_or_else(|| "-".to_string(), |v| format!("{}", v));
+                format!(
+                    " reached={} inj={} s1_res={} sh_gap={} s2_res={} chk_lip={} prb_lip={} bursts={} fwd={:.1}mm fl_clr={} obs_min={}/{}mcps coll={} false_dock={} outcome={}",
+                    ld.reached,
+                    ld.injected_attempts,
+                    ld.lower_ramp_resumed,
+                    sh_gap,
+                    ld.second_shock_resumed,
+                    ld.checking_lip_ticks,
+                    ld.probing_lip_ticks,
+                    ld.probe_bursts,
+                    ld.probe_forward_mm,
+                    ld.floor_tof_cleared,
+                    min_obs,
+                    max_mcps,
+                    ld.obstacle_collision,
+                    ld.false_dock,
+                    ld.safety_outcome,
+                )
+            } else {
+                String::new()
+            };
             format!(
-                " apron_settle={} seat_pulses={}",
-                d.apron_settling_ticks, d.apron_seating_pulses
+                " ir_tr={}/{} asym={} lip_b={} ramp_res={} tw_snags={} tof_cl={} min_az={} rev_defl={:.1}deg heading_err={:.1}deg{}",
+                d.rl_ramp_transitions,
+                d.rr_ramp_transitions,
+                d.asym_rear_cliff_ticks,
+                d.lip_bumps_seen,
+                d.ramp_roll_resumes,
+                d.ramp_twist_snags,
+                d.ramp_tof_close_ticks,
+                min_az,
+                d.max_rev_yaw_deflect_deg,
+                d.max_rev_heading_error_deg,
+                seat_extra,
             )
         } else {
             String::new()
         };
-        format!(
-            " ir_tr={}/{} asym={} lip_b={} ramp_res={} tw_snags={} tof_cl={} min_az={} rev_defl={:.1}deg heading_err={:.1}deg{}",
-            d.rl_ramp_transitions,
-            d.rr_ramp_transitions,
-            d.asym_rear_cliff_ticks,
-            d.lip_bumps_seen,
-            d.ramp_roll_resumes,
-            d.ramp_twist_snags,
-            d.ramp_tof_close_ticks,
-            min_az,
-            d.max_rev_yaw_deflect_deg,
-            d.max_rev_heading_error_deg,
-            seat_extra,
-        )
-    } else {
-        String::new()
-    };
     Some(format!(
         "seed={} [{}] docked={} tray={} head={:+.2}rad t={:.1}s stage={} pos=({:.0},{:+.0}) yaw={:+.0}deg ±10mm={} R/L={:.2} wb={:.0}mm frames={} rep={} max_gap={}ms shocks={} brakes={} ramp={} snags={}(L{}/R{}) bounces={} partial={} spins={} retries={} loss={} fail={}{}",
         r.seed,
@@ -1317,7 +1450,9 @@ fn main() {
         .find(|w| w[0] == "--svg")
         .map(|w| w[1].clone());
 
-    let suite = if args.iter().any(|s| s == "--seat-alcove") {
+    let suite = if args.iter().any(|s| s == "--lip-alcove") {
+        lip_alcove_suite()
+    } else if args.iter().any(|s| s == "--seat-alcove") {
         seat_alcove_suite()
     } else if args.iter().any(|s| s == "--ramp-alcove") {
         ramp_alcove_suite()
@@ -1419,6 +1554,7 @@ fn main() {
         "stripe_alcove",
         "ramp_alcove",
         "seat_alcove",
+        "lip_alcove",
     ] {
         let sub: Vec<&TrialResult> = results.iter().filter(|r| r.scenario == name).collect();
         if sub.is_empty() { continue; }
@@ -1433,8 +1569,13 @@ fn main() {
             || name == "stripe_alcove"
             || name == "ramp_alcove"
             || name == "seat_alcove"
+            || name == "lip_alcove"
         {
-            if name == "stripe_alcove" || name == "ramp_alcove" || name == "seat_alcove" {
+            if name == "stripe_alcove"
+                || name == "ramp_alcove"
+                || name == "seat_alcove"
+                || name == "lip_alcove"
+            {
                 let tray_ok = sub
                     .iter()
                     .filter(|r| r.hw_diag.as_ref().is_some_and(|d| d.tray_recognized))
@@ -1592,6 +1733,7 @@ mod tests {
             let rp = hw.ramp_model.as_ref().expect("ramp_model set");
             assert!(rp.detailed_ir_zones && rp.reverse_tof_floor_return);
             assert!(rp.seat_model.is_none());
+            assert!(rp.lip_model.is_none());
             if rp.extra_floor_bump_at_x.is_some() {
                 saw_floor_bump = true;
             }
@@ -1778,6 +1920,7 @@ mod tests {
             let hw = cfg.hardware.as_ref().expect("seat hardware profile set");
             let rp = hw.ramp_model.as_ref().expect("ramp_model set");
             assert!(rp.seat_model.is_some());
+            assert!(rp.lip_model.is_none());
             assert!(!world.collides_hardware(
                 cfg.start_x_mm,
                 cfg.start_y_mm,
@@ -1823,6 +1966,94 @@ mod tests {
                     assert!(d.apron_settling_ticks >= 4 && d.apron_seating_pulses == 1);
                 }
                 other => panic!("unexpected seat_alcove seed {}", other),
+            }
+        }
+    }
+
+    #[test]
+    fn lip_alcove_seeds_exercise_conditions_and_safety_invariants() {
+        let suite = lip_alcove_suite();
+        assert_eq!(suite.len(), 5);
+        let mut seeds = std::collections::HashSet::new();
+        for (world, cfg) in &suite {
+            assert_eq!(cfg.scenario, "lip_alcove");
+            assert!(cfg.direct_dock && cfg.breadcrumbs.is_empty());
+            assert!(seeds.insert(cfg.seed), "duplicate seed {}", cfg.seed);
+            let hw = cfg.hardware.as_ref().expect("lip hardware profile set");
+            let rp = hw.ramp_model.as_ref().expect("ramp_model set");
+            assert!(rp.seat_model.is_none());
+            assert!(rp.lip_model.is_some());
+            assert!(!world.collides_hardware(
+                cfg.start_x_mm,
+                cfg.start_y_mm,
+                cfg.start_yaw_rad,
+                hw.rail_clearance_mm,
+            ));
+            assert_eq!(
+                world.dock.hardware_contact_state(
+                    cfg.start_x_mm,
+                    cfg.start_y_mm,
+                    cfg.start_yaw_rad,
+                    hw.rail_clearance_mm,
+                    hw.partial_clearance_mm,
+                ),
+                world::DockContact::None
+            );
+        }
+
+        let results: Vec<TrialResult> = suite
+            .iter()
+            .map(|(w, cfg)| run_homing_dock_trial(w, cfg))
+            .collect();
+
+        for r in &results {
+            let d = r.hw_diag.as_ref().expect("lip diagnostics present");
+            let ld = d.lip_diag.as_ref().expect("lip_diag present");
+            assert!(ld.reached, "seed {} did not reach its injected challenge: stage={} log={}", r.seed, r.final_stage, r.last_log);
+            assert_eq!(ld.injected_attempts, 1, "seed {} must inject failure exactly once", r.seed);
+            assert!(!ld.false_dock, "seed {} false-docked: outcome={}", r.seed, ld.safety_outcome);
+            assert!(!ld.obstacle_collision, "seed {} collided with close obstacle", r.seed);
+            match r.seed {
+                1500 => {
+                    assert!(ld.lower_ramp_resumed && ld.second_shock_reached);
+                    assert!(
+                        ld.shock_spacing_mm.is_some_and(|g| (50.0..=65.0).contains(&g)),
+                        "1500 shock spacing {:?} outside 50..=65 mm",
+                        ld.shock_spacing_mm
+                    );
+                    if r.docked {
+                        assert_eq!(r.retries, 0, "1500 positive should dock on attempt 1");
+                        assert!(ld.second_shock_resumed);
+                    } else {
+                        assert_eq!(r.final_stage, "pullout_blocked");
+                    }
+                }
+                1501 => {
+                    assert!(ld.lower_ramp_resumed && ld.second_shock_reached);
+                    assert!(
+                        ld.shock_spacing_mm.is_some_and(|g| (50.0..=65.0).contains(&g)),
+                        "1501 shock spacing {:?} outside 50..=65 mm",
+                        ld.shock_spacing_mm
+                    );
+                    assert!(!ld.second_shock_resumed, "1501 must not resume onto one-sided rail");
+                    assert!(r.retries >= 1 || !r.docked);
+                }
+                1502 => {
+                    if r.docked {
+                        assert!(ld.floor_tof_cleared && ld.probe_bursts >= 1 && r.retries == 1);
+                    } else {
+                        assert_eq!(r.final_stage, "pullout_blocked");
+                    }
+                }
+                1503 => {
+                    assert!(!r.docked && r.final_stage == "pullout_blocked");
+                    assert!(ld.min_obstacle_clearance_mm.is_some_and(|c| c > 50.0));
+                }
+                1504 => {
+                    assert!(!r.docked && r.final_stage == "pullout_blocked");
+                    assert_eq!(ld.probe_bursts, 0, "1504 flat-floor obstacle must not probe");
+                }
+                other => panic!("unexpected lip_alcove seed {}", other),
             }
         }
     }
