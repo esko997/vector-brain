@@ -1030,7 +1030,7 @@ mod tests {
 
     #[test]
     fn trim_pulse_expires_between_controller_ticks() {
-        let length = |end, ttl| (0..5).map(|step| command_ms(end, step, 1000 + ttl)).sum::<u64>();
+        let length = |end: u64, ttl: u64| (0..5).map(|step| command_ms(end, step, 1000 + ttl)).sum::<u64>();
         assert_eq!(length(1100, 55), 55);
         assert_eq!(length(1100, 230), 100);
         assert_eq!(length(1200, 55), 0);
