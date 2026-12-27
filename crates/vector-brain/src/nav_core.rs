@@ -602,9 +602,9 @@ impl DockingController {
                     let (ttl, wait) = if slow && head_err.abs() > 0.17 {
                         (90, 400)
                     } else if head_err.abs() > 0.21 {
-                        (65, 650)
+                        (65, 620)
                     } else {
-                        (50, 650)
+                        (50, 620)
                     };
                     self.last_head_pitch = Some(head_pitch_rad);
                     self.next_head_ms = now_ms + wait;
