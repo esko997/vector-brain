@@ -34,7 +34,12 @@ def summarize(report, detector, direct):
             raise ValueError("inconsistent trial result")
         if r["docked"] and r["sim_secs"] < 5:
             raise ValueError("premature contact success")
+    successes = [r for r in trials if r["docked"]]
     return {
+        "single_spin_no_retry": sum(r["spins"] == 1 and r["retries"] == 0 for r in successes),
+        "contacts_outside_nominal_10mm": [
+            r["seed"] for r in successes if abs(r["final_y_mm"]) > 10
+        ],
         "passed": sum(r["docked"] for r in trials),
         "total": len(trials),
         "by_suite": {name: sum(r["docked"] for r in trials if r["scenario"] == name)

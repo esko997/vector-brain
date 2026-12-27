@@ -36,6 +36,12 @@ physical starting pose, or measured camera noise. The original simulator
 contact window still uses its original geometry. The controller's entry
 check is separate from the simulation's contact test.
 
+The report flags simulated successes with final absolute lateral offset above
+10 mm. This is a sensitivity check based on nominal 76 mm opening and 56 mm
+width. It does not measure the whole swept footprint or predict a physical
+failure. A single-spin, zero-retry result can include earlier searching or
+alignment maneuvers.
+
 Initial search counts control ticks in Searching before the first transition
 to Approaching. Reacquisition counts later Searching ticks, including intended
 post-reverse turns. Approach losses count direct transitions from Approaching
