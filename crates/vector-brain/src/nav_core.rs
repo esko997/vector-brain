@@ -5,6 +5,7 @@
 mod center;
 mod corridor;
 mod lip;
+mod pace;
 mod ramp;
 mod roll;
 mod seat;
@@ -118,6 +119,7 @@ pub struct HomingController {
     detour_until_ms: Option<u64>,
     detour_dir: f32,
     corridor: corridor::Corridor,
+    pace: pace::Pace,
     brake_until_ms: u64,
     review_after_ms: u64,
     replans: u8,
@@ -128,6 +130,7 @@ impl HomingController {
     pub fn reset(&mut self) {
         self.active_mode = None;
         self.corridor = corridor::Corridor::default();
+        self.pace = pace::Pace::default();
         self.brake_until_ms = 0;
         self.review_after_ms = 0;
         self.contact = ContactDwell::default();
@@ -149,6 +152,7 @@ impl HomingController {
     ) -> NavAction {
         let mut act = NavAction::default();
         let returning = mode == AutonomyMode::ReturningHome;
+        self.pace.begin_tick();
 
         if returning && telem.safety_trip == SafetyTrip::PickedUp {
             self.reset();
@@ -195,6 +199,7 @@ impl HomingController {
         if self.active_mode != Some(mode) || goal_changed {
             self.active_mode = Some(mode);
             self.corridor = corridor::Corridor::default();
+            self.pace = pace::Pace::default();
             self.brake_until_ms = 0;
             self.review_after_ms = 0;
             self.goal = cur_goal;
@@ -407,6 +412,13 @@ impl HomingController {
                     act.stop_motors = true;
                 } else {
                     let turn = (err * 0.65).clamp(-0.22, 0.22);
+                    if returning && turn.abs() <= 0.12 && self.pace.slow(telem) {
+                        self.brake_until_ms = now_ms.saturating_add(NAV_BLOCKED_REPLAN_MS);
+                        self.blocked_since_ms = Some(now_ms);
+                        act.stop_motors = true;
+                        act.log = Some(("dock", "Treads slowed under steady drive, braking before replan".into()));
+                        return act;
+                    }
                     act.motors = Some((
                         (0.46 - turn).clamp(-0.65, 0.65),
                         (0.46 + turn).clamp(-0.65, 0.65),
