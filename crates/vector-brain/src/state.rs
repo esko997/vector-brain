@@ -3,7 +3,7 @@ use crate::familiar::AiBridge;
 use crate::map::SpatialMap;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, mpsc, Mutex, Notify, RwLock};
@@ -357,7 +357,8 @@ pub struct BrainState {
     /// Autonomy mode interrupted by a Listening/Thinking turn, restored when the turn ends
     pub resume_mode: RwLock<Option<AutonomyMode>>,
     /// Serialises map snapshots so an older save can never overwrite a newer one
-    pub map_save_lock: Mutex<()>,
+    map_save_lock: Arc<Mutex<()>>,
+    pub(crate) map_save_failed: AtomicBool,
     pub cockpit_tx: broadcast::Sender<String>,
 }
 
@@ -400,7 +401,8 @@ impl BrainState {
             speech_lock: Mutex::new(()),
             turn_lock: Mutex::new(()),
             resume_mode: RwLock::new(None),
-            map_save_lock: Mutex::new(()),
+            map_save_lock: Arc::new(Mutex::new(())),
+            map_save_failed: AtomicBool::new(false),
             cockpit_tx,
         })
     }
@@ -762,15 +764,41 @@ impl BrainState {
         }
     }
 
-    /// Persist the map: snapshot under the lock, then write on the blocking pool without it.
+    /// A periodic snapshot may skip a busy writer. Do not put disk latency
+    /// or a queue of autosaves in the path of the next drive command.
+    pub(crate) fn try_autosave(self: &Arc<Self>) -> bool {
+        let Ok(guard) = self.map_save_lock.clone().try_lock_owned() else {
+            return false;
+        };
+        let state = self.clone();
+        tokio::spawn(async move {
+            state.write_snapshot(guard).await;
+        });
+        true
+    }
+
+    /// Explicit and shutdown saves always wait for their own fresh snapshot.
     pub async fn save_map(&self) {
+        self.write_snapshot(self.map_save_lock.clone().lock_owned().await).await;
+    }
+
+    async fn write_snapshot(&self, _guard: tokio::sync::OwnedMutexGuard<()>) {
         let path = self.cfg.read().await.data_dir.join("spatial_map.json");
-        let _saving = self.map_save_lock.lock().await;
         let snapshot = self.map.read().await.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            let _ = snapshot.save(&path);
-        })
-        .await;
+        let outcome = tokio::task::spawn_blocking(move || snapshot.save_atomic(&path)).await;
+        let failure = match outcome {
+            Ok(Ok(())) => None,
+            Ok(Err(e)) => Some(e.kind().to_string()),
+            Err(_) => Some("writer stopped".into()),
+        };
+        let previous = self.map_save_failed.swap(failure.is_some(), Ordering::Relaxed);
+        if let Some(reason) = failure {
+            if !previous {
+                self.log("map", format!("Could not save the map ({reason}). Recent changes are in memory.")).await;
+            }
+        } else if previous {
+            self.log("map", "Map storage recovered").await;
+        }
         self.bump_map_revision();
     }
 }

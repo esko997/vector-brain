@@ -610,3 +610,33 @@ async fn never_use_a_later_successful_dock_to_rate_interrupted_travel() {
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
+
+#[tokio::test]
+async fn an_autosave_skips_a_busy_writer_and_explicit_saves_report_recovery() {
+    use std::sync::atomic::Ordering;
+    let dir = scratch();
+    let brain = state(&dir);
+    let path = dir.join("spatial_map.json");
+    // Force the autosave to wait on the snapshot without freezing this task.
+    let mut map = brain.map.write().await;
+    assert!(brain.try_autosave());
+    assert!(!brain.try_autosave());
+    map.pose.x_mm = 321.;
+    drop(map);
+    brain.save_map().await;
+    assert_eq!(SpatialMap::load(&path).pose.x_mm, 321.);
+    assert!(!brain.map_save_failed.load(Ordering::Relaxed));
+
+    // Fail before rotation. An I/O error must preserve the last good file.
+    let tmp = dir.join("spatial_map.json.tmp");
+    std::fs::create_dir(&tmp).unwrap();
+    brain.map.write().await.pose.x_mm = 456.;
+    brain.save_map().await;
+    assert!(brain.map_save_failed.load(Ordering::Relaxed));
+    assert_eq!(SpatialMap::load(&path).pose.x_mm, 321.);
+    std::fs::remove_dir(tmp).unwrap();
+    brain.save_map().await;
+    assert_eq!(SpatialMap::load(&path).pose.x_mm, 456.);
+    assert!(!brain.map_save_failed.load(Ordering::Relaxed));
+    std::fs::remove_dir_all(dir).unwrap();
+}

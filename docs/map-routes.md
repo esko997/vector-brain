@@ -56,6 +56,8 @@ Each point has numeric `x_mm` and `y_mm`. Mutations return `ok` and an error des
 
 `GET /metrics` exposes Prometheus text for a local scraper such as vmagent. It contains aggregate counts, data age, body link, active route, temperature, raw voltages and safety states. No coordinates, ESN or user-defined labels appear there. The counters reset on map relocation. Raw battery voltage may be held or reflect an external rail. See [battery status](battery-status.md).
 
+The periodic save runs outside the motor loop. An active writer takes priority over a redundant timer tick. The map page warns when the most recent save failed. `GET /api/map` exposes this as `save_failed` and `/metrics` reports `vector_map_save_failed`. The warning clears after a successful write. The activity journal and range history have their own storage indicator.
+
 ## Offline conversion and tests
 
 `import_journey` accepts one chronological JSON object per line from **one** map epoch. Each record should be an independent wheel/pose sample, a measured event, or a recording break. Set `located` only for positions tied to the same charger origin. It defaults to false. Contact verification and event classification must already have been performed by the data source. Do not input video, audio, secrets or a running journal. The example writes to standard output. Before first use, verify that the intended epoch matches and no journal already exists.

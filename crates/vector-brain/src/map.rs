@@ -410,7 +410,7 @@ impl SpatialMap {
         }
     }
 
-    fn save_atomic(&self, path: &Path) -> std::io::Result<()> {
+    pub(crate) fn save_atomic(&self, path: &Path) -> std::io::Result<()> {
         use std::io::Write;
         let json = serde_json::to_string(self).map_err(std::io::Error::from)?;
         let _guard = SAVE_LOCK.lock().unwrap_or_else(|p| p.into_inner());

@@ -999,7 +999,8 @@ function status(){
  const j=S.j,l=j?.live,body=l?.connected&&l.age_ms!=null&&l.age_ms<750,online=fresh();
  text('link',offline?'Snapshot':!online?(S.error?'Offline':'Connecting'):body?'Live':'Body offline');
  el('link').className=offline?'':online&&body?'good':'warn';
- const error=S.error||j?.storage_error||(!offline&&j&&!body?'Live pose unavailable. Showing the last stored map.':'');
+ const error=S.error||j?.storage_error||
+   (S.map?.save_failed?'Last map save failed. Recent changes may be lost on restart.':'')||(!offline&&j&&!body?'Live pose unavailable. Showing the last stored map.':'');
  text('stale',error||'');show('stale',Boolean(error));
  const a=j?.active;
  show('active',Boolean(a||S.pending));el('stop').hidden=Boolean(offline);

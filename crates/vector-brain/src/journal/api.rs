@@ -372,6 +372,8 @@ async fn metrics(State(state): State<Shared>) -> String {
         ("route_active", "gauge", u8::from(active) as f64),
         ("pose_anchored", "gauge", u8::from(anchored) as f64),
         ("journal_available", "gauge", u8::from(healthy) as f64),
+        ("map_save_failed", "gauge",
+            u8::from(state.map_save_failed.load(std::sync::atomic::Ordering::Relaxed)) as f64),
         ("telemetry_age_seconds", "gauge", age.unwrap_or(f64::NAN)),
     ] {
         let _ = writeln!(out, "# TYPE vector_{key} {typ}\nvector_{key} {value}");

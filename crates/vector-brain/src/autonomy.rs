@@ -402,7 +402,7 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
             if expired > 0 {
                 state.log("map", format!("Forgot {} expired hazard zone(s)", expired)).await;
             }
-            state.save_map().await;
+            state.try_autosave();
             last_map_save = Instant::now();
         }
 

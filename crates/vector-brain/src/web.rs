@@ -176,6 +176,7 @@ async fn api_map(State(state): State<Arc<BrainState>>) -> Json<Value> {
     let summary = state.map.read().await.summary();
     let mut map = serde_json::to_value(summary).unwrap_or_default();
     map["goto_blocked"] = json!(state.launch_blocker().await);
+    map["save_failed"] = json!(state.map_save_failed.load(Ordering::Relaxed));
     Json(map)
 }
 
