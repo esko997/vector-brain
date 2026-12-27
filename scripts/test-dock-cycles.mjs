@@ -3,7 +3,7 @@
 // A synthetic low reading at the end of the straight survey exercises automatic
 // return without a test-only command in the production controller.
 import assert from 'node:assert/strict';
-import {accessSync, constants, mkdtempSync, writeFileSync, rmSync} from 'node:fs';
+import {accessSync, constants, mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
 import {createServer} from 'node:net';
@@ -41,10 +41,16 @@ if((cancel || interrupt) && !cutoff)throw Error('A recharge interruption needs -
 if(cancel && interrupt)throw Error('Choose one interruption');
 if(flicker && (!short || two || stopExit || hideTag))throw Error('--contact-flicker needs one short return');
 if(stopExit && (!short || two))throw Error('--stop-on-exit needs a single --short-survey');
+const blocks=options.filter(o=>o.startsWith('--block-save='));
+const block=blocks[0]?.slice('--block-save='.length);
+if(blocks.length>1 || (blocks.length && (!short || two || stopExit || hideTag || flicker)))
+  throw Error('Choose one --block-save for a single short survey');
 const firstReadyMs = powerCheck ? 13500 : 5000;
 if (!simPath || typeof WebSocket === 'undefined' ||
-    options.some(o => !/^--sensor=(full|half|third|quarter)$/.test(o) && !['--body-rate', '--two-cycles', '--trace', '--no-stripe', '--power-check', '--short-survey', '--cutoff', '--cancel-recharge', '--interrupt-recharge', '--contact-flicker', '--stop-on-exit', '--field-tray', '--require-tag', '--hide-tag', '--weak-ir'].includes(o))) {
-  throw Error('node scripts/test-dock-cycles.mjs BRAIN SIM [--body-rate] [--two-cycles] [--no-stripe] [--power-check] [--short-survey] [--cutoff [--cancel-recharge|--interrupt-recharge]] [--contact-flicker] [--stop-on-exit] [--field-tray] [--require-tag [--hide-tag [--weak-ir]]] [--sensor=full|half|third|quarter] [--trace]');
+    options.some(o => !/^--sensor=(full|half|third|quarter)$/.test(o)
+      && !/^--block-save=(schedule|map|journal)$/.test(o)
+      && !['--body-rate', '--two-cycles', '--trace', '--no-stripe', '--power-check', '--short-survey', '--cutoff', '--cancel-recharge', '--interrupt-recharge', '--contact-flicker', '--stop-on-exit', '--field-tray', '--require-tag', '--hide-tag', '--weak-ir'].includes(o))) {
+  throw Error('node scripts/test-dock-cycles.mjs BRAIN SIM [--body-rate] [--two-cycles] [--no-stripe] [--power-check] [--short-survey] [--cutoff [--cancel-recharge|--interrupt-recharge]] [--contact-flicker] [--block-save=schedule|map|journal] [--stop-on-exit] [--field-tray] [--require-tag [--hide-tag [--weak-ir]]] [--sensor=full|half|third|quarter] [--trace]');
 }
 
 for (const path of [brainPath, simPath]) accessSync(resolve(path), constants.X_OK);
@@ -180,6 +186,7 @@ function command({data}) {
     motor.set(issued,c);
     if(stopping && !brakeAt && c.type==='emergency_stop')brakeAt=Date.now();
     if(c.left||c.right) {
+      if(block)fail(Error('Wheel command with a blocked '+block+' save'));
       if(hideTag && mode==='visual_docking' && Math.abs(c.left+c.right)>.01)
         fail(Error('Translated during printed tag search'));
       if(brakeAt || cancelled)fail(Error('Motion after stop'));
@@ -349,6 +356,39 @@ async function test() {
   assert.equal(settings.schedule.enabled,true);
   if(short)assert.equal(settings.schedule.short_survey,true);
   assert.equal(settings.schedule.short_require_tag,marked);
+  if(block) {
+    // Settings have saved successfully. Interfere with exactly one atomic
+    // file write in this disposable directory, after arming but before launch.
+    const [file,metric,value]={
+      schedule:['schedule.json.tmp','schedule_save_failed',1],
+      map:['spatial_map.json.tmp','map_save_failed',1],
+      journal:['journey-v1-73.json.new','journal_available',0]
+    }[block];
+    mkdirSync(join(root,file));
+    const until=Date.now()+firstReadyMs+3800;
+    while(Date.now()<until) {
+      await pause(120);
+      check();
+    }
+    const {schedule,dock_stats:d,mapping_storage_issue:issue}=await api('status');
+    assert.ok(issue,'Expected a visible '+block+' failure');
+    assert.equal(schedule.enabled,block!=='schedule');
+    assert.equal(schedule.completed_runs,0);
+    assert.equal(d.active_run_scheduled,false);
+    assert.equal(departures,0);
+    const disk=JSON.parse(readFileSync(join(root,'schedule.json'),'utf8'));
+    // A failed settings write leaves the previous version on disk.
+    // Other failures can be seen before the reservation or during save.
+    assert.equal(disk.enabled,true);
+    assert.equal(disk.last_run_ms,block==='schedule'?0:schedule.last_run_ms);
+    if(block==='schedule')assert.ok(schedule.last_run_ms>0,'Never attempted a reservation');
+    const response=await fetch('http://'+bind+'/metrics',{redirect:'error',signal:AbortSignal.timeout(2000)});
+    assert.ok(response.ok);
+    assert.ok((await response.text()).split('\n').includes('vector_'+metric+' '+value));
+    check();
+    log('Held on dock, zero wheel commands,',metric,value,issue);
+    return;
+  }
   const shortReturns = new Set();
   let sawScan=false, rejectedAt=0, policyChanged=false;
   let fromCutoff=false;

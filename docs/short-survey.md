@@ -40,6 +40,7 @@ target/release/vector-sim --survey-approach --report /tmp/vector-survey.json
 - Add `--stop-on-exit` to a single short survey to send an emergency stop mid-rollout and verify five seconds with no further drive.
 - Add `--cutoff` to two short surveys to model 30 seconds of low charge, five minutes of varying high readings, then a floating supply. The second launch must record that it used charge history.
 - Add `--body-rate` to run at the 50 ms telemetry period used by vector-body. The default fixture samples twice that often to exercise brief interruptions.
+- Use `--block-save=schedule`, `--block-save=map` or `--block-save=journal` with `--short-survey` to block a single write after saving an enabled schedule in the disposable test directory. Each test waits past the earliest permitted launch, checks that the status page and metric agree, and fails on any wheel command. A failed schedule write leaves the previous file on disk. Disable and save again after fixing storage.
 - Add `--contact-flicker` to a single short survey to drop one power packet during the contact check. The dock attempt must fail without advancing the return counter.
 - Add `--interrupt-recharge` to the two-cycle cutoff test to drop one packet after the measured high and settling windows. The schedule must stay on the dock through the next due time. This test takes at least 20 minutes.
 - Add `--cancel-recharge` to that cutoff test to send a stop after the supply floats. The schedule stays enabled. The fixture checks for zero new motion until ten seconds past the next launch time.
