@@ -72,7 +72,9 @@ pub(super) fn print(
     pitch: f32,
     house: ChargerPose3D,
 ) -> Option<DetectedTag> {
-    if house.reproj_err_px > 1.35 || !(110.0..=330.0).contains(&house.dist_mm) {
+    // Only restore approach guidance outside the 246 mm staging band.
+    // A resampled outline close in can trigger a different lateral move.
+    if house.reproj_err_px > 1.35 || house.forward_mm <= 246.0 || house.dist_mm > 330.0 {
         return None;
     }
     // The fallback blob detector can report the same source label.
@@ -101,7 +103,7 @@ pub(super) fn print(
         super::TAG_PHYSICAL_MM,
     )
     .filter(|p| p.reproj_err_px <= 1.35 && p.normal_yaw_rad.abs() < 0.83)?;
-    if !tag::paired_house(t.corners_px, p.dist_mm, house) {
+    if p.forward_mm <= 246.0 || !tag::paired_house(t.corners_px, p.dist_mm, house) {
         return None;
     }
     t.dist_mm = p.dist_mm;
