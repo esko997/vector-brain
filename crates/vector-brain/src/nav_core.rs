@@ -240,9 +240,7 @@ impl HomingController {
         // Even a single body stop is significant. Losing sight of a
         // corner, or the stall monitor clearing as the wheels stop,
         // must not immediately reissue the previous forward command.
-        if matches!(telem.safety_trip, SafetyTrip::Cliff | SafetyTrip::Stall)
-            || (vision_fresh && vis.visual_slip)
-        {
+        if matches!(telem.safety_trip, SafetyTrip::Cliff | SafetyTrip::Stall) {
             self.brake_until_ms = now_ms.saturating_add(NAV_BLOCKED_REPLAN_MS);
             self.blocked_since_ms.get_or_insert(now_ms);
             self.detour_until_ms = None;
@@ -254,6 +252,9 @@ impl HomingController {
             return act;
         }
         let retry = std::mem::take(&mut self.brake_until_ms) != 0;
+        // Low texture can hide motion for one camera frame. Brake
+        // immediately; require persistent optical slip to spend a replan.
+        let slip = vision_fresh && vis.visual_slip;
         let front_blocked = range.is_some_and(|d| d < 115)
             || self.corridor.blocked(pose)
             || map.is_in_hazard(
@@ -265,7 +266,9 @@ impl HomingController {
         if let Some(until) = self.detour_until_ms {
             if now_ms < until {
                 let rem_ms = until.saturating_sub(now_ms);
-                if rem_ms > 550 {
+                if slip {
+                    act.stop_motors = true;
+                } else if rem_ms > 550 {
                     act.motors = Some((0.42 * self.detour_dir, -0.42 * self.detour_dir, 0.0, 0.0, 220));
                 } else {
                     let clear = !front_blocked;
@@ -298,7 +301,7 @@ impl HomingController {
                 let desired_yaw = dy.atan2(dx);
                 let err = normalize_angle(desired_yaw - pose.yaw_rad);
                 let obstacle = front_blocked;
-                let blocked_now = retry || (obstacle && err.abs() <= 0.35);
+                let blocked_now = retry || slip || (obstacle && err.abs() <= 0.35);
                 if blocked_now {
                     if self.blocked_since_ms.is_none() {
                         self.blocked_since_ms = Some(now_ms);
@@ -385,7 +388,9 @@ impl HomingController {
                     }
                     return act;
                 }
-                if err.abs() > 0.35 {
+                if slip {
+                    act.stop_motors = true;
+                } else if err.abs() > 0.35 {
                     let s = err.signum();
                     act.motors = Some((-0.42 * s, 0.42 * s, 0.0, 0.0, 250));
                 } else if obstacle {
