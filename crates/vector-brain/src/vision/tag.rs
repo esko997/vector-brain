@@ -36,9 +36,9 @@ impl Image<'_> {
         Some(row(i) * (1. - y.fract()) + row(i + self.w) * y.fract())
     }
 
-    // For each outer edge, find the local outward black-to-white step
-    // and fit normal offset vs. position. A dark interior is not an edge.
-    fn edge(&self, a: P, b: P) -> Option<(P, P)> {
+    // Fit subpixel offsets against position along one side. The printed
+    // marker is dark inside (+1), the factory outline is light inside (-1).
+    fn edge(&self, a: P, b: P, polarity: f32) -> Option<(P, P)> {
         let dir = sub(b, a);
         let size = length(dir);
         if !(13.0..=205.0).contains(&size) {
@@ -57,7 +57,7 @@ impl Image<'_> {
             while d <= radius + 0.01 {
                 let step =
                     self.value(along(pos, n, d + 0.55))? - self.value(along(pos, n, d - 0.55))?;
-                let wt = (step - 2.).max(0.).powi(2);
+                let wt = (polarity * step - 2.).max(0.).powi(2);
                 sum += wt * d;
                 weight += wt;
                 d += 0.4;
@@ -94,10 +94,10 @@ impl Image<'_> {
         Some((along(a, n, offset), along(dir, n, slope)))
     }
 
-    fn refine(&self, q: Quad) -> Option<Quad> {
+    fn refine(&self, q: Quad, polarity: f32) -> Option<Quad> {
         let mut edges = [((0., 0.), (0., 0.)); 4];
         for i in 0..4 {
-            edges[i] = self.edge(q[i], q[(i + 1) % 4])?;
+            edges[i] = self.edge(q[i], q[(i + 1) % 4], polarity)?;
         }
         let mut out = q;
         for i in 0..4 {
@@ -143,7 +143,7 @@ fn projector(q: Quad) -> Option<impl Fn(f32, f32) -> P> {
 
 pub(super) fn decode(gray: &[u8], w: usize, h: usize, q: Quad) -> Option<(u16, Quad, u32)> {
     let img = Image { gray, w, h };
-    let q = img.refine(q)?;
+    let q = img.refine(q, 1.)?;
     let project = projector(q)?;
     let sample = |x: f32, y: f32| -> Option<f32> {
         let mut s = 0.;
@@ -257,40 +257,81 @@ pub(super) fn guided_house(
     let x = tag.iter().map(|p| p.0).sum::<f32>() * 0.25;
     let y = tag.iter().map(|p| p.1).sum::<f32>() * 0.25;
     let img = Image { gray, w, h };
-    let mut best = None;
-    let mut max_score = 0.;
-    for (dy, scale) in [(1.24, 1.45), (1.5, 1.35), (1.22, 1.23)] {
-        let size = tw * scale;
-        let left = (x - size * 0.5).round();
-        let top = (y + dy * tw - size * 0.5).round();
-        if left < 1. || top < 1. || left + size >= w as f32 || top + size >= h as f32 {
-            continue;
-        }
-        let Some(p) = crate::charger_pose::estimate_charger_pose_3d(
-            gray,
-            w,
-            h,
-            left as usize,
-            top as usize,
-            size.round() as usize,
-            pitch,
-        ) else {
-            continue;
-        };
-        if !paired_house(tag, range, p) || p.reproj_err_px > 1.75 {
-            continue;
-        }
-        if let Some(score) = img.house_score(p.corners_px) {
-            if score > max_score {
-                max_score = score;
-                best = Some(p);
-            }
-        }
+    let left = img.ridge((x, y + 1.23 * tw), tw, 0.27, 0.88, true, 1.)?;
+    let right = img.ridge((x, y + 1.23 * tw), tw, 0.27, 0.88, true, -1.)?;
+    let width = right - left;
+    if !(0.9..=1.38).contains(&(width / tw)) {
+        return None;
     }
-    best
+    let centre = ((left + right) * 0.5, y + 1.28 * tw);
+    let bottom = img.ridge(centre, tw, 0.29, 0.89, false, -1.)?;
+    // The paper margin above the plaque can also appear as a bright
+    // horizontal band. Only consider tops compatible with a square below it.
+    let expected = (centre.1 + width - bottom) / tw;
+    let top = img.ridge(
+        centre,
+        tw,
+        (expected - 0.13).max(0.24),
+        (expected + 0.13).min(0.75),
+        false,
+        1.,
+    )?;
+    let q = img.refine(
+        [(left, top), (right, top), (right, bottom), (left, bottom)],
+        -1.,
+    )?;
+    img.house_score(q)?;
+    let p = crate::charger_pose::solve_upright_square_pose(
+        q,
+        w,
+        h,
+        pitch,
+        crate::charger_pose::CHARGER_SQUARE_MM,
+    )?;
+    (p.reproj_err_px <= 1.75 && paired_house(tag, range, p)).then_some(p)
 }
 
 impl Image<'_> {
+    // Measure contrast *across* each white band rather than applying
+    // a global brightness threshold to the whole backplate. Clip isolated
+    // peaks so a reflection cannot outweigh an entire side of the frame.
+    fn ridge(
+        &self,
+        centre: P,
+        tw: f32,
+        lo: f32,
+        hi: f32,
+        vertical: bool,
+        inward: f32,
+    ) -> Option<f32> {
+        let axis = if vertical { centre.0 } else { centre.1 };
+        let mut best = None;
+        let mut best_score = 12.;
+        for i in (lo * tw).ceil() as i32..=(hi * tw).floor() as i32 {
+            let p = axis - i as f32 * inward;
+            let mut score = 0.;
+            for j in -9..=9 {
+                let t = tw * 0.24 * j as f32 / 9.;
+                let at = |d: f32| {
+                    let v = p + d * tw * inward;
+                    self.value(if vertical {
+                        (v, centre.1 + t)
+                    } else {
+                        (centre.0 + t, v)
+                    })
+                };
+                let light = (at(0.05)? + at(0.08)?) * 0.5;
+                let a = at(-0.055)?;
+                let b = at(0.19)?;
+                score += (light - 0.7 * a.max(b) - 0.3 * a.min(b)).clamp(-20., 65.);
+            }
+            if score / 19. > best_score {
+                best_score = score / 19.;
+                best = Some(p);
+            }
+        }
+        best
+    }
     fn house_score(&self, q: Quad) -> Option<f32> {
         let project = projector(q)?;
         let sample = |x, y| self.value(project(x, y));
