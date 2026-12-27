@@ -499,9 +499,19 @@ impl DockingController {
             if vis.charger_source == "apriltag" {
                 true
             } else if vis.charger_source == "charger_cnn" {
-                // A saturated near-range box with no fitted corners can be a
-                // furniture leg. Never rotate or back up on that crop alone.
-                vis.charger_pose_3d.is_some() || vis.charger_dist_mm > 75.0
+                // Nearby furniture can fill a classifier box for multiple
+                // exposures. Require a fitted plaque before a terminal maneuver.
+                // Far crops can guide the initial approach when the map agrees.
+                if let Some(p) = vis.charger_pose_3d {
+                    p.reproj_err_px <= 2.5 && p.forward_mm > 0.0 && p.forward_mm.is_finite()
+                        && p.lateral_mm.is_finite()
+                } else {
+                    let dx = charger_pose.x_mm - pose.x_mm;
+                    let dy = charger_pose.y_mm - pose.y_mm;
+                    let seen_yaw = pose.yaw_rad - vis.charger_cx_norm.atan();
+                    vis.charger_dist_mm >= 270.0 && dx.hypot(dy) >= 60.0
+                        && normalize_angle(seen_yaw - dy.atan2(dx)).abs() < 0.75
+                }
             } else {
                 let tof_contradicts = telem.prox.filtered_range_mm().map_or(false, |d| d > 380)
                     && vis.charger_dist_mm > 20.0
@@ -1072,7 +1082,12 @@ impl DockingController {
                 let rev_yaw_deflect = normalize_angle(pose.yaw_rad - self.spin_target_yaw);
                 let roll = telem.imu.accel_g[1].abs();
                 let rail_climb_roll = roll > 0.20;
-                let rail_snag = rail_climb_roll || (now_ms.saturating_sub(self.stage_since_ms) > 650
+                // Both rear reflectance channels darken on the ramp. A yaw
+                // excursion here can pin the body while both treads keep
+                // spinning and odometry runs well past the wall.
+                let ramp_twist = telem.cliffs[2..].iter().all(|&r| (1..=210).contains(&r))
+                    && rev_yaw_deflect.abs() > 0.14;
+                let rail_snag = rail_climb_roll || ramp_twist || (now_ms.saturating_sub(self.stage_since_ms) > 650
                     && (left_stalled
                         || right_stalled
                         || rev_yaw_deflect.abs() > 0.26
@@ -1176,6 +1191,8 @@ impl DockingController {
                             "snagged right rail (shift left)"
                         } else if left_stalled && !right_stalled {
                             "snagged left rail (shift right)"
+                        } else if ramp_twist {
+                            "twisted on ramp"
                         } else if rail_climb_roll || rev_yaw_deflect.abs() > 0.26 {
                             "climbed side rail"
                         } else if rail_snag {
@@ -1293,7 +1310,8 @@ impl DockingController {
                         head_level_cmd,
                         250,
                     ));
-                    if elapsed >= 1650 {
+                    let path_blocked = telem.prox.filtered_range_mm().is_some_and(|d| d < 105);
+                    if elapsed >= 1650 || path_blocked {
                         act.motors = None;
                         act.stop_motors = true;
                         let bear = (charger_pose.y_mm - pose.y_mm).atan2(charger_pose.x_mm - pose.x_mm);

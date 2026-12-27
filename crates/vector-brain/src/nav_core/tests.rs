@@ -386,3 +386,60 @@ fn saturated_unposed_cnn_crop_cannot_trigger_docking_or_freeze_scan() {
     assert_eq!(c.stage, DockStage::Searching);
     assert!(a.motors.is_some_and(|(l, r, ..)| l < 0.0 && r > 0.0));
 }
+
+#[test]
+fn furniture_matches_cannot_authorize_an_unposed_close_approach() {
+    for (range, yaw, accept) in [
+        (83., 180_f32, false),
+        (233., 180., false),
+        (406., 0., false),
+        (406., 180., true),
+    ] {
+        let mut c = DockingController {
+            active: true,
+            stage: DockStage::Searching,
+            ..Default::default()
+        };
+        let mut map = SpatialMap::default();
+        map.pose.x_mm = 240.;
+        map.pose.yaw_rad = yaw.to_radians();
+        let mut v = image(2, 500, 0.);
+        v.charger_dist_mm = range;
+        v.charger_pose_3d = None;
+        c.step(500, &TelemetryFrame::default(), &v, true, 0.2, None, &mut map);
+        assert_eq!(c.stage == DockStage::Approaching, accept);
+    }
+}
+
+#[test]
+fn ramp_twist_stops_reverse_with_both_encoders_running() {
+    for (rear, angle, snag) in [
+        ([119, 105], 12_f32, true),
+        ([112, 132], -11., true),
+        ([141, 239], 3., false),
+        ([610, 581], 10., false),
+    ] {
+        let mut c = DockingController {
+            active: true,
+            stage: DockStage::BackingOntoDock,
+            rev_anchor_enc: Some([0, 0]),
+            ..Default::default()
+        };
+        let mut t = TelemetryFrame::default();
+        t.cliffs[2..].copy_from_slice(&rear);
+        t.encoders[0].pos = -30;
+        t.encoders[1].pos = 70;
+        let mut m = SpatialMap::default();
+        m.pose.yaw_rad = angle.to_radians();
+        let a = c.step(900, &t, &VisionOverlay::default(), true, 0.2, None, &mut m);
+        assert_eq!(a.stop_motors, snag);
+        assert_eq!(a.motors.is_none(), snag);
+        assert_eq!(c.stage == DockStage::RetryPullout, snag);
+        if snag {
+            t.prox.raw_range_mm = 80;
+            t.prox.signal_rate_mcps = 4600;
+            let b = step(&mut c, 1000, &t, &VisionOverlay::default());
+            assert!(b.stop_motors && b.motors.is_none());
+        }
+    }
+}
