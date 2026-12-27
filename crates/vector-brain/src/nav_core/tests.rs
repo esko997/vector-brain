@@ -729,8 +729,13 @@ fn stationary_head_leveling_adapts_before_search_with_no_pulses_while_driving() 
         for ms in (0..=6000).step_by(100) {
             filtered = 0.8 * filtered + 0.2 * pitch;
             let act = controller.step(
-                ms, &TelemetryFrame::default(), &VisionOverlay::default(),
-                true, filtered, None, &mut map,
+                ms,
+                &TelemetryFrame::default(),
+                &VisionOverlay::default(),
+                true,
+                filtered,
+                None,
+                &mut map,
             );
             if controller.stage == DockStage::Searching {
                 found_at.get_or_insert(ms);
@@ -845,8 +850,23 @@ fn fitted_tray_at_real_standoffs_distinguishes_the_two_entries() {
                 width_slope: 0.43,
                 confidence: 0.85,
             });
-            c.step(200 * seq, &TelemetryFrame::default(), &v, true, 0.2, None, &mut m);
-            assert_eq!(c.stage, if seq == 1 { DockStage::Approaching } else { expected });
+            c.step(
+                200 * seq,
+                &TelemetryFrame::default(),
+                &v,
+                true,
+                0.2,
+                None,
+                &mut m,
+            );
+            assert_eq!(
+                c.stage,
+                if seq == 1 {
+                    DockStage::Approaching
+                } else {
+                    expected
+                }
+            );
         }
         if expected == DockStage::AlignCenterline {
             assert!(c.align_goal_xy.0 > 45. && c.align_goal_xy.1 > 0.);
@@ -1071,5 +1091,90 @@ fn continuous_search_only_while_facing_out_on_clear_floor_after_retry() {
         v.charger_glimpse = visible;
         let a = c.step(200, &t, &v, true, 0.2, None, &mut m);
         assert_eq!(a.motors.is_some_and(|(l, r, ..)| l * r < 0.), spin);
+    }
+}
+
+fn apron_brake() -> (DockingController, TelemetryFrame) {
+    let (mut c, mut t) = known_ramp(223., 171., [96, 223]);
+    let v = VisionOverlay::default();
+    t.imu.accel_g[1] = 0.26;
+    assert!(step(&mut c, 800, &t, &v).stop_motors);
+    for (ms, roll, pitch_rate) in [(900, 0.41, 62.), (1000, -0.21, -42.)] {
+        t.seq += 1;
+        t.timestamp_ms = ms;
+        t.imu.accel_g[1] = roll;
+        t.imu.gyro_dps[1] = pitch_rate;
+        t.cliffs = [417, 424, 132, 244];
+        t.encoders[0].pos = -1403;
+        t.encoders[1].pos = 1403;
+        let a = step(&mut c, ms, &t, &v);
+        assert!(a.stop_motors && a.motors.is_none());
+    }
+    assert!(c.seating.is_some());
+    (c, t)
+}
+
+#[test]
+fn late_rock_after_brake_waits_for_rest_then_seats_in_short_pulses() {
+    let (mut c, mut t) = apron_brake();
+    let v = VisionOverlay::default();
+    for ms in (1100..=2600).step_by(100) {
+        t.seq += 1;
+        t.timestamp_ms = ms;
+        t.imu.accel_g = [-0.98, -0.04, 0.02];
+        t.imu.gyro_dps[1] = if ms < 1400 { 19. } else { 1. };
+        let a = step(&mut c, ms, &t, &v);
+        if [1600, 2100, 2600].contains(&ms) {
+            assert_eq!(a.motors, Some((-0.475, -0.475, 0., 0., 100)));
+            t.encoders[0].pos -= 50;
+            t.encoders[1].pos += 50;
+        } else {
+            assert!(a.stop_motors && a.motors.is_none());
+            assert!(a.dock_failed_reason.is_none());
+        }
+    }
+    t.on_charger = true;
+    t.charger_volts = 5.;
+    t.seq += 1;
+    t.timestamp_ms = 2700;
+    let a = step(&mut c, 2700, &t, &v);
+    assert!(a.stop_motors && a.motors.is_none() && a.docked_success_ms.is_none());
+}
+
+#[test]
+fn settling_on_tray_never_retries_bad_or_stationary_wheels() {
+    for case in 0..11 {
+        let (mut c, mut t) = apron_brake();
+        let mut v = VisionOverlay::default();
+        let mut failed = false;
+        for ms in (1100..=3200).step_by(100) {
+            t.seq += 1;
+            t.timestamp_ms = ms;
+            t.imu.accel_g = [-0.98, -0.04, 0.02];
+            t.imu.gyro_dps[1] = 1.;
+            match case {
+                0 => t.safety_trip = SafetyTrip::Stall,
+                1 => t.cliffs[2] = 385,
+                2 => t.cliffs[3] = 72,
+                3 => t.cliff_gray_mask = 1,
+                4 => t.imu.accel_g[1] = 0.21,
+                5 => v.visual_slip = true,
+                6 => t.charger_volts = 1.4,
+                7 => t.encoders[1].pos += 18,
+                8 => t.timestamp_ms = 1000,
+                9 => t.imu.gyro_dps[1] = 21.,
+                _ => {}
+            }
+            let a = step(&mut c, ms, &t, &v);
+            if let Some((l, r, ..)) = a.motors {
+                assert!(case == 10 && ms == 1500 && l < 0. && r < 0.);
+            }
+            if a.dock_failed_reason.is_some() {
+                assert!(a.stop_motors && a.motors.is_none());
+                failed = true;
+                break;
+            }
+        }
+        assert!(failed, "case {case}");
     }
 }

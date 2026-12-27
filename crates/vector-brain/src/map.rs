@@ -11,7 +11,7 @@ pub const GRID_H: usize = 400;
 pub const CELL_MM: f32 = 55.0;
 
 /// Vector physical constants from Anki HAL: (0.96 * 29.0 * 0.25 * PI) / 172.3 = 0.1269 mm/tick
-const WHEEL_MM_PER_TICK: f32 = 0.1269;
+pub(crate) const WHEEL_MM_PER_TICK: f32 = 0.1269;
 const WHEELBASE_MM: f32 = 48.0;
 const MAX_VISUAL_KEYFRAMES: usize = 240;
 

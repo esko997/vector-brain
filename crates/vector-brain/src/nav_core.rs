@@ -3,6 +3,7 @@
 //! physics simulator so every improvement tested in simulation runs identically on the real robot.
 
 mod roll;
+mod seat;
 use roll::RollBrake;
 
 use crate::dock_evidence::{
@@ -394,6 +395,7 @@ pub struct DockingController {
     last_head_pitch: Option<f32>,
     rev_start_enc: Option<[i32; 2]>,
     roll_brake: Option<RollBrake>,
+    seating: Option<seat::Seating>,
     confirmed_tray: bool,
     rechecked_ramp: bool,
     rev_max_mm: f32,
@@ -446,6 +448,7 @@ impl Default for DockingController {
             last_head_pitch: None,
             rev_start_enc: None,
             roll_brake: None,
+            seating: None,
             confirmed_tray: false,
             rechecked_ramp: false,
             rev_max_mm: 270.0,
@@ -1304,6 +1307,13 @@ impl DockingController {
                 }
             }
             DockStage::BackingOntoDock => {
+                if let Some(ref mut seating) = self.seating {
+                    let out = seating.step(now_ms, telem, pose.yaw_rad, vis.visual_slip);
+                    if out.dock_failed_reason.is_some() {
+                        self.reset();
+                    }
+                    return out;
+                }
                 let cur_enc = [telem.encoders[0].pos, telem.encoders[1].pos];
                 if let Some(mut anchor) = self.rev_anchor_enc {
                     // Track LEFT and RIGHT treads INDEPENDENTLY! If one rear corner catches a
@@ -1386,6 +1396,24 @@ impl DockingController {
                         let dr = origin[1].abs_diff(cur_enc[1]);
                         dl.abs_diff(dr) as f32 * 0.1269 < 14.0
                     });
+                // The head IMU can still be pitching rapidly 200 ms after a
+                // late lip strike. A dynamic sample cannot prove a rail tilt.
+                // Only enter from an existing ramp brake, with both treads
+                // advancing, straight and fully over the tray. Keep braking.
+                if near_apron && ramp && !timed_out && !left_stalled && !right_stalled
+                    && self.partial_since.is_none() && telem.charger_volts < 0.6
+                    && rev_traveled_mm >= 145. && !vis.visual_slip
+                    && telem.safety_trip == SafetyTrip::None && (0.12..0.48).contains(&roll)
+                    && telem.imu.gyro_dps[1].abs() > 15.0
+                    && self.roll_brake.is_some_and(|b| (180..400).contains(&now_ms.saturating_sub(b.start_ms)))
+                {
+                    self.seating = Some(seat::Seating::new(now_ms, telem, pose.yaw_rad,
+                        (self.last_seen_dist.min(self.rev_max_mm) - rev_traveled_mm).max(0.)));
+                    act.stop_motors = true;
+                    act.dock_stage = Some("settling_apron");
+                    act.log = Some(("dock", format!("Holding for pitch to settle at {rev_traveled_mm:.0}mm")));
+                    return act;
+                }
                 let rocking = ramp && self.roll_brake.is_some_and(|b| now_ms.saturating_sub(b.start_ms) < 200);
                 let can_settle = !timed_out && self.partial_since.is_none()
                     && (ramp || (clear_floor && !continuing_ramp))
