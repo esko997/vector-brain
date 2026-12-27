@@ -1235,7 +1235,10 @@ fn distinct_second_lip_after_lower_ramp_check_requires_new_level_readings() {
             } else {
                 assert!(b.stop_motors && b.motors.is_none());
                 if b.dock_failed_reason.is_some() {
-                    assert_eq!((case, ms, b.dock_failed_reason), (1, 2300, Some("apron_limit")));
+                    assert_eq!(
+                        (case, ms, b.dock_failed_reason),
+                        (1, 2300, Some("apron_limit"))
+                    );
                     break;
                 }
             }
@@ -1258,7 +1261,10 @@ fn completed_tray_alignment_is_not_undone_by_a_drifted_axis_on_reacquisition() {
             ..Default::default()
         };
         let t = TelemetryFrame::default();
-        let mut v = VisionOverlay { visual_slip: slipped, ..Default::default() };
+        let mut v = VisionOverlay {
+            visual_slip: slipped,
+            ..Default::default()
+        };
         c.step(100, &t, &v, true, 0.2, None, &mut m);
         assert_eq!(c.stage, DockStage::Searching);
         let completed = measured && !slipped;
@@ -1273,5 +1279,176 @@ fn completed_tray_alignment_is_not_undone_by_a_drifted_axis_on_reacquisition() {
         c.step(500, &t, &v, true, 0.2, None, &mut m);
         assert_eq!(c.stage == DockStage::AlignCenterline, !completed);
         assert_eq!(c.align_maneuvers, if completed { 1 } else { 2 });
+    }
+}
+
+// A range reading on the pitched charger ramp is ambiguous. These fixtures
+// move the head independently of the body and use the signed tread encoders.
+fn floor_echo() -> (DockingController, TelemetryFrame) {
+    let (mut c, mut t) = known_ramp(200., 150., [335, 96]);
+    let mut flat = t.clone();
+    flat.cliffs = [580, 791, 642, 712];
+    flat.encoders[3].pos = -100;
+    flat.imu.accel_g = [-1., 0., 0.];
+    for ms in [100, 200, 300] {
+        flat.timestamp_ms = ms;
+        flat.seq += 1;
+        c.level_floor.observe(&flat);
+    }
+    t.imu.accel_g[1] = -0.45;
+    let a = step(&mut c, 800, &t, &VisionOverlay::default());
+    assert!(a.stop_motors && a.motors.is_none());
+    assert_eq!(c.stage, DockStage::RetryPullout);
+    // Raw pitch is zero again, but moving the head up by 90 ticks
+    // while the chassis went down means the nose points down by 11 deg.
+    t.imu.accel_g = [-1., 0., 0.];
+    t.encoders[3].pos = -10;
+    t.prox.raw_range_mm = 93;
+    t.prox.signal_rate_mcps = 6000;
+    t.prox.spad_count = 183;
+    (c, t)
+}
+
+fn echo_tick(c: &mut DockingController, t: &mut TelemetryFrame, ms: u64) -> NavAction {
+    t.seq += 1;
+    t.timestamp_ms = ms;
+    step(c, ms, t, &VisionOverlay::default())
+}
+
+fn first_exit_pulse() -> (DockingController, TelemetryFrame) {
+    let (mut c, mut t) = floor_echo();
+    for ms in (900..=1200).step_by(100) {
+        let a = echo_tick(&mut c, &mut t, ms);
+        assert!(a.stop_motors && a.motors.is_none(), "{ms}");
+    }
+    let a = echo_tick(&mut c, &mut t, 1300);
+    assert_eq!(a.motors, Some((0.43, 0.43, 0., 0., 165)));
+    let a = echo_tick(&mut c, &mut t, 1400);
+    assert!(a.motors.is_none() && !a.stop_motors);
+    (c, t)
+}
+
+#[test]
+fn advancing_away_from_ramp_takes_two_stable_samples_then_resumes_straight() {
+    for weak in [true, false] {
+        let (mut c, mut t) = first_exit_pulse();
+        t.encoders[0].pos += 78;
+        t.encoders[1].pos -= 78;
+        t.prox.raw_range_mm = if weak { 98 } else { 122 };
+        t.prox.signal_rate_mcps = if weak { 1950 } else { 3500 };
+        for ms in [1500, 1600, 1700] {
+            let a = echo_tick(&mut c, &mut t, ms);
+            assert!(a.stop_motors && a.motors.is_none() && a.dock_failed_reason.is_none());
+        }
+        // Wall clock is in the steering phase. Actual drive time is still
+        // below 550 ms, including the 165 ms pulse.
+        let a = echo_tick(&mut c, &mut t, 1800);
+        assert_eq!(a.dock_stage, Some("retry_pullout"));
+        assert!(a.motors.is_some_and(|(l, r, ..)| l == r && l == 0.5));
+        t.prox.raw_range_mm = 93;
+        t.prox.signal_rate_mcps = 6000;
+        for ms in (1900..=2700).step_by(100) {
+            let a = echo_tick(&mut c, &mut t, ms);
+            assert!(a.stop_motors && a.motors.is_none());
+            assert_eq!(a.dock_failed_reason.is_some(), ms == 2700);
+        }
+    }
+}
+
+#[test]
+fn ramp_exit_never_probes_a_flat_floor_stale_packet_or_unsafe_chassis() {
+    for case in 0..20 {
+        let (mut c, mut t) = floor_echo();
+        let mut v = VisionOverlay::default();
+        for ms in (900..=1700).step_by(100) {
+            t.seq += 1;
+            t.timestamp_ms = ms;
+            match case {
+                0 => t.encoders[3].pos = -100, // genuine obstacle on the level
+                1 => t.cliffs[0] = 251,
+                2 => t.cliffs[2..].copy_from_slice(&[450, 421]),
+                3 => t.cliff_gray_mask = 1,
+                4 => t.prox.spad_count = 43,
+                5 => t.prox.signal_rate_mcps = 11800,
+                6 => t.prox.raw_range_mm = 79,
+                7 => t.imu.accel_g[1] = 0.13,
+                8 => t.seq = 120,
+                9 => t.timestamp_ms = 1401,
+                10 => c.level_floor = Default::default(),
+                11 => t.timestamp_ms += 13_000,
+                12 => v.visual_slip = true,
+                13 => t.cliff_mask = 2,
+                14 => t.button_pressed = true,
+                15 => c.retry_anchor_yaw = 0.17,
+                16 => t.encoders[0].pos += 4,
+                17 => t.battery_flags = 0x20,
+                18 => t.safety_trip = SafetyTrip::Stall,
+                _ => c.pullout = lip::Pullout::new(false),
+            }
+            let a = step(&mut c, ms, &t, &v);
+            assert!(a.stop_motors && a.motors.is_none(), "case {case} t={ms}");
+            if a.dock_failed_reason.is_some() {
+                assert_eq!(a.dock_failed_reason, Some("pullout_blocked"));
+                break;
+            }
+        }
+        assert!(!c.active, "case {case}");
+    }
+}
+
+#[test]
+fn no_second_probe_after_a_closing_obstacle_stall_sensor_loss_or_plateau() {
+    for case in 0..13 {
+        let (mut c, mut t) = first_exit_pulse();
+        t.encoders[0].pos += 80;
+        t.encoders[1].pos -= 80;
+        match case {
+            0 => t.prox.raw_range_mm = 83,
+            1 => t.prox.signal_rate_mcps = 7399,
+            2 => t.prox.raw_range_mm = 0,
+            3 => t.prox.signal_rate_mcps = 0,
+            4 => t.imu.accel_g[1] = 0.33,
+            5 => t.cliff_mask = 1,
+            6 => t.cliff_gray_mask = 1,
+            7 => t.encoders[0].pos -= 80,
+            8 => {
+                t.encoders[0].pos -= 80;
+                t.encoders[1].pos += 80;
+            }
+            9 => t.encoders[1].pos -= 100,
+            10 => c.retry_anchor_yaw = 0.1,
+            11 => t.battery_flags = 8,
+            _ => (), // 10 mm of motion with unchanged pitch, distance and signal
+        }
+        for ms in (1500..=2100).step_by(100) {
+            let a = echo_tick(&mut c, &mut t, ms);
+            assert!(a.stop_motors && a.motors.is_none(), "case {case} t={ms}");
+            if a.dock_failed_reason.is_some() {
+                assert_eq!(a.dock_failed_reason, Some("pullout_blocked"));
+                break;
+            }
+        }
+        assert!(!c.active, "case {case}");
+    }
+}
+
+#[test]
+fn improving_floor_echo_cannot_renew_forever() {
+    let (mut c, mut t) = first_exit_pulse();
+    for (i, signal) in [4900, 4000, 3300].into_iter().enumerate() {
+        t.prox.signal_rate_mcps = signal;
+        t.encoders[0].pos += 70;
+        t.encoders[1].pos -= 70;
+        for delta in [200, 300, 400] {
+            let a = echo_tick(&mut c, &mut t, 1300 + 400 * i as u64 + delta);
+            if delta < 400 {
+                assert!(a.stop_motors && a.motors.is_none());
+            } else if i < 2 {
+                assert_eq!(a.motors, Some((0.43, 0.43, 0., 0., 165)));
+            } else {
+                assert!(a.stop_motors && a.motors.is_none());
+                assert_eq!(a.dock_failed_reason, Some("pullout_blocked"));
+            }
+        }
     }
 }

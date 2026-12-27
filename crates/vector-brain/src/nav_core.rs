@@ -2,6 +2,7 @@
 //! Shared verbatim between the real `vector-brain` autonomy loop and the headless `vector-sim`
 //! physics simulator so every improvement tested in simulation runs identically on the real robot.
 
+mod lip;
 mod roll;
 mod seat;
 use roll::RollBrake;
@@ -392,7 +393,8 @@ pub struct DockingController {
     standoff: StandoffViews,
     clearance_start: Option<(u64, [i32; 2], f32)>,
     clearance_count: u8,
-    pullout_wait_ms: Option<u64>,
+    level_floor: lip::Floor,
+    pullout: lip::Pullout,
     next_head_ms: u64,
     last_head_pitch: Option<f32>,
     rev_start_enc: Option<[i32; 2]>,
@@ -446,7 +448,8 @@ impl Default for DockingController {
             standoff: StandoffViews::default(),
             clearance_start: None,
             clearance_count: 0,
-            pullout_wait_ms: None,
+            level_floor: lip::Floor::default(),
+            pullout: lip::Pullout::default(),
             next_head_ms: 0,
             last_head_pitch: None,
             rev_start_enc: None,
@@ -534,6 +537,10 @@ impl DockingController {
                 self.reset();
             }
             return result;
+        }
+
+        if !vis.visual_slip && !matches!(self.stage, DockStage::BackingOntoDock | DockStage::RetryPullout) {
+            self.level_floor.observe(telem);
         }
 
         let pose = map.pose;
@@ -1557,7 +1564,16 @@ impl DockingController {
                         ));
                         self.stage = DockStage::RetryPullout;
                         self.stage_since_ms = now_ms;
-                        self.pullout_wait_ms = None;
+                        // Only a substantial, straight reverse toward a fitted
+                        // dock permits even considering a ramp-floor return.
+                        let near_ramp = self.turn_aim.is_some() && !timed_out
+                            && !left_stalled && !right_stalled && self.partial_since.is_none()
+                            && !vis.visual_slip && rev_yaw_deflect.abs() < 0.14
+                            && self.rev_start_enc.is_some_and(|origin| {
+                                let [l, r] = seat::reverse_mm(origin, cur_enc);
+                                l.min(r) >= 90. && l.max(r) < 235. && (l - r).abs() < 14.
+                            });
+                        self.pullout = lip::Pullout::new(near_ramp);
                         act.dock_stage = Some(self.stage.as_str());
                     }
                 } else if partial_contact {
@@ -1642,6 +1658,16 @@ impl DockingController {
                         }
                     }
                 } else {
+                    if let Some(out) = self.pullout.step(now_ms, telem, &mut self.stage_since_ms,
+                        normalize_angle(pose.yaw_rad - self.retry_anchor_yaw),
+                        self.level_floor.recent(telem), vis.visual_slip) {
+                        if out.dock_failed_reason.is_some() {
+                            self.reset();
+                        }
+                        return out;
+                    }
+                    let elapsed = now_ms.saturating_sub(self.stage_since_ms);
+                    act.dock_stage = Some(self.stage.as_str());
                     // Drift-immune, alcove-safe relative lane-change pullout anchored to `retry_anchor_yaw`!
                     // Pulls DEAD STRAIGHT forward off the rails first (0..550ms), then executes a
                     // controlled 18-26 deg lateral nudge away from the snagged rail (550..1300ms)
@@ -1669,23 +1695,6 @@ impl DockingController {
                         head_level_cmd,
                         250,
                     ));
-                    let path_blocked = telem.prox.filtered_range_mm().is_some_and(|d| d < 105);
-                    if path_blocked {
-                        // Brake on the first close reading. A single transient
-                        // range during ramp pitch change must not cause a spin
-                        // in place against the rail.
-                        act.motors = None;
-                        act.stop_motors = true;
-                        let start = *self.pullout_wait_ms.get_or_insert(now_ms);
-                        if now_ms.saturating_sub(start) >= 800 {
-                            self.reset();
-                            return failed_stop("pullout_blocked");
-                        }
-                        return act;
-                    }
-                    if let Some(start) = self.pullout_wait_ms.take() {
-                        self.stage_since_ms += now_ms.saturating_sub(start);
-                    }
                     if now_ms.saturating_sub(self.stage_since_ms) >= 1650 {
                         act.motors = None;
                         act.stop_motors = true;
