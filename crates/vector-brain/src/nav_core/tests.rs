@@ -1045,3 +1045,31 @@ fn braked_upper_lip_rocks_onto_apron_before_the_stationary_check() {
         }
     }
 }
+
+#[test]
+fn continuous_search_only_while_facing_out_on_clear_floor_after_retry() {
+    for (retry, tray, floor, yaw, visible, spin) in [
+        (1, true, 640, 0.1, false, true),
+        (0, true, 640, 0.1, false, false),
+        (1, false, 640, 0.1, false, false),
+        (1, true, 138, 0.1, false, false),
+        (1, true, 640, 1.3, false, false),
+        (1, true, 640, 0.1, true, false),
+    ] {
+        let mut c = DockingController {
+            active: true,
+            retries: retry,
+            confirmed_tray: tray,
+            stage: DockStage::Searching,
+            ..Default::default()
+        };
+        let mut m = SpatialMap::default();
+        m.pose.yaw_rad = yaw;
+        let mut t = TelemetryFrame::default();
+        t.cliffs = [640, 733, 672, floor];
+        let mut v = VisionOverlay::default();
+        v.charger_glimpse = visible;
+        let a = c.step(200, &t, &v, true, 0.2, None, &mut m);
+        assert_eq!(a.motors.is_some_and(|(l, r, ..)| l * r < 0.), spin);
+    }
+}

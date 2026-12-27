@@ -711,8 +711,22 @@ impl DockingController {
                     // 2) Wait 600ms DEAD STILL FIRST (> 200ms post-turn frame + 300ms camera lag),
                     //    then fire a 200ms @ +-0.50*batt_boost pulse (~18-20 deg on real skid-steer hardwood!).
                     let phase_ms = elapsed % 800;
+                    // A verified tray lies behind us after the pullout. On
+                    // bare floor the first part of the turn cannot put the
+                    // plaque near the center of view. Return to still-frame
+                    // scanning well before reaching the expected bearing.
+                    let facing_out = self.confirmed_tray && self.retries > 0
+                        && elapsed < 1200 && self.search_swept_rad < 1.24
+                        && normalize_angle(pose.yaw_rad - self.retry_anchor_yaw).abs() < 1.24
+                        && telem.cliffs.iter().all(|&c| c > 300)
+                        && telem.cliff_mask == 0 && telem.cliff_gray_mask == 0
+                        && telem.safety_trip == SafetyTrip::None
+                        && range.is_none_or(|d| d > 130) && !vis.visual_slip;
                     if vis.charger_glimpse && !vis.charger_detected && vision_fresh {
                         act.motors = Some((0.0, 0.0, 0.0, head_level_cmd, 220));
+                    } else if facing_out {
+                        let speed = self.search_dir * 0.46;
+                        act.motors = Some((-speed, speed, 0.0, head_level_cmd, 155));
                     } else if phase_ms >= 600 {
                         let spd = (0.50 * batt_boost).min(0.64);
                         act.motors = Some((-spd * self.search_dir, spd * self.search_dir, 0.0, head_level_cmd, 210));
