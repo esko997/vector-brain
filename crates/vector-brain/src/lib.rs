@@ -9,6 +9,7 @@ pub mod familiar;
 pub mod map;
 pub mod mcp;
 pub mod nav_core;
+mod power;
 pub mod state;
 pub mod tray_stripe;
 pub mod vision;

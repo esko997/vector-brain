@@ -519,14 +519,41 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
             }));
         }
 
+        // A low battery warning can still allow a controlled return. A
+        // shutdown or thermal fault must interrupt any autonomous drive.
+        if crate::power::motion_inhibited(&telem) {
+            if matches!(mode, AutonomyMode::CuriousRoam | AutonomyMode::Scan360
+                | AutonomyMode::Navigating | AutonomyMode::ReturningHome | AutonomyMode::VisualDocking) {
+                state.nav_waypoints.write().await.clear();
+                homing.reset();
+                docking.reset();
+                quiet_return_pending = false;
+                let home = matches!(mode, AutonomyMode::ReturningHome | AutonomyMode::VisualDocking);
+                apply_nav_action(
+                    &state, home,
+                    NavAction {
+                        stop_motors: true,
+                        next_mode: Some(AutonomyMode::Idle),
+                        dock_failed_reason: (home || scheduled_run_deadline.is_some()).then_some("power_fault"),
+                        log: Some(("battery", format!("Autonomy stopped, syscon flags {:#06x}", telem.battery_flags))),
+                        ..Default::default()
+                    },
+                    &mut home_fail_count, &mut home_backoff_until, &mut scheduled_run_deadline,
+                    scheduled_silent,
+                ).await;
+            }
+            stable_power = crate::dock_evidence::ContactDwell::default();
+            continue;
+        }
+
         // Automatic return-home & distance-aware battery bookkeeping
         let picked_up = telem.safety_trip == SafetyTrip::PickedUp;
         let dist_home_m = state.map.read().await.distance_to_charger_mm() / 1000.0;
         let effective_low_batt_v =
             (cfg.low_battery_volts + (dist_home_m * 0.04).min(0.14)).clamp(3.65, 3.82);
-        let low_batt = !telem.on_charger
-            && telem.battery_volts > 2.5
-            && telem.battery_volts <= effective_low_batt_v;
+        let syscon_low = crate::power::low_warning(&telem);
+        let low_batt = !telem.on_charger && (syscon_low
+            || (telem.battery_volts > 2.5 && telem.battery_volts <= effective_low_batt_v));
         let power_verified = stable_power.update(now_ms(), &telem);
         if power_verified {
             home_fail_count = 0;
@@ -567,13 +594,9 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
             let now_epoch = now_ms();
             let launch = {
                 let mut sched = state.schedule.write().await;
-                // Recognize Anki syscon's post-full-charge battery-disconnect float rail (~3.56V on dock)
-                let eff_launch_v = if telem.on_charger && (3.52..=3.61).contains(&telem.battery_volts) {
-                    4.18
-                } else {
-                    telem.battery_volts
-                };
-                if sched.due_to_launch(now_epoch, local_hour, power_verified, eff_launch_v) {
+                if crate::power::schedule_voltage(&telem).is_some_and(|v| {
+                    sched.due_to_launch(now_epoch, local_hour, power_verified, v)
+                }) {
                     sched.last_run_ms = now_epoch;
                     Some((sched.max_run_mins, sched.silent_night_mode))
                 } else {
@@ -673,10 +696,12 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                 mode,
                 AutonomyMode::CuriousRoam | AutonomyMode::Scan360 | AutonomyMode::Navigating
             );
-            if home_attempt_allowed {
+            // Do not start a stationary robot on a syscon warning. Allow
+            // an active mission to return, with the usual retry bounds.
+            if home_attempt_allowed && (driving || !syscon_low) {
                 state.log("battery", format!(
-                    "Low battery ({:.2}V <= {:.2}V @ {:.1}m home) — returning to charger (attempt {}/{})",
-                    telem.battery_volts, effective_low_batt_v, dist_home_m, home_fail_count + 1, MAX_HOME_ATTEMPTS
+                    "Low battery (flags {:#06x}, reported {:.2}V, return {:.2}V @ {:.1}m home) returning to charger (attempt {}/{})",
+                    telem.battery_flags, telem.battery_volts, effective_low_batt_v, dist_home_m, home_fail_count + 1, MAX_HOME_ATTEMPTS
                 )).await;
                 if !(scheduled_run_deadline.is_some() && scheduled_silent) {
                     state.play_chirp(ChirpPreset::Dock).await;
