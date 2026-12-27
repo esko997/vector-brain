@@ -60,11 +60,39 @@ pub(crate) fn localize(gray: &[u8], w: usize, h: usize, pitch: f32) -> Option<Ch
     if w < 64 || h < 48 || gray.len() != w.checked_mul(h)? {
         return None;
     }
+    // Glare can wash out just one corner. Recover local contrast against
+    // a box twice the width of a close stroke, keeping edges in place.
+    detect(gray, w, h, pitch, false).or_else(|| {
+        let integral = crate::charger_cnn::build_integral(gray, w, h);
+        let mut local = Vec::with_capacity(gray.len());
+        let stride = w + 1;
+        for y in 0..h {
+            let y0 = y.saturating_sub(12);
+            let y1 = (y + 13).min(h);
+            for x in 0..w {
+                let x0 = x.saturating_sub(12);
+                let x1 = (x + 13).min(w);
+                let right = integral[y1 * stride + x1] - integral[y0 * stride + x1];
+                let left = integral[y1 * stride + x0] - integral[y0 * stride + x0];
+                let mean = ((right - left) as usize / ((x1 - x0) * (y1 - y0))) as i32;
+                let delta = gray[y * w + x] as i32 - mean;
+                local.push((128 + 3 * delta / 2).clamp(0, 255) as u8);
+            }
+        }
+        detect(&local, w, h, pitch, true)
+    })
+}
+
+fn detect(gray: &[u8], w: usize, h: usize, pitch: f32, corrected: bool) -> Option<ChargerPose3D> {
     let mut visited = vec![false; gray.len()];
     let mut pending = Vec::with_capacity(1000);
     let mut best: Option<Candidate> = None;
-    // Use the raw luma. Shadow enhancement can join the border to the wall.
-    for threshold in [50, 70, 90, 110, 130, 150, 170, 190] {
+    let levels: &[u8] = if corrected {
+        &[145, 160, 175, 190]
+    } else {
+        &[50, 70, 90, 110, 130, 150, 170, 190]
+    };
+    for &threshold in levels {
         visited.fill(false);
         for (index, &g) in gray.iter().enumerate() {
             if g <= threshold || visited[index] {
@@ -104,7 +132,7 @@ pub(crate) fn localize(gray: &[u8], w: usize, h: usize, pitch: f32) -> Option<Ch
             let height = y1 - y0 + 1;
             let size = width.max(height);
             let pad = size / 10 + 2;
-            if width.min(height) < 22
+            if width.min(height) < (if corrected { 42 } else { 22 })
                 || size > 110
                 || x0 < pad
                 || y0 < pad

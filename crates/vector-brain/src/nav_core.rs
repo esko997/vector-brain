@@ -381,6 +381,10 @@ pub struct DockingController {
     still_at: Option<(u32, u64)>,
     observe_after_ms: u64,
     standoff: StandoffViews,
+    clearance_start: Option<(u64, [i32; 2], f32)>,
+    clearance_count: u8,
+    pullout_wait_ms: Option<u64>,
+    next_head_ms: u64,
     rev_start_enc: Option<[i32; 2]>,
     roll_brake: Option<(u64, u32, u64)>,
     rev_max_mm: f32,
@@ -425,6 +429,10 @@ impl Default for DockingController {
             still_at: None,
             observe_after_ms: 0,
             standoff: StandoffViews::default(),
+            clearance_start: None,
+            clearance_count: 0,
+            pullout_wait_ms: None,
+            next_head_ms: 0,
             rev_start_enc: None,
             roll_brake: None,
             rev_max_mm: 270.0,
@@ -508,7 +516,10 @@ impl DockingController {
         // the known dock direction right after ReturningHome arrives at the alcove mouth!
         // (AprilTag ID 0 always bypasses; bearing gate automatically relaxes after 5.5s or on
         // vantage relocate so kidnapped/carried robots still recover across 360°!)
-        let charger_seen = if vis.charger_detected && vision_fresh && vis.frame_seq != 0
+        let range = telem.prox.filtered_range_mm();
+        let inconsistent = range.is_some_and(|d| d < 190 && vis.charger_dist_mm > 330.)
+            || (self.retries > 0 && vis.charger_dist_mm > 425.);
+        let charger_seen = if vis.charger_detected && !inconsistent && vision_fresh && vis.frame_seq != 0
             && vis.frame_ms <= now_ms && now_ms - vis.frame_ms <= 700 {
             if vis.charger_source == "apriltag" {
                 true
@@ -566,28 +577,25 @@ impl DockingController {
             charger_seen && vis.frame_seq != 0 && vis.frame_ms <= now_ms && now_ms - vis.frame_ms <= 700
         });
 
-        // Real Vector 2.0 BMI160 is tilted ~+17° (+0.30 rad) relative to the camera horizon,
-        // and the head motor has ~0.45 PWM stiction. Use a wide ±10° deadband with a slow
-        // 100ms ON / 500ms OFF ±0.50 nudge so the head settles cleanly and stays rock-steady
-        // without bang-bang bobbing during Searching/Approaching!
-        let head_err = 0.20 - head_pitch_rad;
-        let head_period = if self.stage == DockStage::PrePosture { 240 } else { 600 };
-        let head_level_cmd = if head_err.abs() > 0.16 {
-            if (now_ms % head_period) < 100 {
-                0.52 * head_err.signum()
-            } else {
-                0.0
-            }
-        } else {
-            0.0
-        };
-
+        // A single 65 ms pulse changed resting pitch by 0.26 rad.
+        // Do not chase transient acceleration while turning or on the ramp.
+        let head_level_cmd = 0.0;
         match self.stage {
             DockStage::PrePosture => {
+                let head_err = 0.20 - head_pitch_rad;
+                let adjust = head_err.abs() > 0.15 && now_ms >= self.next_head_ms
+                    && now_ms.saturating_sub(self.stage_since_ms) < 1600;
                 act.face = Some((Emotion::Docking, Some("LEVELING".to_string()), (0.0, 0.0)));
-                act.motors = Some((0.0, 0.0, -0.70, head_level_cmd, 250));
-                if (head_err.abs() <= 0.16 && now_ms.saturating_sub(self.stage_since_ms) >= 450)
-                    || now_ms.saturating_sub(self.stage_since_ms) >= 1300
+                if adjust {
+                    let ttl = if head_err.abs() > 0.21 { 65 } else { 50 };
+                    self.next_head_ms = now_ms + 620;
+                    act.motors = Some((0.,0.,-0.70,0.48*head_err.signum(),ttl));
+                } else {
+                    act.motors = Some((0.,0.,-0.70,0.,220));
+                }
+                if now_ms >= self.next_head_ms && ((head_err.abs() <= 0.15
+                    && now_ms.saturating_sub(self.stage_since_ms) >= 450)
+                    || now_ms.saturating_sub(self.stage_since_ms) >= 1700)
                 {
                     let bear = (charger_pose.y_mm - pose.y_mm).atan2(charger_pose.x_mm - pose.x_mm);
                     let err = normalize_angle(bear - pose.yaw_rad);
@@ -618,6 +626,7 @@ impl DockingController {
                     self.stage_since_ms = now_ms;
                     self.approach_lost_since_ms = None;
                     self.search_last_yaw = None;
+                    self.last_seen_cx = vis.charger_cx_norm;
                     self.standoff = StandoffViews::default();
                     self.observe_after_ms = now_ms + 70;
                     act.dock_stage = Some(self.stage.as_str());
@@ -669,6 +678,44 @@ impl DockingController {
                 }
             }
             DockStage::Approaching => {
+                // Reposition only after a close plaque and the proximity
+                // sensor agree. Keep each reverse pulse short and demand a
+                // new view before extending it. Never pivot against a tray.
+                if let Some((start, origin, yaw)) = self.clearance_start {
+                    let left = origin[0].abs_diff(telem.encoders[0].pos) as f32 * 0.1269;
+                    let right = origin[1].abs_diff(telem.encoders[1].pos) as f32 * 0.1269;
+                    let err = normalize_angle(yaw - pose.yaw_rad);
+                    let floor = telem.cliffs[2..].iter().all(|&v| v > 300)
+                        && telem.cliff_mask == 0 && telem.cliff_gray_mask == 0;
+                    let done = left.max(right) >= 85.0
+                        || range.is_some_and(|d| d >= 193)
+                        || fresh_pose_3d.is_some_and(|p| p.forward_mm >= 177.0);
+                    let expired = now_ms.saturating_sub(start) > 5800;
+                    if !floor || err.abs() > 0.23 || (left-right).abs() > 22.0
+                        || telem.safety_trip != SafetyTrip::None || vis.visual_slip
+                        || telem.imu.accel_g[1].abs() > 0.2 {
+                        self.reset();
+                        return failed_stop("clearance_blocked");
+                    }
+                    if done || expired {
+                        self.clearance_start = None;
+                        self.standoff = StandoffViews::default();
+                        self.observe_after_ms = now_ms + 90;
+                        self.approach_lost_since_ms = None;
+                        act.stop_motors = true;
+                        act.dock_stage = Some(self.stage.as_str());
+                        act.log = Some(("dock",format!("Standoff reset after {:.0}mm", (left+right)*0.5)));
+                    } else if vis.frame_ms >= self.observe_after_ms && charger_seen
+                        && fresh_pose_3d.is_some_and(|p| p.dist_mm < 225.)
+                        && range.is_some_and(|d| (65..195).contains(&d)) {
+                        let corr = (err*0.7).clamp(-0.09,0.09);
+                        self.observe_after_ms = now_ms + 285;
+                        act.motors = Some((-0.45-corr,-0.45+corr,0.,0.,180));
+                    } else if now_ms.saturating_add(95) > self.observe_after_ms {
+                        act.stop_motors = true;
+                    }
+                    return act;
+                }
                 // A delayed image from before the last turn must never
                 // trigger another pulse or a blind reverse.
                 if charger_seen && vis.frame_ms < self.observe_after_ms {
@@ -746,6 +793,22 @@ impl DockingController {
                 };
                 self.last_seen_cx = cx;
                 self.last_seen_dist = est_dist;
+
+                if est_dist < 145. && cx.abs() < 0.36 && self.clearance_count < 2
+                    && range.is_some_and(|d| (65..165).contains(&d))
+                    && fresh_pose_3d.is_some_and(|p| p.dist_mm < 165. && p.tz_mm > 60.) {
+                    act.stop_motors = true;
+                    act.dock_stage = Some("confirming_standoff");
+                    if self.standoff.accept(vis, fresh_pose_3d.unwrap()).is_some() {
+                        self.clearance_start = Some((now_ms,
+                            [telem.encoders[0].pos, telem.encoders[1].pos], pose.yaw_rad));
+                        self.clearance_count += 1;
+                        self.observe_after_ms = now_ms;
+                        self.standoff = StandoffViews::default();
+                        act.log = Some(("dock",format!("Too close to pivot at {est_dist:.0}mm, restoring standoff")));
+                    }
+                    return act;
+                }
 
                 // TRUE CENTERLINE INTERCEPT (mirror-flip-safe!):
                 // 1) Primary (zero +-phi ambiguity at ALL distances!): when `retries == 0` and
@@ -958,7 +1021,9 @@ impl DockingController {
                     let steer = (cx_err * 0.32).clamp(-0.13, 0.13);
                     // Latency-safe step-advance when close (< 360mm): 180ms move + 540ms crisp look
                     let near_pause = est_dist < 360.0 && (now_ms.saturating_sub(self.stage_since_ms) % 720) >= 180;
-                    if near_pause {
+                    if range.is_some_and(|d| d < 130) {
+                        act.stop_motors = true;
+                    } else if near_pause {
                         act.motors = Some((0.0, 0.0, 0.0, head_level_cmd, 220));
                     } else {
                         if est_dist < 360.0 {
@@ -1282,6 +1347,7 @@ impl DockingController {
                         ));
                         self.stage = DockStage::RetryPullout;
                         self.stage_since_ms = now_ms;
+                        self.pullout_wait_ms = None;
                         act.dock_stage = Some(self.stage.as_str());
                     }
                 } else if partial_contact {
@@ -1394,7 +1460,23 @@ impl DockingController {
                         250,
                     ));
                     let path_blocked = telem.prox.filtered_range_mm().is_some_and(|d| d < 105);
-                    if elapsed >= 1650 || path_blocked {
+                    if path_blocked {
+                        // Brake on the first close reading. A single transient
+                        // range during ramp pitch change must not cause a spin
+                        // in place against the rail.
+                        act.motors = None;
+                        act.stop_motors = true;
+                        let start = *self.pullout_wait_ms.get_or_insert(now_ms);
+                        if now_ms.saturating_sub(start) >= 800 {
+                            self.reset();
+                            return failed_stop("pullout_blocked");
+                        }
+                        return act;
+                    }
+                    if let Some(start) = self.pullout_wait_ms.take() {
+                        self.stage_since_ms += now_ms.saturating_sub(start);
+                    }
+                    if now_ms.saturating_sub(self.stage_since_ms) >= 1650 {
                         act.motors = None;
                         act.stop_motors = true;
                         let bear = (charger_pose.y_mm - pose.y_mm).atan2(charger_pose.x_mm - pose.x_mm);

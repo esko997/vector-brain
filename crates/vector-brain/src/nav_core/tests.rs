@@ -563,3 +563,112 @@ fn reverse_trim_only_learns_on_new_moving_floor_samples() {
     step(&mut c, 1600, &t, &v);
     assert_eq!(c.rev_trim, 0.062);
 }
+
+#[test]
+fn far_fitted_hit_cannot_overrule_near_tof_or_reacquire_far_on_retry() {
+    for (range, retries) in [(135, 0), (810, 1)] {
+        let mut c = DockingController {
+            active: true,
+            stage: DockStage::Searching,
+            retries,
+            ..Default::default()
+        };
+        let mut t = TelemetryFrame::default();
+        t.prox.raw_range_mm = range;
+        t.prox.signal_rate_mcps = 14000;
+        let mut v = image(1, 500, -134.);
+        v.charger_dist_mm = 912.;
+        let p = v.charger_pose_3d.as_mut().unwrap();
+        p.forward_mm = 902.;
+        p.reproj_err_px = 0.2;
+        let a = step(&mut c, 500, &t, &v);
+        assert_eq!(c.stage, DockStage::Searching);
+        assert!(a.motors.is_none_or(|(l, r, ..)| l + r <= 0.));
+    }
+}
+
+#[test]
+fn close_clearance_needs_new_views_and_stops_on_dark_rear() {
+    let mut c = DockingController {
+        active: true,
+        stage: DockStage::Approaching,
+        ..Default::default()
+    };
+    let mut t = TelemetryFrame::default();
+    t.cliffs = [600; 4];
+    t.prox.raw_range_mm = 109;
+    t.prox.signal_rate_mcps = 6000;
+    let mut v = image(1, 400, 4.);
+    let p = v.charger_pose_3d.as_mut().unwrap();
+    v.charger_dist_mm = 115.;
+    p.forward_mm = 115.;
+    p.dist_mm = 115.;
+    p.tz_mm = 115.;
+    assert!(step(&mut c, 400, &t, &v).stop_motors);
+    assert!(step(&mut c, 500, &t, &v).stop_motors);
+    assert!(c.clearance_start.is_none());
+    v.frame_seq = 2;
+    v.frame_ms = 600;
+    assert!(step(&mut c, 600, &t, &v).stop_motors);
+    v.frame_seq = 3;
+    v.frame_ms = 700;
+    assert!(step(&mut c, 700, &t, &v)
+        .motors
+        .is_some_and(|(l, r, _, _, ttl)| l < 0. && r < 0. && ttl <= 180));
+    assert!(step(&mut c, 900, &t, &v).motors.is_none());
+    t.cliffs[3] = 55;
+    let a = step(&mut c, 1000, &t, &v);
+    assert!(a.stop_motors && a.motors.is_none());
+    assert_eq!(a.dock_failed_reason, Some("clearance_blocked"));
+}
+
+#[test]
+fn stationary_head_probe_is_short_and_never_retriggers_while_scanning() {
+    let mut c = DockingController::default();
+    let mut map = SpatialMap::default();
+    for (ms, angle, pulse) in [
+        (100, -0.08, true),
+        (200, -0.05, false),
+        (720, 0.18, false),
+        (800, -0.11, false),
+    ] {
+        let a = c.step(
+            ms,
+            &TelemetryFrame::default(),
+            &VisionOverlay::default(),
+            true,
+            angle,
+            None,
+            &mut map,
+        );
+        assert_eq!(
+            a.motors
+                .is_some_and(|(_, _, _, h, ttl)| h > 0. && ttl == 65),
+            pulse
+        );
+        if !pulse {
+            assert!(a.motors.is_none_or(|(_, _, _, h, _)| h == 0.));
+        }
+    }
+    assert_eq!(c.stage, DockStage::Searching);
+}
+
+#[test]
+fn blocked_pullout_never_spins_on_rail() {
+    let mut c = DockingController {
+        active: true,
+        stage: DockStage::RetryPullout,
+        retries: 1,
+        ..Default::default()
+    };
+    let mut t = TelemetryFrame::default();
+    t.prox.raw_range_mm = 92;
+    t.prox.signal_rate_mcps = 4100;
+    let v = VisionOverlay::default();
+    let a = step(&mut c, 50, &t, &v);
+    assert!(a.stop_motors && a.motors.is_none());
+    assert_eq!(c.stage, DockStage::RetryPullout);
+    let b = step(&mut c, 900, &t, &v);
+    assert!(b.stop_motors && b.motors.is_none());
+    assert_eq!(b.dock_failed_reason, Some("pullout_blocked"));
+}
