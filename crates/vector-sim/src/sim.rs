@@ -318,7 +318,10 @@ pub struct PairedDiagnostics {
     pub non_tag_blocked_by_requires_tag: u32,
     pub paired_turn_used: bool,
     pub stripe_turn_used: bool,
+    /// Geometric opportunity in the simulator, separate from the controller's decision.
     pub gated_ramp_entry_seen: bool,
+    pub checking_ramp_ticks: u32,
+    pub seating_ramp_pulses: u32,
     pub max_tag_bit_errors: u32,
 }
 
@@ -2481,6 +2484,14 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
         }
         if let Some(st) = act.dock_stage {
             if let Some(d) = hw_diag.as_mut() {
+                if let Some(pd) = &mut d.paired_diag {
+                    if st == "checking_ramp" {
+                        pd.checking_ramp_ticks += 1;
+                    }
+                    if st == "seating_ramp" && act.motors.is_some() {
+                        pd.seating_ramp_pulses += 1;
+                    }
+                }
                 match st {
                     "checking_roll" => d.roll_brakes_seen += 1,
                     "settling_apron" => d.apron_settling_ticks += 1,
