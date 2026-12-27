@@ -913,7 +913,9 @@ fn ramp_alcove_suite() -> Vec<(World, SimConfig)> {
             tray_contrast_scale: 1.0,
             intervals: [3, 3, 4, 3, 5, 3, 4, 5],
             ramp: RampProfile {
-                lip_bump_g: 0.18,
+                // >0.20g transient lip bump with confirmed tray exercises on-ramp RollBrake recheck.
+                lip_bump_g: 0.24,
+                lip_bump_on_both_rear: true,
                 rail_deflect_rad_s: 0.25,
                 ..RampProfile::default()
             },
@@ -949,45 +951,55 @@ fn ramp_alcove_suite() -> Vec<(World, SimConfig)> {
         RampSeed {
             seed: 1305,
             label: "ramp_neg_sustained_rail_climb",
-            x_mm: 185.0,
-            y_mm: 24.0,
-            yaw_deg: 174.0,
+            x_mm: 205.0,
+            y_mm: 2.0,
+            yaw_deg: 180.0,
             start_head_pitch_rad: -0.082,
-            tray_contrast_scale: 0.04, // disable tray pre-align to force rail-climb negative control
+            tray_contrast_scale: 0.04,
             intervals: [3, 3, 4, 3, 4, 3, 5, 3],
             ramp: RampProfile {
-                lip_bump_g: -0.22,
-                rail_deflect_rad_s: 0.35,
+                // No lip bump: pivot scrub carries reverse cleanly onto the left (+Y) rail mouth
+                // (y ~ +23 mm, shallow bridge_frac < 0.48) to exercise sustained -0.26g roll + lifted IR.
+                lip_bump_g: 0.0,
+                spin_scrub_y_mm: 23.0,
+                rail_deflect_rad_s: 0.20,
                 ..RampProfile::default()
             },
         },
         RampSeed {
             seed: 1306,
             label: "ramp_neg_low_roll_twist",
-            x_mm: 185.0,
-            y_mm: -24.0,
-            yaw_deg: -174.0,
+            x_mm: 205.0,
+            y_mm: 0.0,
+            yaw_deg: 180.0,
             start_head_pitch_rad: -0.082,
-            tray_contrast_scale: 0.04, // force off-axis entry to exercise low-roll ramp twist
+            tray_contrast_scale: 0.04,
             intervals: [3, 3, 4, 3, 4, 3, 5, 3],
             ramp: RampProfile {
+                // Pivot scrub carries reverse onto the right (-Y) rail mouth (y ~ -21.5 mm,
+                // shallow bridge_frac < 0.48) with flat roll (<0.08g), darkened rear IR (<=210),
+                // and yaw twist crossing 8 deg before 15 deg so `ramp_twist` fires cleanly.
                 low_roll_ramp_twist: true,
-                rail_deflect_rad_s: 0.95,
+                spin_scrub_y_mm: -21.5,
+                rail_deflect_rad_s: 0.50,
                 ..RampProfile::default()
             },
         },
         RampSeed {
             seed: 1307,
             label: "ramp_neg_bridge_tof_pullout",
-            x_mm: 190.0,
-            y_mm: 26.0,
-            yaw_deg: 175.0,
+            x_mm: 205.0,
+            y_mm: 0.0,
+            yaw_deg: 180.0,
             start_head_pitch_rad: -0.082,
-            tray_contrast_scale: 0.04, // force rail snag on ramp bridge -> exercises bridge ToF pullout
+            tray_contrast_scale: 0.04,
             intervals: [3, 3, 3, 4, 3, 5, 3, 4],
             ramp: RampProfile {
-                bridge_pitch_drop_rad: 0.38,
-                rail_deflect_rad_s: 0.40,
+                // Pivot scrub (+15.5 mm) snags left rail deeper on the ramp bridge (x ~ 50 mm,
+                // bridge_frac >= 0.48) where outward ToF persists < 105 mm -> `pullout_blocked`.
+                bridge_pitch_drop_rad: 0.40,
+                spin_scrub_y_mm: 15.5,
+                rail_deflect_rad_s: 0.25,
                 ..RampProfile::default()
             },
         },
@@ -1072,11 +1084,13 @@ fn format_hardware_diag(r: &TrialResult) -> Option<String> {
             .min_ramp_pitch_g
             .map_or_else(|| "-".to_string(), |v| format!("{:+.2}g", v));
         format!(
-            " ir_tr={}/{} asym={} lip_b={} tof_cl={} min_az={} rev_defl={:.1}deg",
+            " ir_tr={}/{} asym={} lip_b={} ramp_res={} tw_snags={} tof_cl={} min_az={} rev_defl={:.1}deg",
             d.rl_ramp_transitions,
             d.rr_ramp_transitions,
             d.asym_rear_cliff_ticks,
             d.lip_bumps_seen,
+            d.ramp_roll_resumes,
+            d.ramp_twist_snags,
             d.ramp_tof_close_ticks,
             min_az,
             d.max_rev_yaw_deflect_deg,
@@ -1463,8 +1477,11 @@ mod tests {
         assert_eq!(suite.len(), 9);
         let mut seeds = std::collections::HashSet::new();
         let mut saw_floor_bump = false;
-        let mut saw_lip_bump = false;
+        let mut saw_lip_bump_confirmed = false;
+        let mut saw_lip_bump_unconfirmed = false;
         let mut saw_low_roll_twist = false;
+        let mut saw_rail_climb_scrub = false;
+        let mut saw_bridge_tof_scrub = false;
         for (world, cfg) in suite {
             assert_eq!(cfg.scenario, "ramp_alcove");
             assert!(cfg.direct_dock && cfg.breadcrumbs.is_empty());
@@ -1475,11 +1492,23 @@ mod tests {
             if rp.extra_floor_bump_at_x.is_some() {
                 saw_floor_bump = true;
             }
-            if rp.lip_bump_g.abs() > 0.15 {
-                saw_lip_bump = true;
+            if rp.lip_bump_g.abs() > 0.20 && rp.lip_bump_on_both_rear && hw.tray_contrast_scale > 0.5 {
+                saw_lip_bump_confirmed = true;
             }
-            if rp.low_roll_ramp_twist {
+            if rp.lip_bump_g.abs() > 0.20 && hw.tray_contrast_scale < 0.1 {
+                saw_lip_bump_unconfirmed = true;
+            }
+            if rp.low_roll_ramp_twist && rp.spin_scrub_y_mm < -20.0 {
                 saw_low_roll_twist = true;
+            }
+            if !rp.low_roll_ramp_twist && rp.lip_bump_g == 0.0 && rp.spin_scrub_y_mm > 20.0 {
+                saw_rail_climb_scrub = true;
+            }
+            if !rp.low_roll_ramp_twist
+                && rp.lip_bump_g == 0.0
+                && (12.0..=19.0).contains(&rp.spin_scrub_y_mm)
+            {
+                saw_bridge_tof_scrub = true;
             }
             assert!(!world.collides_hardware(
                 cfg.start_x_mm,
@@ -1498,7 +1527,135 @@ mod tests {
                 world::DockContact::None
             );
         }
-        assert!(saw_floor_bump && saw_lip_bump && saw_low_roll_twist);
+        assert!(
+            saw_floor_bump
+                && saw_lip_bump_confirmed
+                && saw_lip_bump_unconfirmed
+                && saw_low_roll_twist
+                && saw_rail_climb_scrub
+                && saw_bridge_tof_scrub
+        );
+    }
+
+    #[test]
+    fn ramp_alcove_seeds_exercise_intended_conditions() {
+        let suite = ramp_alcove_suite();
+        let n_threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(suite.len().max(1));
+        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        let results_mu = std::sync::Mutex::new(vec![None; suite.len()]);
+        std::thread::scope(|s| {
+            for _ in 0..n_threads {
+                s.spawn(|| loop {
+                    let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= suite.len() {
+                        break;
+                    }
+                    let r = run_homing_dock_trial(&suite[i].0, &suite[i].1);
+                    results_mu.lock().unwrap()[i] = Some(r);
+                });
+            }
+        });
+        let results: Vec<TrialResult> = results_mu
+            .into_inner()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.unwrap())
+            .collect();
+
+        for r in &results {
+            let d = r.hw_diag.as_ref().expect("ramp diagnostics present");
+            match r.seed {
+                1300 => {
+                    assert!(r.docked, "1300 clean baseline should dock: {}", r.last_log);
+                    assert!(d.tray_recognized && d.ramp_entries == 1 && d.one_wheel_rail_snags == 0);
+                    assert!(d.ramp_tof_close_ticks >= 1 && d.min_ramp_pitch_g.is_some_and(|g| g < 0.0));
+                    assert!(
+                        d.asym_rear_cliff_ticks <= 10,
+                        "1300 seated dwell ticks should not inflate asym_rear_cliff_ticks: {}",
+                        d.asym_rear_cliff_ticks
+                    );
+                }
+                1301 => {
+                    assert!(r.docked, "1301 transient floor bump should dock: {}", r.last_log);
+                    assert!(d.tray_recognized && d.floor_imu_shocks >= 2 && d.roll_brakes_seen >= 2);
+                    assert_eq!(r.retries, 0);
+                }
+                1302 => {
+                    assert!(r.docked, "1302 confirmed-tray lip bump should recover: {}", r.last_log);
+                    assert!(d.tray_recognized && d.lip_bumps_seen >= 1);
+                    assert!(
+                        d.ramp_roll_resumes >= 1,
+                        "1302 should exercise on-ramp RollBrake resume, got {}",
+                        d.ramp_roll_resumes
+                    );
+                }
+                1303 => {
+                    assert!(r.docked, "1303 +30mm align should dock: {}", r.last_log);
+                    assert!(d.tray_recognized && d.first_tray_lat_mm.is_some_and(|v| v > 18.0));
+                }
+                1304 => {
+                    assert!(r.docked, "1304 -30mm align should dock: {}", r.last_log);
+                    assert!(d.tray_recognized && d.first_tray_lat_mm.is_some_and(|v| v < -18.0));
+                    assert!(d.asym_rear_cliff_ticks <= 10);
+                }
+                1305 => {
+                    assert!(!r.docked, "1305 sustained rail-climb negative control should not dock");
+                    assert_eq!(d.lip_bumps_seen, 0, "1305 must reach rails without lip-bump abort");
+                    assert!(
+                        d.one_wheel_rail_snags >= 1 && d.left_rail_snags >= 1 && r.retries >= 1,
+                        "1305 should snag left rail and retry: snags={} L={} retries={}",
+                        d.one_wheel_rail_snags,
+                        d.left_rail_snags,
+                        r.retries
+                    );
+                }
+                1306 => {
+                    assert!(!r.docked, "1306 low-roll ramp-twist negative control should not dock");
+                    assert!(
+                        d.one_wheel_rail_snags >= 1
+                            && d.right_rail_snags >= 1
+                            && d.ramp_twist_snags >= 1
+                            && d.max_rev_yaw_deflect_deg > 8.0
+                            && r.retries >= 1,
+                        "1306 should trigger low-roll ramp_twist: snags={} R={} tw={} defl={:.1} retries={}",
+                        d.one_wheel_rail_snags,
+                        d.right_rail_snags,
+                        d.ramp_twist_snags,
+                        d.max_rev_yaw_deflect_deg,
+                        r.retries
+                    );
+                }
+                1307 => {
+                    assert!(!r.docked, "1307 bridge-ToF pullout control should not dock");
+                    assert_eq!(
+                        r.final_stage, "pullout_blocked",
+                        "1307 should exercise pullout_blocked, got stage={} log={}",
+                        r.final_stage, r.last_log
+                    );
+                    assert!(
+                        d.one_wheel_rail_snags >= 1
+                            && d.ramp_tof_close_ticks >= 8
+                            && r.retries == 1
+                            && d.min_ramp_pitch_g.is_some_and(|g| g < 0.0),
+                        "1307 should snag on bridge with persisted close ToF: snags={} tof_cl={} retries={} min_az={:?}",
+                        d.one_wheel_rail_snags,
+                        d.ramp_tof_close_ticks,
+                        r.retries,
+                        d.min_ramp_pitch_g
+                    );
+                }
+                1308 => {
+                    assert!(!r.docked, "1308 unconfirmed-tray lip bump should not dock");
+                    assert!(!d.tray_recognized && d.lip_bumps_seen >= 1 && d.ramp_roll_resumes == 0);
+                    assert_eq!(r.final_stage, "retry_exhausted");
+                    assert_eq!(r.retries, 4);
+                }
+                other => panic!("unexpected ramp_alcove seed {}", other),
+            }
+        }
     }
 
     #[test]
