@@ -50,6 +50,8 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import io.github.esko997.vectorbrain.data.BatteryDisplayFormatter
+import io.github.esko997.vectorbrain.data.BatterySeverity
 import io.github.esko997.vectorbrain.ui.components.AutonomyAndVoiceCard
 import io.github.esko997.vectorbrain.ui.components.CameraCard
 import io.github.esko997.vectorbrain.ui.components.CockpitActionButton
@@ -249,20 +251,20 @@ private fun CockpitHeader(
                     text = state.status.mode,
                     tone = if (state.status.mode == "idle") PillTone.Neutral else PillTone.Ok,
                 )
-                state.status.battery?.let { batt ->
-                    val battTone = when (batt.state) {
-                        "critical" -> PillTone.Bad
-                        "low" -> PillTone.Warn
-                        else -> PillTone.Ok
+                val battDisplay = BatteryDisplayFormatter.format(
+                    battery = state.status.battery,
+                    fallbackVolts = state.status.telemetry.batteryVolts,
+                )
+                battDisplay.headerPillText?.let { pillText ->
+                    val battTone = when (battDisplay.severity) {
+                        BatterySeverity.Danger -> PillTone.Bad
+                        BatterySeverity.Warn -> PillTone.Warn
+                        BatterySeverity.Charging, BatterySeverity.Healthy -> PillTone.Ok
+                        BatterySeverity.Muted -> PillTone.Neutral
                     }
-                    val suffix = when {
-                        batt.onCharger && batt.state == "full" -> " FULL"
-                        batt.onCharger -> " CHG"
-                        else -> ""
-                    }
-                    if (isExpanded) {
+                    if (isExpanded || battDisplay.hasWarning) {
                         StatusPill(
-                            text = "${batt.percent}%$suffix",
+                            text = pillText,
                             tone = battTone,
                         )
                     }

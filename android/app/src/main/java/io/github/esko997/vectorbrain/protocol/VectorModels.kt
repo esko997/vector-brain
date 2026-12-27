@@ -126,11 +126,13 @@ data class DockStats(
 @Serializable
 data class BatteryStatus(
     val volts: Float = 0f,
-    val percent: Int = 0,
+    val percent: Int? = null,
     val state: String = "healthy",
-    @SerialName("est_runtime_mins") val estRuntimeMins: Int = 0,
+    @SerialName("est_runtime_mins") val estRuntimeMins: Int? = null,
     @SerialName("on_charger") val onCharger: Boolean = false,
     @SerialName("return_volts") val returnVolts: Float = 3.65f,
+    val reading: String? = null,
+    val warning: String? = null,
 )
 
 @Serializable

@@ -1,11 +1,13 @@
 package io.github.esko997.vectorbrain
 
+import io.github.esko997.vectorbrain.protocol.BatteryStatus
 import io.github.esko997.vectorbrain.protocol.CapabilitiesResponse
 import io.github.esko997.vectorbrain.protocol.CockpitWsEvent
 import io.github.esko997.vectorbrain.protocol.MapSummary
 import io.github.esko997.vectorbrain.protocol.StatusResponse
 import io.github.esko997.vectorbrain.protocol.VectorJson
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -47,6 +49,8 @@ class VectorModelsTest {
         assertEquals("charging", parsed.battery?.state)
         assertEquals(20, parsed.battery?.estRuntimeMins)
         assertTrue(parsed.battery?.onCharger == true)
+        assertNull(parsed.battery?.reading)
+        assertNull(parsed.battery?.warning)
         assertTrue(parsed.schedule.enabled)
         assertTrue(parsed.schedule.isPaused)
         assertEquals(5, parsed.schedule.completedRuns)
@@ -94,5 +98,31 @@ class VectorModelsTest {
         assertEquals("schedule", schedEv.type)
         assertEquals(60, schedEv.schedule?.intervalMins)
         assertEquals(3, schedEv.dockStats?.successes)
+    }
+
+    @Test
+    fun decodesBatteryReadingAndWarningVariants() {
+        val heldWarn = VectorJson.decodeFromString<BatteryStatus>(
+            """{"volts":4.07,"percent":null,"state":"low","est_runtime_mins":null,"on_charger":false,"return_volts":3.65,"reading":"held","warning":"low"}""",
+        )
+        assertEquals(4.07f, heldWarn.volts, 1e-3f)
+        assertNull(heldWarn.percent)
+        assertNull(heldWarn.estRuntimeMins)
+        assertEquals("held", heldWarn.reading)
+        assertEquals("low", heldWarn.warning)
+
+        val fullFloat = VectorJson.decodeFromString<BatteryStatus>(
+            """{"volts":3.56,"percent":100,"state":"full","on_charger":true,"reading":"full_float","warning":null}""",
+        )
+        assertEquals("full_float", fullFloat.reading)
+        assertNull(fullFloat.warning)
+
+        val chargerHot = VectorJson.decodeFromString<BatteryStatus>(
+            """{"volts":3.88,"on_charger":true,"reading":"external","warning":"charger_overheat"}""",
+        )
+        assertEquals("external", chargerHot.reading)
+        assertEquals("charger_overheat", chargerHot.warning)
+        assertNull(chargerHot.percent)
+        assertNull(chargerHot.estRuntimeMins)
     }
 }
