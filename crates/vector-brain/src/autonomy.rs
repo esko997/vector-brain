@@ -97,6 +97,7 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
     // Stationary multi-frame burst stacker ("Night Sight") for dark-room SNR boost
     let frame_stacker = Arc::new(std::sync::Mutex::new(vision::FrameStacker::default()));
     let mut last_stack_enc: Option<[i32; 4]> = None;
+    let mut last_stack_light = None;
     // Multi-signal optical-flow wheel-slip detector (catches table-leg/rug snags in < 1s!)
     let mut slip_detector = vision::VisualSlipDetector::default();
     // 2-frame temporal confirmation for native_chevron to kill 1-frame flicker false positives
@@ -151,6 +152,7 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
 
         let connected = state.robot.read().await.connected;
         if !connected {
+            last_stack_enc = None;
             last_telem_at = Instant::now();
             continue;
         }
@@ -168,6 +170,7 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
             }
         }
         if last_telem_at.elapsed() > TELEMETRY_STALE {
+            last_stack_enc = None;
             state.stop_active_route("Stale telemetry").await;
             if !telem_stale {
                 telem_stale = true;
@@ -346,14 +349,20 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                     telem.encoders[3].pos,
                 ];
                 let enc_still = last_stack_enc.map_or(false, |prev| {
-                    (0..4).all(|i| (cur_enc[i] - prev[i]).abs() <= 2)
+                    (0..4).all(|i| cur_enc[i].abs_diff(prev[i]) <= 2)
                 });
                 last_stack_enc = Some(cur_enc);
                 let gyro_mag = (telem.imu.gyro_dps[0].powi(2)
                     + telem.imu.gyro_dps[1].powi(2)
                     + telem.imu.gyro_dps[2].powi(2))
                 .sqrt();
-                let stationary = enc_still && gyro_mag < 4.5;
+                // Break the burst when the visor changes, even if the
+                // wheels do not. Reject motion and delayed pre-turn images.
+                let same_light = last_stack_light.replace(telem.flashlight) == Some(telem.flashlight);
+                let stationary = enc_still && gyro_mag < 4.5 && same_light
+                    && age < Duration::from_millis(350)
+                    && telem.safety_trip == SafetyTrip::None
+                    && telem.encoders.iter().all(|e| e.delta == 0);
                 let charger_tpls = state.map.read().await.charger_keyframes.clone();
                 let stacker = Arc::clone(&frame_stacker);
                 let handle = tokio::task::spawn_blocking(move || {

@@ -189,6 +189,8 @@ fn unposed(cx: f32) -> (DockingController, TelemetryFrame, VisionOverlay) {
     v.detected_tags.push(crate::state::DetectedTagUi {
         id: 0,
         bit_errors: 0,
+        contrast_recovered: false,
+        exposures: 1,
         paired: false,
         quad: Some([(0.59, 0.34), (0.71, 0.33), (0.71, 0.48), (0.59, 0.48)]),
         cx_norm: cx,

@@ -1,7 +1,8 @@
-//! Measure single-frame vision on identical inputs, with or without the optional model.
-//! Usage: cargo run --release -p vector-brain --example dock_replay -- MODEL_OR_DASH JPEG...
-//! Input order matters. Adjacent repeated camera frames are measured only once.
-//! No temporal stacking, saved templates, motion, or confirmation filter is simulated.
+//! Replay one camera view, with or without the optional model.
+//! Usage: dock_replay MODEL_OR_DASH [--stationary] [--pitch RADIANS] JPEG...
+//! Use --stationary only on one fixed, ordered burst. Restart after movement
+//! or a change of illumination. By default every image is decoded separately.
+//! No saved templates, motion or confirmation filter is simulated.
 use anyhow::{ensure, Context, Result};
 use serde_json::json;
 use std::{env, fs, path::Path, time::Instant};
@@ -19,24 +20,48 @@ fn main() -> Result<()> {
             "invalid model"
         );
     }
+    let mut stack = None;
+    let mut pitch = 0.2f32;
+    let mut args = args.peekable();
+    loop {
+        match args.peek().and_then(|s| s.to_str()) {
+            Some("--stationary") => {
+                args.next();
+                stack = Some(vision::FrameStacker::default());
+            }
+            Some("--pitch") => {
+                args.next();
+                pitch = args
+                    .next()
+                    .context("missing pitch")?
+                    .to_string_lossy()
+                    .parse()?;
+                ensure!((-0.7..=0.7).contains(&pitch), "invalid camera pitch");
+            }
+            _ => break,
+        }
+    }
     let mut last = None;
     let mut count = 0;
     for path in args {
         let bytes = fs::read(&path).with_context(|| format!("reading {path:?}"))?;
         let stamp = CameraStamp::from_jpeg(&bytes);
-        if stamp.is_some() && last == stamp {
+        let identity = stamp.map(|s| (s.frame_id, s.sensor_timestamp));
+        if identity.is_some() && last == identity {
             continue;
         }
-        last = stamp;
+        last = identity;
         let start = Instant::now();
-        let v = vision::analyze_jpeg(&bytes, 0.20, &[])
+        let v = vision::analyze_jpeg_stacked(&bytes, pitch, &[], stack.as_mut(), true)
             .with_context(|| format!("decoding {path:?}"))?;
         let us = start.elapsed().as_micros() as u64;
         println!(
             "{}",
             json!({"index":count, "file":Path::new(&path).file_name().and_then(|s| s.to_str()),
             "frame_id":stamp.map(|s|s.frame_id), "acquired_ms":stamp.map(|s|s.acquired_ms),
-            "tags":v.tags.iter().map(|t|json!({"id":t.id,"errors":t.bit_errors,"paired":t.paired,"quad":t.corners_px})).collect::<Vec<_>>(),
+             "exposures": stack.as_ref().map_or(1, vision::FrameStacker::depth),
+            "pitch":pitch,
+            "tags":v.tags.iter().map(|t|json!({"id":t.id,"errors":t.bit_errors,"boosted":t.contrast_recovered,"paired":t.paired,"quad":t.corners_px})).collect::<Vec<_>>(),
             "vision_us":us, "hit":v.charger_detected,"source":v.charger_source,
             "cx":v.charger_cx_norm,"range":v.charger_dist_mm,"pose":v.charger_pose_3d,
             "tray":v.tray.map(|t|json!({"lat":t.lateral_mm,"normal":t.normal_yaw_rad,

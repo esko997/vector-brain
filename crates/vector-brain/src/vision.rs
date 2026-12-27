@@ -391,6 +391,10 @@ pub struct DetectedTag {
     pub id: u16,
     pub corners_px: [(f32, f32); 4],
     pub bit_errors: u32,
+    /// True only when a raw decode failed and the shadow pass recovered ID 0.
+    pub contrast_recovered: bool,
+    /// Distinct exposures contributing to this detection.
+    pub exposures: u8,
     pub paired: bool,
     pub quad: [(f32, f32); 4],
     pub cx_norm: f32,
@@ -405,6 +409,8 @@ impl DetectedTag {
         DetectedTagUi {
             id: self.id,
             bit_errors: self.bit_errors,
+            contrast_recovered: self.contrast_recovered,
+            exposures: self.exposures,
             paired: self.paired,
             quad: Some(self.quad),
             cx_norm: self.cx_norm,
@@ -421,6 +427,8 @@ impl DetectedTag {
 #[derive(Debug, Default)]
 pub struct FrameStacker {
     buf: VecDeque<(Vec<u8>, Vec<u8>)>,
+    last_stamp: Option<vector_proto::camera_stamp::CameraStamp>,
+    depth: usize,
     w: usize,
     h: usize,
 }
@@ -474,6 +482,26 @@ impl FrameStacker {
 
     pub fn clear(&mut self) {
         self.buf.clear();
+        self.last_stamp = None;
+        self.depth = 0;
+    }
+
+    /// Depth of the most recently analyzed image, even for a consumed burst.
+    pub fn depth(&self) -> usize { self.depth }
+
+    fn begin_exposure(&mut self, stamp: Option<vector_proto::camera_stamp::CameraStamp>) -> bool {
+        if let (Some(prev), Some(cur)) = (self.last_stamp, stamp) {
+            if cur.frame_id == prev.frame_id && cur.sensor_timestamp == prev.sensor_timestamp {
+                return false;
+            }
+            if cur.acquired_ms <= prev.acquired_ms || cur.acquired_ms - prev.acquired_ms > 450 {
+                self.clear();
+            }
+        } else if self.last_stamp.is_some() != stamp.is_some() {
+            self.clear();
+        }
+        self.last_stamp = stamp;
+        true
     }
 }
 
@@ -559,13 +587,24 @@ pub fn analyze_jpeg_stacked(
 ) -> Option<VisionResult> {
     let img = image::load_from_memory(jpeg).ok()?;
     let (rgb, gray) = downscale_rgb_gray(&img, 320, 240);
-    let (rgb, gray) = if let Some(st) = stacker {
-        let (r, g, _) = st.push_and_stack(rgb, gray, 320, 240, stationary);
-        (r, g)
-    } else {
-        (rgb, gray)
+    let Some(st) = stacker else {
+        return Some(analyze_rgb_gray(&rgb, &gray, 320, 240, head_pitch_rad, charger_templates));
     };
-    Some(analyze_rgb_gray(&rgb, &gray, 320, 240, head_pitch_rad, charger_templates))
+    if !st.begin_exposure(vector_proto::camera_stamp::CameraStamp::from_jpeg(jpeg)) {
+        return None;
+    }
+    let (rgb, gray, n) = st.push_and_stack(rgb, gray, 320, 240, stationary);
+    st.depth = n;
+    let mut view = analyze_rgb_gray(&rgb, &gray, 320, 240, head_pitch_rad, charger_templates);
+    for tag in &mut view.tags {
+        tag.exposures = n as u8;
+    }
+    // The next ID 0 confirmation must contain entirely new evidence.
+    // Do not let a rolling average vote twice with the same printed cells.
+    if view.tags.iter().any(|t| t.id == 0) {
+        st.buf.clear();
+    }
+    Some(view)
 }
 
 /// Analyze a JPEG frame from Vector by decoding + downscaling to 320x240 and calling `analyze_rgb_gray`.
@@ -597,8 +636,9 @@ pub fn analyze_rgb_gray(
     if !tags.iter().any(|t| t.id == 0) {
         if let Some(boosted) = contrast::dim_retry(gray, w, h) {
             // Do not create room landmarks from contrast-amplified noise.
-            if let Some(t) = detect_apriltags(&boosted, w, h).into_iter()
+            if let Some(mut t) = detect_apriltags(&boosted, w, h).into_iter()
                 .find(|t| t.id == 0 && t.bit_errors <= 1) {
+                t.contrast_recovered = true;
                 tags.push(t);
             }
         }
@@ -1082,6 +1122,8 @@ fn detect_apriltags(gray: &[u8], w: usize, h: usize) -> Vec<DetectedTag> {
                     corners_px: q,
                     quad: q.map(|(u, v)| (u / w as f32, v / h as f32)),
                     bit_errors: errors,
+                    contrast_recovered: false,
+                    exposures: 1,
                     paired: false,
                     cx_norm,
                     cy_norm,
@@ -1863,7 +1905,36 @@ mod tests {
             let v = analyze_rgb_gray(&rgb, &gray, 320, 240, 0.2, &[]);
             assert_eq!(v.charger_source == "apriltag", id == 0);
             assert_eq!(v.tags.len(), usize::from(id == 0));
+            assert!(v.tags.iter().all(|t| t.to_ui().contrast_recovered));
             assert_eq!(v.flow_thumb, OpticalFlowTracker::extract_thumb(&gray, 320, 240));
+        }
+    }
+
+    #[test]
+    fn a_tag_consumes_the_burst_and_frame_gaps_break_it() {
+        use vector_proto::camera_stamp::CameraStamp;
+        let mut st = FrameStacker::default();
+        let mut stamp = CameraStamp { frame_id: 10, sensor_timestamp: 9000, acquired_ms: 600 };
+        assert!(st.begin_exposure(Some(stamp)));
+        st.push_and_stack(vec![0; 12], vec![0; 4], 2, 2, true);
+        stamp.acquired_ms += 1;
+        assert!(!st.begin_exposure(Some(stamp)));
+        assert_eq!(st.buf.len(), 1);
+        stamp.frame_id += 1;
+        stamp.acquired_ms += 520;
+        assert!(st.begin_exposure(Some(stamp)));
+        assert!(st.buf.is_empty());
+
+        let gray = synthesize_tag_gray(320, 240, TAG36H11_CODES[0], 140, 76, 5, 0);
+        let mut bytes = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 92)
+            .encode(&gray, 320, 240, image::ExtendedColorType::L8).unwrap();
+        for _ in 0..2 {
+            let v = analyze_jpeg_stacked(&bytes, 0., &[], Some(&mut st), true).unwrap();
+            assert_eq!(v.tags[0].id, 0);
+            assert_eq!(v.tags[0].exposures, 1);
+            assert!(!v.tags[0].contrast_recovered);
+            assert!(st.buf.is_empty());
         }
     }
 

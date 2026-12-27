@@ -199,6 +199,10 @@ pub struct DetectedTagUi {
     pub id: u16,
     #[serde(default)]
     pub bit_errors: u32,
+    #[serde(default)]
+    pub contrast_recovered: bool,
+    #[serde(default)]
+    pub exposures: u8,
     /// ID 0 and the factory plate were independently localized together.
     #[serde(default)]
     pub paired: bool,
