@@ -1203,7 +1203,13 @@ impl DockingController {
                         } else {
                             0.0
                         };
-                        (axis_err * 0.95 * axis_weight).clamp(-0.26, 0.26)
+                        // Steering toward an offset proportional to our own
+                        // yaw nearly cancels the image correction. During a
+                        // tagged approach, project the observed dock ray
+                        // instead. A robot already on the axis should turn
+                        // toward the house before it drives across the lane.
+                        let offset = if is_tag { ray_axis_err * 0.65 } else { axis_err * 0.95 };
+                        (offset * axis_weight).clamp(-0.26, 0.26)
                     };
                     let cx_err = cx - cx_target;
                     let steer = (cx_err * 0.32).clamp(-0.13, 0.13);
