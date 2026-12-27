@@ -505,7 +505,11 @@ mod tests {
         let (gray, corners) = synth_tray_scene(220.0, 0.0, 0.0, 0.03, 72.0, 18, 95);
         let est = estimate(&gray, W, H, corners).expect("clean frontal stripe should resolve");
         assert!(est.lateral_mm.abs() < 1.5, "lat={}", est.lateral_mm);
-        assert!(est.normal_yaw_rad.abs() < 0.03, "yaw={}", est.normal_yaw_rad);
+        assert!(
+            est.normal_yaw_rad.abs() < 0.03,
+            "yaw={}",
+            est.normal_yaw_rad
+        );
         assert!(est.edge_rms_px < 0.5, "rms={}", est.edge_rms_px);
         assert!(est.confidence > 0.7, "conf={}", est.confidence);
     }
@@ -556,7 +560,8 @@ mod tests {
 
     #[test]
     fn rejects_occlusion_glare_vertical_bar_noise_and_bad_inputs() {
-        let (base_gray, corners) = synth_tray_scene(220.0, 10.0, (-4.0f32).to_radians(), 0.03, 72.0, 18, 95);
+        let (base_gray, corners) =
+            synth_tray_scene(220.0, 10.0, (-4.0f32).to_radians(), 0.03, 72.0, 18, 95);
         assert!(estimate(&base_gray, W, H, corners).is_some());
 
         // 1. Uniform dark & uniform bright frames

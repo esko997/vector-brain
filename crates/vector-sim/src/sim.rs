@@ -726,6 +726,7 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
             vis.charger_size_norm = if confirmed { vres.charger_size_norm } else { 0.0 };
             vis.charger_dist_mm = if confirmed { vres.charger_dist_mm } else { 0.0 };
             vis.charger_pose_3d = if confirmed { vres.charger_pose_3d } else { None };
+            vis.tray = if confirmed { vres.tray } else { None };
             vis.visual_slip = visual_slip;
             vis.charger_source = if confirmed {
                 vres.charger_source.to_string()

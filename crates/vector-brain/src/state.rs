@@ -125,6 +125,8 @@ pub struct VisionOverlay {
     #[serde(skip)]
     pub frame_seq: u64,
     #[serde(skip)]
+    pub tray: Option<crate::tray_stripe::StripeEstimate>,
+    #[serde(skip)]
     pub frame_ms: u64,
     pub charger_detected: bool,
     pub charger_cx_norm: f32,

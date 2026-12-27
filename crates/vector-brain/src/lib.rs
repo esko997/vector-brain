@@ -10,6 +10,7 @@ pub mod map;
 pub mod mcp;
 pub mod nav_core;
 pub mod state;
+pub mod tray_stripe;
 pub mod vision;
 pub mod voice;
 pub mod web;

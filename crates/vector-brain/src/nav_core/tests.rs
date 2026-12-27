@@ -672,3 +672,47 @@ fn blocked_pullout_never_spins_on_rail() {
     assert!(b.stop_motors && b.motors.is_none());
     assert_eq!(b.dock_failed_reason, Some("pullout_blocked"));
 }
+
+#[test]
+fn independent_stripe_corrects_subpixel_pose_only_for_matching_geometry() {
+    use crate::tray_stripe::StripeEstimate;
+    let mut m = SpatialMap::default();
+    m.pose.yaw_rad = -171_f32.to_radians();
+    let mut c = DockingController {
+        active: true,
+        stage: DockStage::Approaching,
+        ..Default::default()
+    };
+    let mut v = image(1, 100, 0.3);
+    let p = v.charger_pose_3d.as_mut().unwrap();
+    p.tx_mm = 16.2;
+    p.tz_mm = 222.7;
+    p.dist_mm = 223.3;
+    p.forward_mm = 223.3;
+    p.normal_yaw_rad = -0.074;
+    v.tray = Some(StripeEstimate {
+        lateral_mm: 31.1,
+        normal_yaw_rad: -0.201,
+        lateral_half_widths: 1.94,
+        vp_px: (194., 125.),
+        inlier_rows: 24,
+        span_ratio: 0.6,
+        edge_rms_px: 0.36,
+        contrast_gray: 48.,
+        width_slope: 0.43,
+        confidence: 0.97,
+    });
+    assert_eq!(tray_pose(&v).unwrap().lateral_mm, 31.1);
+    let t = TelemetryFrame::default();
+    let a = c.step(100, &t, &v, true, 0.2, None, &mut m);
+    assert!(a.stop_motors && c.stage == DockStage::Approaching);
+    c.step(200, &t, &v, true, 0.2, None, &mut m);
+    assert_eq!(c.stage, DockStage::Approaching);
+    v.frame_seq += 1;
+    v.frame_ms = 355;
+    let b = c.step(355, &t, &v, true, 0.2, None, &mut m);
+    assert!(b.stop_motors && c.stage == DockStage::AlignCenterline);
+    assert!(c.tray_alignment && c.align_goal_xy.1 < m.pose.y_mm);
+    v.tray.as_mut().unwrap().normal_yaw_rad = 0.21;
+    assert!(tray_pose(&v).is_none());
+}

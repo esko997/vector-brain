@@ -62,7 +62,7 @@ impl PoseEvidence {
     pub fn update(&mut self, now: u64, v: &VisionOverlay, seen: bool) -> Option<ChargerPose3D> {
         let valid =
             seen && v.frame_seq != 0 && v.frame_ms <= now && now - v.frame_ms <= MAX_POSE_AGE_MS;
-        let Some(pose) = v.charger_pose_3d.filter(|p| {
+        let Some(pose) = tray_pose(v).or(v.charger_pose_3d).filter(|p| {
             valid
                 && p.lateral_mm.is_finite()
                 && p.forward_mm.is_finite()
@@ -196,4 +196,37 @@ impl StandoffViews {
             ..p
         })
     }
+}
+
+/// The stripe constrains the surface normal where sub-pixel corner errors
+/// can flip planar pose. Preserve the original plaque fit for telemetry.
+/// Check that the projected stripe and plaque agree on the same centerline.
+pub fn tray_pose(v: &VisionOverlay) -> Option<ChargerPose3D> {
+    let p = v.charger_pose_3d?;
+    let tray = v.tray?;
+    if !(145.0..=310.0).contains(&p.dist_mm)
+        || p.reproj_err_px > 2.5
+        || tray.confidence < 0.65
+        || tray.edge_rms_px > 0.70
+        || tray.inlier_rows < 10
+        || tray.lateral_mm.abs() > 100.0
+        || !tray.lateral_mm.is_finite()
+    {
+        return None;
+    }
+    let bearing = p.tx_mm.atan2(p.tz_mm);
+    let phi = -bearing - (tray.lateral_mm / p.dist_mm).asin();
+    if !phi.is_finite()
+        || !tray.normal_yaw_rad.is_finite()
+        || (phi - tray.normal_yaw_rad).abs() > 0.10
+        || phi.abs() > 0.80
+    {
+        return None;
+    }
+    Some(ChargerPose3D {
+        forward_mm: p.tz_mm * phi.cos() - p.tx_mm * phi.sin(),
+        lateral_mm: tray.lateral_mm,
+        normal_yaw_rad: phi,
+        ..p
+    })
 }

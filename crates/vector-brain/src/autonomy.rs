@@ -298,6 +298,7 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                     vis.charger_size_norm = if confirmed_charger { vres.charger_size_norm } else { 0.0 };
                     vis.charger_dist_mm = if confirmed_charger { vres.charger_dist_mm } else { 0.0 };
                     vis.charger_pose_3d = if confirmed_charger { vres.charger_pose_3d } else { None };
+                    vis.tray = if confirmed_charger { vres.tray } else { None };
                     vis.visual_slip = visual_slip;
                     vis.center_floor_blocked_mm = center_floor_mm;
                     vis.charger_source = if confirmed_charger {

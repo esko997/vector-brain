@@ -194,6 +194,7 @@ pub struct VisionResult {
     pub charger_source: &'static str,
     /// Drift-free 4-corner 3D pose of Vector relative to the charger backplate's own coordinate frame.
     pub charger_pose_3d: Option<crate::charger_pose::ChargerPose3D>,
+    pub tray: Option<crate::tray_stripe::StripeEstimate>,
     pub tags: Vec<DetectedTag>,
     pub fingerprint: VisualFingerprint,
     /// 16-column wide-FOV monocular floor-obstacle range estimates (mm, measured along each column's
@@ -592,6 +593,9 @@ pub fn analyze_rgb_gray(
     let flow_thumb = OpticalFlowTracker::extract_thumb(gray, w, h);
     let obstacle_rays_mm = scan_floor_obstacles_rgb(rgb, gray, w, h, head_pitch_rad);
     let tags = detect_apriltags(gray, w, h);
+    let tray_at = |p: crate::charger_pose::ChargerPose3D| {
+        crate::tray_stripe::estimate(gray, w, h, p.corners_px)
+    };
 
     // Priority 1: Optional Tag 0 if user placed one by the charger
     if let Some(t0) = tags.iter().find(|t| t.id == 0) {
@@ -602,6 +606,7 @@ pub fn analyze_rgb_gray(
             charger_dist_mm: t0.dist_mm,
             charger_source: "apriltag",
             charger_pose_3d: None,
+            tray: None,
             tags,
             fingerprint,
             obstacle_rays_mm,
@@ -622,6 +627,7 @@ pub fn analyze_rgb_gray(
             charger_dist_mm: p.dist_mm,
             charger_source: "native_chevron",
             charger_pose_3d: Some(p),
+            tray: Some(p).and_then(tray_at),
             tags,
             fingerprint,
             obstacle_rays_mm,
@@ -653,6 +659,7 @@ pub fn analyze_rgb_gray(
                 charger_dist_mm: best_dist,
                 charger_source: "charger_cnn",
                 charger_pose_3d: pose_3d,
+                tray: pose_3d.and_then(tray_at),
                 tags,
                 fingerprint,
                 obstacle_rays_mm,
@@ -682,6 +689,7 @@ pub fn analyze_rgb_gray(
                 charger_dist_mm: best_dist,
                 charger_source: "native_chevron",
                 charger_pose_3d: pose_3d,
+                tray: pose_3d.and_then(tray_at),
                 tags,
                 fingerprint,
                 obstacle_rays_mm,
@@ -710,6 +718,7 @@ pub fn analyze_rgb_gray(
                 charger_dist_mm: best_dist,
                 charger_source: "native_chevron",
                 charger_pose_3d: pose_3d,
+                tray: pose_3d.and_then(tray_at),
                 tags,
                 fingerprint,
                 obstacle_rays_mm,
@@ -737,6 +746,7 @@ pub fn analyze_rgb_gray(
                 charger_dist_mm: 260.0,
                 charger_source: "visual_memory",
                 charger_pose_3d: None,
+                tray: None,
                 tags,
                 fingerprint,
                 obstacle_rays_mm,
@@ -752,6 +762,7 @@ pub fn analyze_rgb_gray(
         charger_dist_mm: 0.0,
         charger_source: "none",
         charger_pose_3d: None,
+        tray: None,
         tags,
         fingerprint,
         obstacle_rays_mm,

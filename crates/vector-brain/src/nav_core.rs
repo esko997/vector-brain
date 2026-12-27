@@ -2,7 +2,7 @@
 //! Shared verbatim between the real `vector-brain` autonomy loop and the headless `vector-sim`
 //! physics simulator so every improvement tested in simulation runs identically on the real robot.
 
-use crate::dock_evidence::{rail_aim, ContactDwell, PoseEvidence, StandoffViews, TurnAim};
+use crate::dock_evidence::{rail_aim, tray_pose, ContactDwell, PoseEvidence, StandoffViews, TurnAim};
 use crate::map::{normalize_angle, SpatialMap};
 use crate::state::{AutonomyMode, VisionOverlay};
 use crate::vision::VisualFingerprint;
@@ -405,6 +405,7 @@ pub struct DockingController {
     align_goal_xy: (f32, f32),
     align_charger_xy: (f32, f32),
     align_turning_to_charger: bool,
+    tray_alignment: bool,
     align_maneuvers: u8,
     search_relocates: u8,
     search_dir: f32,
@@ -453,6 +454,7 @@ impl Default for DockingController {
             align_goal_xy: (0.0, 0.0),
             align_charger_xy: (0.0, 0.0),
             align_turning_to_charger: false,
+            tray_alignment: false,
             align_maneuvers: 0,
             search_relocates: 0,
             search_dir: 1.0,
@@ -573,7 +575,8 @@ impl DockingController {
         };
 
         let agreed_pose = self.evidence.update(now_ms, vis, charger_seen);
-        let fresh_pose_3d = vis.charger_pose_3d.filter(|_| {
+        let stripe = tray_pose(vis);
+        let fresh_pose_3d = stripe.or(vis.charger_pose_3d).filter(|_| {
             charger_seen && vis.frame_seq != 0 && vis.frame_ms <= now_ms && now_ms - vis.frame_ms <= 700
         });
 
@@ -831,8 +834,47 @@ impl DockingController {
                     p.forward_mm <= 245.0 && p.lateral_mm.abs() <= 20.0
                         && p.reproj_err_px <= 1.35 && rail_aim(p).is_some()
                 });
+                // Move the pivot onto the stripe before a long reverse. A
+                // lateral shift of about 6 mm during the turn was observed
+                // repeatedly on the uneven treads. Target that much lead.
+                if let Some(p) = stripe.filter(|_| cx.abs() <= 0.21 && est_dist <= 246.0) {
+                    let off = p.lateral_mm - 34.0*p.normal_yaw_rad.sin() - 6.0;
+                    if off.abs() > 16.0 {
+                        if self.align_maneuvers >= 3 {
+                            self.reset();
+                            return failed_stop("tray_off_axis");
+                        }
+                        let Some(pair) = self.standoff.accept(vis,p) else {
+                            act.stop_motors = true;
+                            act.dock_stage = Some("checking_axis");
+                            return act;
+                        };
+                        let (sn,cn) = pair.normal_yaw_rad.sin_cos();
+                        let (s,c) = pose.yaw_rad.sin_cos();
+                        let point = |fwd:f32, right:f32| (
+                            pose.x_mm + fwd*c + right*s,
+                            pose.y_mm + fwd*s - right*c,
+                        );
+                        let fwd = pair.tz_mm + 34.0;
+                        self.align_charger_xy = point(fwd,pair.tx_mm);
+                        self.align_goal_xy = point(fwd - 275.0*cn + 6.0*sn,
+                            pair.tx_mm + 275.0*sn + 6.0*cn);
+                        self.align_turning_to_charger=false;
+                        self.tray_alignment=true;
+                        self.align_maneuvers+=1;
+                        self.stage=DockStage::AlignCenterline;
+                        self.stage_since_ms=now_ms;
+                        self.evidence=PoseEvidence::default();
+                        self.standoff=StandoffViews::default();
+                        act.stop_motors=true;
+                        act.dock_stage=Some(self.stage.as_str());
+                        act.log=Some(("dock",format!("Tray off-center by {off:+.0}mm, staging for pivot")));
+                        return act;
+                    }
+                }
+                self.tray_alignment=false;
                 if self.align_maneuvers < 3 && est_dist < 420.0 && cx.abs() <= 0.24
-                    && !viable_close_pose {
+                    && !viable_close_pose && stripe.is_none() {
                     if self.retries == 0
                         && est_dist < 320.0
                         && ray_axis_err.abs() > 0.19
@@ -970,7 +1012,7 @@ impl DockingController {
                     self.stage_since_ms = now_ms;
                     act.dock_stage = Some(self.stage.as_str());
                     let lat_note = fresh_pose_3d
-                        .map(|p| format!(", lat3d={:+.0}mm", p.lateral_mm))
+                        .map(|p| format!(", {}={:+.0}mm", if stripe.is_some() {"tray"} else {"lat3d"}, p.lateral_mm))
                         .unwrap_or_default();
                     act.log = Some((
                         "dock",
@@ -1065,7 +1107,7 @@ impl DockingController {
                     let dx = self.align_goal_xy.0 - pose.x_mm;
                     let dy = self.align_goal_xy.1 - pose.y_mm;
                     let dist = dx.hypot(dy);
-                    if dist < 34.0 {
+                    if dist < (if self.tray_alignment { 13.0 } else { 34.0 }) {
                         self.align_turning_to_charger = true;
                         act.stop_motors = true;
                     } else {
@@ -1073,7 +1115,16 @@ impl DockingController {
                         let err = normalize_angle(des_yaw - pose.yaw_rad);
                         // If staging point is mostly behind us (< 180mm back), reverse cleanly!
                         let rev_err = normalize_angle(des_yaw + std::f32::consts::PI - pose.yaw_rad);
-                        if dist < 200.0 && rev_err.abs() < 0.55 {
+                        if self.tray_alignment && dist < 155. && rev_err.abs() < 1.25
+                            && rev_err.abs() > 0.22 {
+                            let spd = 0.395 * rev_err.signum();
+                            act.motors = Some((-spd,spd,0.,0.,120));
+                        } else if dist < 200.0 && rev_err.abs() < 0.55 {
+                            if telem.cliff_mask != 0 || telem.cliff_gray_mask != 0
+                                || telem.cliffs[2..].iter().any(|&v| v<300) {
+                                self.reset();
+                                return failed_stop("staging_blocked");
+                            }
                             let corr = (rev_err * 0.45).clamp(-0.10, 0.10);
                             let spd = (0.42 * batt_boost).min(0.54);
                             act.motors = Some((
