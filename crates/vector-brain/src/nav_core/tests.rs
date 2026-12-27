@@ -1535,6 +1535,12 @@ fn a_fitted_tag_locks_the_attempt_and_requires_two_matching_tag_frames() {
         let mut v = image(seq, ms, 0.);
         v.charger_pose_3d.as_mut().unwrap().tz_mm = 200.;
         v.charger_source = src.into();
+        if src == "apriltag" {
+            v.detected_tags.push(crate::state::DetectedTagUi {
+                id: 0, bit_errors: 0, paired: true, exposures: 1, contrast_recovered: false,
+                cx_norm: 0., cy_norm: -0.2, dist_mm: 220., quad: None,
+            });
+        }
         let a = c.step(ms, &t, &v, true, 0.2, None, &mut m);
         assert_eq!(c.requires_tag(), seq >= 2);
         if seq < 6 {

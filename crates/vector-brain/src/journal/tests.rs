@@ -398,4 +398,3 @@ async fn canceled_patrol_cannot_resume_from_voice_or_manual_control() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
-

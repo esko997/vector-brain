@@ -257,3 +257,31 @@ fn off_center_id_rejects_stale_unreliable_or_unsafe_turns() {
         }
     }
 }
+
+#[test]
+fn a_paper_pose_alone_cannot_define_the_axis_of_the_rails() {
+    for (paired, errors) in [(false, 0), (true, 2)] {
+        let (mut c, t, mut v) = unposed(0.);
+        let mut m = SpatialMap::default();
+        m.pose.yaw_rad = std::f32::consts::PI;
+        v.charger_pose_3d = image(1, 100, 0.).charger_pose_3d;
+        v.charger_pose_3d.as_mut().unwrap().tz_mm = 200.;
+        v.detected_tags[0].paired = paired;
+        v.detected_tags[0].bit_errors = errors;
+        let mut stopped = false;
+        for seq in 1..=10 {
+            let ms = seq * 200;
+            v.frame_ms = ms;
+            v.frame_seq = seq;
+            let a = c.step(ms, &t, &v, true, 0.2, None, &mut m);
+            assert!(a.stop_motors && a.motors.is_none());
+            assert_ne!(c.stage, DockStage::Spinning180);
+            if let Some(reason) = a.dock_failed_reason {
+                assert_eq!(reason, "tag_house_missing");
+                stopped = true;
+                break;
+            }
+        }
+        assert!(stopped);
+    }
+}

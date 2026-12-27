@@ -643,10 +643,17 @@ impl DockingController {
             self.standoff = StandoffViews::default();
             self.evidence = PoseEvidence::default();
         }
-        let agreed_pose = self.evidence.update(now_ms, vis, charger_seen);
-        let stripe = tray_pose(vis);
+        // Paper is a search landmark. Even an accurate pose can describe
+        // a displaced mount rather than the axis of the physical rails.
+        // Only the backplate beneath the ID can authorize a close maneuver.
+        let is_tag = vis.charger_source == "apriltag";
+        let paired = is_tag && vis.detected_tags.iter()
+            .any(|t| t.id == 0 && t.bit_errors <= 1 && t.paired);
+        let rail_reference = charger_seen && (!is_tag || paired);
+        let agreed_pose = self.evidence.update(now_ms, vis, rail_reference);
+        let stripe = tray_pose(vis).filter(|_| rail_reference);
         let fresh_pose_3d = stripe.or(vis.charger_pose_3d).filter(|_| {
-            charger_seen && vis.frame_seq != 0 && vis.frame_ms <= now_ms && now_ms - vis.frame_ms <= 700
+            rail_reference && vis.frame_seq != 0 && vis.frame_ms <= now_ms && now_ms - vis.frame_ms <= 700
         });
 
         if !charger_seen || fresh_pose_3d.is_some() || self.stage != DockStage::Approaching {
@@ -916,9 +923,6 @@ impl DockingController {
 
                 // An ID is useful for search even if a partly visible or
                 // distorted square cannot provide a safe reverse pose.
-                let is_tag = vis.charger_source == "apriltag";
-                let paired = is_tag && vis.detected_tags.iter()
-                    .any(|t| t.id == 0 && t.bit_errors <= 1 && t.paired);
                 if is_tag && fresh_pose_3d.is_none() && (est_dist < 255.
                     || range.is_some_and(|mm| mm < 185)) {
                     self.standoff = StandoffViews::default();
@@ -933,7 +937,11 @@ impl DockingController {
                     let start = *self.rejected_since.get_or_insert(now_ms);
                     if now_ms.saturating_sub(start) > 1200 {
                         self.reset();
-                        return failed_stop("tag_pose_missing");
+                        return failed_stop(if vis.charger_pose_3d.is_some() && !paired {
+                            "tag_house_missing"
+                        } else {
+                            "tag_pose_missing"
+                        });
                     }
                     return act;
                 }
