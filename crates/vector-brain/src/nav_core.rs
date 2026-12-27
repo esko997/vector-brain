@@ -6,6 +6,7 @@ mod center;
 mod corridor;
 mod lip;
 mod pace;
+mod plate;
 mod ramp;
 mod roll;
 mod seat;
@@ -515,6 +516,8 @@ pub struct DockingController {
     partial_since: Option<u64>,
     rejected_since: Option<u64>,
     waiting_for_plate: Option<u64>,
+    extra_look: Option<plate::Look>,
+    used_extra_look: bool,
     align_goal_xy: (f32, f32),
     align_charger_xy: (f32, f32),
     align_turning_to_charger: bool,
@@ -577,6 +580,8 @@ impl Default for DockingController {
             partial_since: None,
             rejected_since: None,
             waiting_for_plate: None,
+            extra_look: None,
+            used_extra_look: false,
             align_goal_xy: (0.0, 0.0),
             align_charger_xy: (0.0, 0.0),
             align_turning_to_charger: false,
@@ -656,6 +661,9 @@ impl DockingController {
     /// close-range check of an already identified, marked charger.
     /// Leave time for unmodified frames to arrive after braking.
     pub fn check_dim_plate(&self, now_ms: u64) -> bool {
+        if self.extra_look.is_some() {
+            return self.in_extra_look(now_ms);
+        }
         self.printed_id_required && self.tagged && self.stage == DockStage::Approaching
             && self.waiting_for_plate.is_some_and(|t| {
                 t >= self.observe_after_ms && t >= self.stage_since_ms
@@ -792,6 +800,9 @@ impl DockingController {
         let paired = is_tag && vis.detected_tags.iter()
             .any(|t| t.id == 0 && t.bit_errors <= 1 && t.paired);
         let rail_reference = charger_seen && (!is_tag || paired);
+        if let Some(action) = self.wait_for_plate(now_ms, telem, vis, paired && charger_seen) {
+            return action;
+        }
         let agreed_pose = self.evidence.update(now_ms, vis, rail_reference);
         let stripe = tray_pose(vis).filter(|_| rail_reference);
         let fresh_pose_3d = stripe.or(vis.charger_pose_3d).filter(|_| {
@@ -1003,8 +1014,7 @@ impl DockingController {
                         // Do not fall back to a blind search nudge when a close
                         // ID-only observation vanishes or becomes stale.
                         if self.rejected_since.is_some_and(|ms| now_ms.saturating_sub(ms)>1200) {
-                            self.reset();
-                            return failed_stop("tag_pose_missing");
+                            return self.missing_plate(now_ms, telem, vis, "tag_pose_missing");
                         }
                         act.stop_motors = true;
                         return act;
@@ -1092,8 +1102,7 @@ impl DockingController {
                         self.waiting_for_plate = Some(start);
                     }
                     if now_ms.saturating_sub(start) > 1200 {
-                        self.reset();
-                        return failed_stop(if vis.charger_pose_3d.is_some() && !paired {
+                        return self.missing_plate(now_ms, telem, vis, if vis.charger_pose_3d.is_some() && !paired {
                             "tag_house_missing"
                         } else {
                             "tag_pose_missing"

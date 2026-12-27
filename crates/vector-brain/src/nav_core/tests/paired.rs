@@ -285,3 +285,123 @@ fn a_paper_pose_alone_cannot_define_the_axis_of_the_rails() {
         assert!(stopped);
     }
 }
+
+fn waiting_at_print() -> (DockingController, TelemetryFrame, VisionOverlay) {
+    let (mut c, mut t, mut v) = unposed(0.);
+    c.require_printed_id();
+    for ms in (100..=1400).step_by(100) {
+        t.seq += 1;
+        t.timestamp_ms = ms;
+        v.frame_ms = ms;
+        v.frame_seq += 1;
+        let a = step(&mut c, ms, &t, &v);
+        assert!(a.stop_motors && a.motors.is_none() && a.dock_failed_reason.is_none());
+        assert_eq!(c.extra_look.is_some(), ms == 1400);
+    }
+    (c, t, v)
+}
+
+#[test]
+fn a_final_check_stays_braked_on_a_print_alone_or_delayed_pose() {
+    for condition in [
+        "print",
+        "empty",
+        "old",
+        "reused",
+        "errors",
+        "wrong",
+        "uncertain",
+        "far",
+    ] {
+        let (mut c, mut t, mut v) = waiting_at_print();
+        for ms in (1500..=2700).step_by(100) {
+            t.timestamp_ms = ms;
+            t.seq += 1;
+            let mut frame = v.clone();
+            frame.frame_ms = ms - 20;
+            if condition != "reused" {
+                v.frame_seq += 1;
+                frame.frame_seq = v.frame_seq;
+            }
+            if condition != "print" {
+                frame.detected_tags[0].paired = true;
+                frame.charger_pose_3d = image(2, ms - 20, 0.).charger_pose_3d;
+                match condition {
+                    "empty" => frame = VisionOverlay::default(),
+                    "old" => frame.frame_ms = 1400,
+                    "errors" => frame.detected_tags[0].bit_errors = 2,
+                    "wrong" => frame.detected_tags[0].id = 1,
+                    "uncertain" => frame.charger_pose_3d.as_mut().unwrap().reproj_err_px = 1.36,
+                    "far" => frame.charger_pose_3d.as_mut().unwrap().forward_mm = 301.,
+                    _ => (),
+                }
+            }
+            let a = step(&mut c, ms, &t, &frame);
+            assert!(a.stop_motors && a.motors.is_none(), "{condition}: {a:?}");
+            assert_eq!(
+                a.dock_failed_reason,
+                (ms == 2700).then_some("tag_pose_missing")
+            );
+        }
+    }
+}
+
+#[test]
+fn a_stopped_marked_miss_can_recover_one_fresh_pose_but_still_needs_two_to_turn() {
+    let (mut c, mut t, mut v) = waiting_at_print();
+    let mut map = SpatialMap::default();
+    map.pose.yaw_rad = std::f32::consts::PI;
+    v.charger_pose_3d = image(42, 1510, 0.).charger_pose_3d;
+    v.charger_pose_3d.as_mut().unwrap().tz_mm = 200.;
+    v.detected_tags[0].paired = true;
+    v.detected_tags[0].quad = None;
+    for (ms, seq) in [(1600, 42), (1700, 42), (1800, 43)] {
+        t.seq += 1;
+        t.timestamp_ms = ms;
+        v.frame_seq = seq;
+        v.frame_ms = if seq == 42 { 1510 } else { 1710 };
+        let a = c.step(ms, &t, &v, true, 0.2, None, &mut map);
+        assert!(a.stop_motors && a.motors.is_none(), "{a:?}");
+        assert!(c.extra_look.is_none() && c.used_extra_look);
+        assert_eq!(
+            c.stage,
+            if seq == 42 {
+                DockStage::Approaching
+            } else {
+                DockStage::Spinning180
+            }
+        );
+    }
+}
+
+#[test]
+fn a_final_check_stops_on_interrupted_stationarity_and_cannot_restart() {
+    for fault in 0..10 {
+        let (mut c, mut t, mut v) = waiting_at_print();
+        t.timestamp_ms += 100;
+        t.seq += 1;
+        match fault {
+            0 => t.encoders[1].pos -= 1,
+            1 => t.encoders[3].delta = 2,
+            2 => t.imu.gyro_dps[0] = f32::NAN,
+            3 => v.visual_slip = true,
+            4 => t.cliffs[1] = 220,
+            5 => t.safety_trip = SafetyTrip::Cliff,
+            6 => t.timestamp_ms -= 200,
+            7 => t.charger_volts = 1.5,
+            8 => t.body_temp_c = 55,
+            _ => t.button_pressed = true,
+        }
+        let a = step(&mut c, 1500, &t, &v);
+        assert!(a.stop_motors && a.motors.is_none());
+        assert_eq!(a.dock_failed_reason, Some("tag_pose_missing"));
+        assert!(!c.active && c.extra_look.is_none());
+    }
+    let (mut c, t, v) = waiting_at_print();
+    c.extra_look = None;
+    assert_eq!(
+        c.missing_plate(1450, &t, &v, "tag_house_missing")
+            .dock_failed_reason,
+        Some("tag_house_missing")
+    );
+}
