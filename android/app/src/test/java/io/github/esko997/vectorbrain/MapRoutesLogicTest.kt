@@ -2,10 +2,12 @@ package io.github.esko997.vectorbrain
 
 import io.github.esko997.vectorbrain.data.MapRoutesLogic
 import io.github.esko997.vectorbrain.data.RouteDraftState
+import io.github.esko997.vectorbrain.protocol.ActiveRouteStatus
 import io.github.esko997.vectorbrain.protocol.BatteryStatus
 import io.github.esko997.vectorbrain.protocol.JournalCell
 import io.github.esko997.vectorbrain.protocol.JournalLiveStatus
 import io.github.esko997.vectorbrain.protocol.JournalResponse
+import io.github.esko997.vectorbrain.protocol.JournalStats
 import io.github.esko997.vectorbrain.protocol.MapSummary
 import io.github.esko997.vectorbrain.protocol.RobotInfo
 import io.github.esko997.vectorbrain.protocol.SavedRoute
@@ -49,6 +51,41 @@ class MapRoutesLogicTest {
         // Cap at 32 waypoints
         repeat(40) { i -> draft = draft.addPoint(i * 10f, 0f) }
         assertEquals(MapRoutesLogic.MAX_ROUTE_POINTS, draft.points.size)
+    }
+
+    @Test
+    fun routeDraftSupportsReorderAndRemoveAndInvalidatesPreview() {
+        val p1 = WorldPoint(100f, 0f)
+        val p2 = WorldPoint(200f, 0f)
+        val p3 = WorldPoint(300f, 0f)
+        val saved = SavedRoute(id = 4, revision = 1, name = "Loop", points = listOf(p1, p2, p3))
+        var draft = RouteDraftState()
+            .loadSaved(saved)
+            .withPreview(listOf(WorldPoint(0f, 0f), p1, p2, p3), lengthMm = 400f)
+
+        // Boundary moves are no-ops and preserve clean preview
+        assertEquals(draft, draft.movePointUp(0))
+        assertEquals(draft, draft.movePointDown(2))
+        assertEquals(draft, draft.removePointAt(-1))
+        assertEquals(draft, draft.removePointAt(3))
+
+        // Move index 2 up -> [p1, p3, p2], marks dirty and clears preview
+        draft = draft.movePointUp(2)
+        assertEquals(listOf(p1, p3, p2), draft.points)
+        assertTrue(draft.dirty)
+        assertTrue(draft.previewPath.isEmpty())
+        assertNull(draft.previewLengthMm)
+        assertFalse(draft.hasVisiblePreviewFor(saved))
+
+        // Move index 0 down -> [p3, p1, p2]
+        draft = draft.movePointDown(0)
+        assertEquals(listOf(p3, p1, p2), draft.points)
+
+        // Remove middle point -> [p3, p2]
+        draft = draft.removePointAt(1)
+        assertEquals(listOf(p3, p2), draft.points)
+        assertTrue(draft.dirty)
+        assertTrue(draft.canSave)
     }
 
     @Test
@@ -142,6 +179,54 @@ class MapRoutesLogicTest {
         assertFalse(MapRoutesLogic.canStartSavedRoute(saved, previewed, true, onlineClear, journalEpoch2, mapEpoch1))
         assertTrue(MapRoutesLogic.canStartSavedRoute(saved, previewed, true, onlineClear, journalEpoch2, mapEpoch2))
         assertTrue(MapRoutesLogic.canStartSavedRoute(saved, previewed, true, onlineClear, journalEpoch2, mapLegacy))
+
+        // Journal refresh failure disables Run/confirmation while keeping saves and STOP available
+        assertTrue(
+            MapRoutesLogic.computeBlockedReason(
+                serverReachable = true,
+                status = onlineClear,
+                journal = journalEpoch2,
+                map = mapEpoch2,
+                journalRefreshFailed = true,
+            )!!.contains("refresh failed"),
+        )
+        assertFalse(
+            MapRoutesLogic.canStartSavedRoute(
+                route = saved,
+                draft = previewed,
+                serverReachable = true,
+                status = onlineClear,
+                journal = journalEpoch2,
+                map = mapEpoch2,
+                journalRefreshFailed = true,
+            ),
+        )
+        assertTrue(previewed.canSave)
+    }
+
+    @Test
+    fun stopBannerAvailableForActiveUncertainStartOrRefreshFailure() {
+        val active = ActiveRouteStatus(id = 1, name = "Patrol", index = 0, total = 2, phase = "following")
+        assertFalse(MapRoutesLogic.shouldShowStopBanner(null, routeStartUncertain = false, journalRefreshFailed = false))
+        assertTrue(MapRoutesLogic.shouldShowStopBanner(active, routeStartUncertain = false, journalRefreshFailed = false))
+        assertTrue(MapRoutesLogic.shouldShowStopBanner(null, routeStartUncertain = true, journalRefreshFailed = false))
+        assertTrue(MapRoutesLogic.shouldShowStopBanner(null, routeStartUncertain = false, journalRefreshFailed = true))
+    }
+
+    @Test
+    fun unlocatedCoverageSummaryExplainsTotalsVsHeatmapOmission() {
+        assertNull(MapRoutesLogic.unlocatedCoverageSummary(null))
+        assertNull(MapRoutesLogic.unlocatedCoverageSummary(JournalStats(travelMm = 500f, unlocatedTravelMm = 0f, unlocatedStuck = 0)))
+
+        val summary = MapRoutesLogic.unlocatedCoverageSummary(
+            JournalStats(travelMm = 1800f, unlocatedTravelMm = 450f, unlocatedStuck = 2, stuck = 3),
+        )
+        assertNotNull(summary)
+        val lower = summary!!.lowercase()
+        assertTrue(lower.contains("450 mm"))
+        assertTrue(lower.contains("2 stuck"))
+        assertTrue(lower.contains("totals"))
+        assertTrue(lower.contains("omitted from heatmap"))
     }
 
     @Test
@@ -276,7 +361,10 @@ class MapRoutesLogicTest {
         assertEquals(3, MapRoutesLogic.maxStuckCount(cells))
         assertEquals(0f, MapRoutesLogic.heatmapAlpha(0f, 400f), 1e-5f)
         assertEquals(0.85f, MapRoutesLogic.heatmapAlpha(400f, 400f), 1e-3f)
-        assertTrue(MapRoutesLogic.heatmapAlpha(100f, 400f) in 0.2f..0.4f)
+        // Square-root normalized travel intensity matching web: sqrt(100 / 400) = 0.5 -> 0.16 + 0.69 * 0.5 = 0.505
+        assertEquals(0.505f, MapRoutesLogic.heatmapAlpha(100f, 400f), 1e-3f)
+        // Low-traffic cell sqrt(16 / 400) = 0.2 -> 0.16 + 0.69 * 0.2 = 0.298
+        assertEquals(0.298f, MapRoutesLogic.heatmapAlpha(16f, 400f), 1e-3f)
 
         assertEquals("450 mm", MapRoutesLogic.formatDistance(450f))
         assertEquals("1.23 m", MapRoutesLogic.formatDistance(1234f))

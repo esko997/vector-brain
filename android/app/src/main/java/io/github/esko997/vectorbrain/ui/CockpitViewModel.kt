@@ -59,6 +59,8 @@ data class CockpitUiState(
     val journalUnsupported: Boolean = false,
     val journalRefreshFailed: Boolean = false,
     val lastKnownActiveRoute: ActiveRouteStatus? = null,
+    val routeStartUncertain: Boolean = false,
+    val stopInFlight: Boolean = false,
     val journalError: String? = null,
     val routeDraft: RouteDraftState = RouteDraftState(),
     val pinningLandmarkId: String? = null,
@@ -93,6 +95,7 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
     private var lastKnownMapRevision: Long = -1L
     private var lastKnownJournalEpoch: Int? = null
     private var capabilitiesLoadedForUrl: String? = null
+    private var startSentAtMs: Long = 0L
     private val logsBootstrapped = AtomicBoolean(false)
 
     @Volatile private var curLeft: Float = 0f
@@ -151,6 +154,8 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
                 journalUnsupported = false,
                 journalRefreshFailed = false,
                 lastKnownActiveRoute = null,
+                routeStartUncertain = false,
+                stopInFlight = false,
                 journalError = null,
                 routeDraft = RouteDraftState(),
                 pinningLandmarkId = null,
@@ -750,6 +755,33 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    fun moveRoutePointUp(index: Int) {
+        _ui.update {
+            it.copy(
+                routeDraft = it.routeDraft.movePointUp(index),
+                pendingConfirmStartRoute = null,
+            )
+        }
+    }
+
+    fun moveRoutePointDown(index: Int) {
+        _ui.update {
+            it.copy(
+                routeDraft = it.routeDraft.movePointDown(index),
+                pendingConfirmStartRoute = null,
+            )
+        }
+    }
+
+    fun removeRoutePointAt(index: Int) {
+        _ui.update {
+            it.copy(
+                routeDraft = it.routeDraft.removePointAt(index),
+                pendingConfirmStartRoute = null,
+            )
+        }
+    }
+
     fun clearRouteDraft() {
         _ui.update {
             it.copy(
@@ -927,9 +959,10 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
             status = _ui.value.status,
             journal = _ui.value.journal,
             map = _ui.value.map,
+            journalRefreshFailed = _ui.value.journalRefreshFailed,
         )
         if (blocker != null) {
-            _ui.update { it.copy(journalError = blocker) }
+            _ui.update { it.copy(journalError = blocker, pendingConfirmStartRoute = null) }
             return
         }
         if (!_ui.value.routeDraft.hasVisiblePreviewFor(route)) {
@@ -964,9 +997,10 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
             status = _ui.value.status,
             journal = _ui.value.journal,
             map = _ui.value.map,
+            journalRefreshFailed = _ui.value.journalRefreshFailed,
         )
         if (blocker != null) {
-            _ui.update { it.copy(journalError = blocker) }
+            _ui.update { it.copy(journalError = blocker, pendingConfirmStartRoute = null) }
             return
         }
         if (!_ui.value.routeDraft.hasVisiblePreviewFor(route)) {
@@ -974,7 +1008,15 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
             return
         }
         val epoch = currentJournalEpoch()
-        _ui.update { it.copy(routeMutationInFlight = true, journalError = null) }
+        startSentAtMs = System.currentTimeMillis()
+        // Mark start uncertain immediately so STOP remains available even while request is in flight or fails
+        _ui.update {
+            it.copy(
+                routeMutationInFlight = true,
+                routeStartUncertain = true,
+                journalError = null,
+            )
+        }
         viewModelScope.launch {
             api.startSavedRoute(
                 baseUrl = url,
@@ -984,10 +1026,10 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
                 confirm = true,
             ).onSuccess { resp ->
                 if (_ui.value.serverUrl != url) return@onSuccess
-                _ui.update { it.copy(routeMutationInFlight = false) }
                 if (resp.ok) {
                     _ui.update {
                         it.copy(
+                            routeMutationInFlight = false,
                             lastKnownActiveRoute = ActiveRouteStatus(
                                 id = route.id,
                                 name = route.name,
@@ -1000,14 +1042,23 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
                     refreshJournalOnce(url, _ui.value.journalWindow)
                     showToast("Started route '${route.name}' (rev ${route.revision})")
                 } else {
-                    _ui.update { it.copy(journalError = resp.error ?: "Route start rejected") }
+                    // Explicit server rejection: no movement started, clear uncertain start
+                    _ui.update {
+                        it.copy(
+                            routeMutationInFlight = false,
+                            routeStartUncertain = false,
+                            journalError = resp.error ?: "Route start rejected",
+                        )
+                    }
                 }
             }.onFailure { err ->
                 if (_ui.value.serverUrl != url) return@onFailure
+                // Transport/timeout error: start outcome is uncertain — KEEP routeStartUncertain=true so STOP stays visible!
                 _ui.update {
                     it.copy(
                         routeMutationInFlight = false,
-                        journalError = err.message ?: "Failed to start route",
+                        routeStartUncertain = true,
+                        journalError = "${err.message ?: "Failed to start route"} — check Vector physically or tap STOP ROUTE",
                     )
                 }
             }
@@ -1016,24 +1067,35 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
 
     fun stopActiveRoute() {
         val url = _ui.value.serverUrl.ifBlank { return }
-        _ui.update { it.copy(routeMutationInFlight = true, journalError = null) }
+        _ui.update { it.copy(stopInFlight = true, journalError = null) }
         viewModelScope.launch {
             api.stopRoute(url).onSuccess { resp ->
                 if (_ui.value.serverUrl != url) return@onSuccess
-                _ui.update { it.copy(routeMutationInFlight = false) }
+                _ui.update { it.copy(stopInFlight = false) }
                 if (resp.ok) {
-                    _ui.update { it.copy(lastKnownActiveRoute = null) }
+                    _ui.update {
+                        it.copy(
+                            lastKnownActiveRoute = null,
+                            routeStartUncertain = false,
+                        )
+                    }
                     refreshJournalOnce(url, _ui.value.journalWindow)
                     showToast("Stopped active route")
                 } else {
-                    _ui.update { it.copy(journalError = resp.error ?: "Failed to stop route") }
+                    _ui.update {
+                        it.copy(
+                            routeStartUncertain = true,
+                            journalError = resp.error ?: "Failed to stop route",
+                        )
+                    }
                 }
             }.onFailure { err ->
                 if (_ui.value.serverUrl != url) return@onFailure
                 _ui.update {
                     it.copy(
-                        routeMutationInFlight = false,
-                        journalError = err.message ?: "Stop route request failed",
+                        stopInFlight = false,
+                        routeStartUncertain = true,
+                        journalError = "${err.message ?: "Stop route request failed"} — check Vector physically and retry STOP",
                     )
                 }
             }
@@ -1212,11 +1274,15 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
                     pendingDelete = cur.pendingDeleteRoute,
                     pinningLandmarkId = cur.pinningLandmarkId,
                 )
+                val nowMs = System.currentTimeMillis()
+                val settledUncertain = resp.active != null ||
+                    (!cur.routeMutationInFlight && cur.routeStartUncertain && nowMs - startSentAtMs > 6000L)
                 cur.copy(
                     journal = resp,
                     journalUnsupported = false,
                     journalRefreshFailed = false,
                     lastKnownActiveRoute = resp.active,
+                    routeStartUncertain = if (settledUncertain) false else cur.routeStartUncertain,
                     routeDraft = reconciled.draft,
                     pendingConfirmStartRoute = reconciled.pendingConfirmStart,
                     pendingDeleteRoute = reconciled.pendingDelete,
@@ -1228,10 +1294,22 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
             if (_ui.value.serverUrl != url) return@onFailure
             val msg = err.message.orEmpty()
             if (msg.contains("HTTP 404") || msg.contains("HTTP 405")) {
-                _ui.update { it.copy(journalUnsupported = true, journalRefreshFailed = false) }
+                _ui.update {
+                    it.copy(
+                        journalUnsupported = true,
+                        journalRefreshFailed = false,
+                        pendingConfirmStartRoute = null,
+                    )
+                }
             } else {
-                // Preserve existing journal & lastKnownActiveRoute so STOP remains available on failure
-                _ui.update { it.copy(journalRefreshFailed = true) }
+                // Disable Run and dismiss open start confirmation on refresh failure,
+                // while preserving lastKnownActiveRoute & routeStartUncertain so STOP stays available.
+                _ui.update {
+                    it.copy(
+                        journalRefreshFailed = true,
+                        pendingConfirmStartRoute = null,
+                    )
+                }
             }
         }
     }
