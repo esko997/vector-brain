@@ -140,6 +140,39 @@ pub struct RampProfile {
     /// Optional one-shot transient lateral bump on flat hardwood while reversing across `trigger_x_mm`
     /// `(trigger_x_mm, bump_g)`. Clears immediately when braked to rest.
     pub extra_floor_bump_at_x: Option<(f32, f32)>,
+    /// Opt-in upper-lip brake oscillation and apron-seating dynamics (`--seat-alcove` only).
+    /// `None` for all legacy, `--direct-alcove`, `--hardware-alcove`, `--stripe-alcove`,
+    /// and `--ramp-alcove` suites.
+    pub seat_model: Option<SeatProfile>,
+}
+
+/// Opt-in upper-lip brake oscillation and bounded apron-seating physics (`--seat-alcove`).
+/// Guided by live upper-lip brake oscillations and bounded apron-seating pulses; all thresholds
+/// and traction factors are provisional simulator approximations.
+#[derive(Debug, Clone)]
+pub struct SeatProfile {
+    /// Longitudinal X (mm) where reversing across the upper tray lip triggers brake oscillation.
+    pub upper_lip_x_mm: f32,
+    /// Traction scale applied during bounded apron-seating pulses (`~0.72` => ~6.3 mm per 100 ms
+    /// pulse at -0.475 PWM).
+    pub tray_traction_scale: f32,
+    /// Optional sustained lateral tilt (g) persisting during settling (e.g. `Some(-0.18)` to
+    /// exercise `apron_limit` rejection without false docking).
+    pub sustained_tilt_g: Option<f32>,
+    /// When true, mechanical upper-lip resistance stalls treads during seating pulses (`< 0.5 mm`),
+    /// exercising `apron_no_progress` rejection without false docking.
+    pub stall_seating_pulses: bool,
+}
+
+impl Default for SeatProfile {
+    fn default() -> Self {
+        Self {
+            upper_lip_x_mm: 43.0,
+            tray_traction_scale: 0.72,
+            sustained_tilt_g: None,
+            stall_seating_pulses: false,
+        }
+    }
 }
 
 impl Default for RampProfile {
@@ -155,6 +188,7 @@ impl Default for RampProfile {
             rail_deflect_rad_s: 0.0,
             spin_scrub_y_mm: 0.0,
             extra_floor_bump_at_x: None,
+            seat_model: None,
         }
     }
 }
@@ -218,6 +252,8 @@ pub struct HardwareDiagnostics {
     pub lip_bumps_seen: u32,
     pub ramp_roll_resumes: u32,
     pub ramp_twist_snags: u32,
+    pub apron_settling_ticks: u32,
+    pub apron_seating_pulses: u32,
     pub ramp_tof_close_ticks: u32,
     pub min_ramp_pitch_g: Option<f32>,
     pub max_rev_yaw_deflect_deg: f32,
@@ -321,7 +357,15 @@ fn compute_ramp_cliffs(
             //   (-14..=34]  bright matte-gray center stripe (|y| <= 18: ~420 rear / ~375 front)
             //               flanked by dark matte-black tray channels (~135)
             //   [-48..=-14] dark rear contact bay (~185)
-            let base = if sx > 34.0 {
+            let seat_upper_apron = hw
+                .ramp_model
+                .as_ref()
+                .and_then(|rp| rp.seat_model.as_ref())
+                .is_some();
+            let base = if seat_upper_apron && i >= 2 && sx <= 22.0 {
+                // Upper recessed tray pad behind the center stripe reads dark on both rear channels.
+                if i == 2 { 135.0 } else { 225.0 }
+            } else if sx > 34.0 {
                 145.0f32
             } else if sx > -14.0 {
                 if sy.abs() <= 18.0 {
@@ -400,6 +444,43 @@ fn compute_ramp_tof(
     }
 }
 
+/// Deterministic upper-lip brake pitch/roll oscillation profile (`--seat-alcove`), returning
+/// `(ay_g, az_offset_g, pitch_gyro_dps)` relative to the upper-lip strike tick or post-pulse bounce.
+fn upper_lip_imu_override(
+    seat: &SeatProfile,
+    osc_tick: Option<u32>,
+    post_pulse_bounce: u8,
+) -> Option<(f32, f32, f32)> {
+    if let Some(k) = osc_tick {
+        match k {
+            0 => return Some((0.26, -0.04, -40.0)),
+            1 => return Some((0.36, 0.12, 58.0)),
+            2 => return Some((-0.22, 0.24, -42.0)),
+            _ => {
+                if let Some(tilt_g) = seat.sustained_tilt_g {
+                    return match k {
+                        3 => Some((tilt_g, 0.04, 12.0)),
+                        4 => Some((tilt_g, 0.02, 4.0)),
+                        _ => Some((tilt_g, 0.0, 0.0)),
+                    };
+                }
+                match k {
+                    3 => return Some((0.16, -0.16, 26.0)),
+                    4 => return Some((-0.10, 0.12, -16.0)),
+                    5 => return Some((0.05, -0.06, 8.5)),
+                    6 => return Some((-0.028, 0.0, -2.5)),
+                    _ => {}
+                }
+            }
+        }
+    }
+    match post_pulse_bounce {
+        2 => Some((-0.04, 0.04, 18.0)),
+        1 => Some((-0.03, 0.01, 3.0)),
+        _ => None,
+    }
+}
+
 /// Pitch + lateral IMU model for `--ramp-alcove` separating transient floor/lip bumps (clearing
 /// at rest) from sustained rail-climb roll, and modeling nose-down bridge pitch vs. seated pitch.
 #[allow(clippy::too_many_arguments)]
@@ -415,6 +496,7 @@ fn compute_ramp_imu(
     wheels_moving: bool,
     snagged_rail: Option<RailSide>,
     transient_bump_g: Option<f32>,
+    seat_osc_override: Option<(f32, f32, f32)>,
     rng: &mut SimpleRng,
 ) -> (ImuSample, bool) {
     let pitch_drop = if on_ramp_rear && !front_on_ramp {
@@ -426,10 +508,15 @@ fn compute_ramp_imu(
     } else {
         0.0
     };
-    let pitch_z = (head_pitch - pitch_drop).sin().clamp(-0.65, 0.75);
+    let mut pitch_z = (head_pitch - pitch_drop).sin().clamp(-0.65, 0.75);
 
     let mut floor_shock = false;
-    let ay: f32 = if let Some(side) = snagged_rail {
+    let mut pitch_gyro_dps = 0.0f32;
+    let ay: f32 = if let Some((osc_ay, osc_az_off, osc_gy)) = seat_osc_override {
+        pitch_z = (pitch_z + osc_az_off).clamp(-0.65, 0.75);
+        pitch_gyro_dps = osc_gy;
+        osc_ay
+    } else if let Some(side) = snagged_rail {
         if rp.low_roll_ramp_twist {
             match side {
                 RailSide::Left => -0.05,
@@ -463,10 +550,12 @@ fn compute_ramp_imu(
 
     let ax = -(1.0 - ay * ay - pitch_z * pitch_z).max(0.25).sqrt();
     let amag = (ax * ax + ay * ay + pitch_z * pitch_z).sqrt();
+    // Add pitch rate on gyro_dps[1] orthogonal to gravity so `(gyro · accel) / |accel| == last_yaw_dps`.
+    let gx_pitch_comp = -pitch_gyro_dps * (ay / ax);
     let imu = ImuSample {
         gyro_dps: [
-            last_yaw_dps * (ax / amag),
-            last_yaw_dps * (ay / amag),
+            last_yaw_dps * (ax / amag) + gx_pitch_comp,
+            last_yaw_dps * (ay / amag) + pitch_gyro_dps,
             last_yaw_dps * (pitch_z / amag),
         ],
         accel_g: [ax, ay, pitch_z],
@@ -721,6 +810,8 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
     let mut extra_floor_bump_fired = false;
     let mut rev_start_true_yaw: Option<f32> = None;
     let mut spin_scrub_applied_mm = 0.0f32;
+    let mut upper_lip_osc_tick: Option<u32> = None;
+    let mut post_pulse_bounce_ticks: u8 = 0;
     let mut hw_contact = HardwareContactTracker::default();
     let mut hw_diag = hw.map(|h| HardwareDiagnostics {
         label: h.label.to_string(),
@@ -788,8 +879,21 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
             if eff_l.abs() > 0.05 || eff_r.abs() > 0.05 {
                 wheels_moving_this_tick = true;
             }
-            let vl = eff_l * MAX_WHEEL_MM_S * cfg.left_wheel_scale;
-            let vr = eff_r * MAX_WHEEL_MM_S * cfg.right_wheel_scale;
+            let seat_pulse_scale = if final_stage == "seating_apron" && (ml + mr) < -0.10 {
+                hw.and_then(|h| h.ramp_model.as_ref())
+                    .and_then(|rp| rp.seat_model.as_ref())
+                    .map_or(1.0, |sp| {
+                        if sp.stall_seating_pulses {
+                            0.04
+                        } else {
+                            sp.tray_traction_scale
+                        }
+                    })
+            } else {
+                1.0
+            };
+            let vl = eff_l * MAX_WHEEL_MM_S * cfg.left_wheel_scale * seat_pulse_scale;
+            let vr = eff_r * MAX_WHEEL_MM_S * cfg.right_wheel_scale * seat_pulse_scale;
             // Shag rug / slip zone attenuates true body motion while wheel encoders keep spinning!
             let slip = world.slip_factor(true_x, true_y);
             let traction = 1.0 - slip;
@@ -961,15 +1065,39 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
             trajectory.push((true_x, true_y));
         }
 
+        if final_stage == "seating_apron" && wheels_moving_this_tick {
+            if let Some(sp) = hw
+                .and_then(|h| h.ramp_model.as_ref())
+                .and_then(|rp| rp.seat_model.as_ref())
+            {
+                if !sp.stall_seating_pulses {
+                    post_pulse_bounce_ticks = 2;
+                }
+            }
+        }
+
         // 2. Synthesize realistic sensors: ToF, cliffs, dock contacts, IMU, and 320x240 camera!
         let contact = if let Some(h) = hw {
-            let raw = world.dock.hardware_contact_state(
+            let mut raw = world.dock.hardware_contact_state(
                 true_x,
                 true_y,
                 true_yaw,
                 h.rail_clearance_mm,
                 h.partial_clearance_mm,
             );
+            // In `--seat-alcove`, a centered straight robot on the upper apron (`true_x > 26`)
+            // stays at 0V until it physically reaches the charging contacts (`true_x <= 26`).
+            if h.ramp_model
+                .as_ref()
+                .and_then(|rp| rp.seat_model.as_ref())
+                .is_some()
+                && raw == DockContact::Partial
+                && true_x > 26.0
+                && true_y.abs() <= h.rail_clearance_mm
+                && normalize_angle(true_yaw).abs() <= 0.24
+            {
+                raw = DockContact::None;
+            }
             let (eff, bounced) = hw_contact.step(raw, h, &mut true_x);
             if bounced {
                 if let Some(d) = hw_diag.as_mut() {
@@ -1217,6 +1345,30 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
                 was_both_rear_on_ramp = both_rear_on_ramp;
                 was_on_ramp = on_ramp_rear;
 
+                let seat_osc_override = if let Some(sp) = rp.seat_model.as_ref() {
+                    if upper_lip_osc_tick.is_none()
+                        && on_ramp_rear
+                        && wheels_moving_this_tick
+                        && true_yaw.cos() > 0.5
+                        && (cmd.0 + cmd.1) < -0.10
+                        && true_x <= sp.upper_lip_x_mm
+                    {
+                        upper_lip_osc_tick = Some(0);
+                    }
+                    let ov = if on_charger {
+                        None
+                    } else {
+                        upper_lip_imu_override(sp, upper_lip_osc_tick, post_pulse_bounce_ticks)
+                    };
+                    if let Some(k) = upper_lip_osc_tick.as_mut() {
+                        *k = k.saturating_add(1);
+                    }
+                    post_pulse_bounce_ticks = post_pulse_bounce_ticks.saturating_sub(1);
+                    ov
+                } else {
+                    None
+                };
+
                 let (sample, shock) = compute_ramp_imu(
                     h,
                     rp,
@@ -1229,6 +1381,7 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
                     wheels_moving_this_tick,
                     snagged_rail,
                     transient_bump,
+                    seat_osc_override,
                     &mut rng,
                 );
                 if shock {
@@ -1474,9 +1627,12 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
             last_log = msg;
         }
         if let Some(st) = act.dock_stage {
-            if st == "checking_roll" {
-                if let Some(d) = hw_diag.as_mut() {
-                    d.roll_brakes_seen += 1;
+            if let Some(d) = hw_diag.as_mut() {
+                match st {
+                    "checking_roll" => d.roll_brakes_seen += 1,
+                    "settling_apron" => d.apron_settling_ticks += 1,
+                    "seating_apron" => d.apron_seating_pulses += 1,
+                    _ => {}
                 }
             }
             final_stage = st.to_string();
@@ -1917,25 +2073,64 @@ mod tests {
         assert!(ProxSample { raw_range_mm: mm_st, signal_rate_mcps: mcps_st, sigma_mm: 2, ambient: 1000, spad_count: 1280 }.filtered_range_mm().is_none());
 
         // 2. Pitch curve: flat floor (+0.17g) -> nose-down bridge (<0.0g) -> settled on ramp (+0.02..+0.06g)
-        let (imu_fl, _) = compute_ramp_imu(&hw, &rp, 5, 150.0, 0.17, 0.0, false, false, false, None, None, &mut rng);
-        let (imu_br, _) = compute_ramp_imu(&hw, &rp, 6, 36.0, 0.17, 0.0, true, false, true, None, None, &mut rng);
-        let (imu_st, _) = compute_ramp_imu(&hw, &rp, 7, 0.0, 0.17, 0.0, true, true, false, None, None, &mut rng);
+        let (imu_fl, _) = compute_ramp_imu(&hw, &rp, 5, 150.0, 0.17, 0.0, false, false, false, None, None, None, &mut rng);
+        let (imu_br, _) = compute_ramp_imu(&hw, &rp, 6, 36.0, 0.17, 0.0, true, false, true, None, None, None, &mut rng);
+        let (imu_st, _) = compute_ramp_imu(&hw, &rp, 7, 0.0, 0.17, 0.0, true, true, false, None, None, None, &mut rng);
         assert!(imu_fl.accel_g[2] > 0.12);
         assert!(imu_br.accel_g[2] < -0.05, "expected nose-down bridge pitch, got {:+.3}", imu_br.accel_g[2]);
         assert!(imu_st.accel_g[2] > -0.01 && imu_st.accel_g[2] < 0.08);
 
         // 3. Transient lateral bump clears at rest; sustained rail roll persists at rest; low-roll twist stays flat
-        let (imu_bump, is_shk) = compute_ramp_imu(&hw, &rp, 8, 150.0, 0.17, 0.0, false, false, true, None, Some(0.24), &mut rng);
+        let (imu_bump, is_shk) = compute_ramp_imu(&hw, &rp, 8, 150.0, 0.17, 0.0, false, false, true, None, Some(0.24), None, &mut rng);
         assert!(is_shk && imu_bump.accel_g[1] > 0.20);
-        let (imu_rest, is_shk_rest) = compute_ramp_imu(&hw, &rp, 8, 150.0, 0.17, 0.0, false, false, false, None, Some(0.24), &mut rng);
+        let (imu_rest, is_shk_rest) = compute_ramp_imu(&hw, &rp, 8, 150.0, 0.17, 0.0, false, false, false, None, Some(0.24), None, &mut rng);
         assert!(!is_shk_rest && imu_rest.accel_g[1].abs() < 0.08);
-        let (imu_snag, _) = compute_ramp_imu(&hw, &rp, 9, 40.0, 0.17, 0.0, true, false, false, Some(RailSide::Left), None, &mut rng);
+        let (imu_snag, _) = compute_ramp_imu(&hw, &rp, 9, 40.0, 0.17, 0.0, true, false, false, Some(RailSide::Left), None, None, &mut rng);
         assert!(imu_snag.accel_g[1] < -0.20);
 
         let rp_twist = RampProfile { low_roll_ramp_twist: true, rail_deflect_rad_s: 0.85, ..rp };
-        let (imu_tw, _) = compute_ramp_imu(&hw, &rp_twist, 9, 40.0, 0.17, 0.0, true, false, false, Some(RailSide::Right), None, &mut rng);
+        let (imu_tw, _) = compute_ramp_imu(&hw, &rp_twist, 9, 40.0, 0.17, 0.0, true, false, false, Some(RailSide::Right), None, None, &mut rng);
         assert!(imu_tw.accel_g[1].abs() < 0.10);
         let (dl_tw, dr_tw, omega_tw) = apply_ramp_twist_step(RailSide::Right, -100.0, -100.0, 84.0, 0.85, 0.02);
         assert!(dl_tw < dr_tw && omega_tw > 1.0);
+    }
+
+    #[test]
+    fn upper_lip_oscillation_preserves_yaw_projection_and_separates_rest_from_tilt() {
+        let seat_ok = SeatProfile::default();
+        let seat_tilt = SeatProfile {
+            sustained_tilt_g: Some(-0.18),
+            ..SeatProfile::default()
+        };
+        let rp = RampProfile {
+            seat_model: Some(seat_ok.clone()),
+            ..RampProfile::default()
+        };
+        let hw = HardwareProfile {
+            imu_follows_head_pitch: true,
+            ramp_model: Some(rp.clone()),
+            ..HardwareProfile::default()
+        };
+        let mut rng = SimpleRng::new(1410);
+
+        // Tick 2 triggers Seating handoff: |ay| in [0.12..0.48), |gyro_dps[1]| > 15, zero yaw corruption
+        let ov2 = upper_lip_imu_override(&seat_ok, Some(2), 0).expect("tick 2 oscillates");
+        let (imu2, _) = compute_ramp_imu(&hw, &rp, 10, 40.0, 0.17, 0.0, true, false, false, None, None, Some(ov2), &mut rng);
+        assert!((0.12..0.48).contains(&imu2.accel_g[1].abs()));
+        assert!(imu2.gyro_dps[1].abs() > 15.0);
+        let amag = (imu2.accel_g[0].powi(2) + imu2.accel_g[1].powi(2) + imu2.accel_g[2].powi(2)).sqrt();
+        let yaw_proj = (imu2.gyro_dps[0] * imu2.accel_g[0]
+            + imu2.gyro_dps[1] * imu2.accel_g[1]
+            + imu2.gyro_dps[2] * imu2.accel_g[2])
+            / amag;
+        assert!(yaw_proj.abs() < 1e-3, "pitch oscillation leaked into yaw projection: {yaw_proj}");
+
+        // Tick 6 settles to true rest for positive profile; sustained tilt persists >= 0.15g
+        let ov6_ok = upper_lip_imu_override(&seat_ok, Some(6), 0).expect("tick 6 settles");
+        assert!(ov6_ok.0.abs() < 0.075 && ov6_ok.2.abs() < 5.0);
+        assert!(upper_lip_imu_override(&seat_ok, Some(7), 0).is_none());
+
+        let ov6_tilt = upper_lip_imu_override(&seat_tilt, Some(6), 0).expect("tilt persists");
+        assert!(ov6_tilt.0.abs() >= 0.15);
     }
 }

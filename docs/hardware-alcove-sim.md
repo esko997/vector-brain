@@ -200,3 +200,47 @@ reverse and seating captures, not calibrated hardware ground truth:
 | `1306` | `ramp_neg_low_roll_twist` | Negative control | `(205, 0, 180°)` | `-21.5 mm` pivot scrub -> low-roll (`<0.08 g`) ramp twist, both rear IR `<=210`, `ramp_twist` |
 | `1307` | `ramp_neg_bridge_tof_pullout` | Negative control | `(205, 0, 180°)` | `+15.5 mm` pivot scrub -> bridge rail snag with persisted close ToF -> `pullout_blocked` |
 | `1308` | `ramp_neg_lip_roll_false_abort` | Negative control | `(212, +6, -178°)` | Unconfirmed tray (`0.04x`) + `0.26 g` lip bump -> refuses on-ramp resume (`retry_exhausted`) |
+
+## Upper-lip brake oscillation and apron-seating suite (`--seat-alcove`)
+
+`--seat-alcove` is a separate opt-in 3-seed deterministic suite (`seeds 1400..=1402`)
+layered on top of `--ramp-alcove` to exercise `nav_core/seat.rs` (`settling_apron`
+and bounded `seating_apron` pulses) without modifying any prior suite (default 54
+benchmark seeds, `--direct-alcove`, `--hardware-alcove`, `--stripe-alcove`, or
+`--ramp-alcove`).
+
+```bash
+target/release/vector-sim --seat-alcove
+target/release/vector-sim --cnn "$MODEL" --seat-alcove --report "$OUT/seat-cnn.json"
+target/release/vector-sim --seat-alcove --trace-seed 1400
+```
+
+### Modeled dynamics and limits
+
+- **Upper-lip brake oscillation (`SeatProfile`):** Crossing the upper tray lip
+  (`upper_lip_x_mm = 43.0 mm`, `~165–175 mm` reverse travel from `208 mm` standoff,
+  front cliff sensors still `> 300`, rear sensors darkened over the recessed tray
+  pad) triggers an initial `0.26 g` roll spike followed by a damped `~600 ms`
+  head pitch/roll oscillation (`gyro_dps[1]` peaking at `+58 / -42 dps`, injected
+  orthogonal to gravity so yaw-rate integration stays unbiased). Because the
+  oscillation outlasts the `200 ms` normal roll-brake window with `|gyro_dps[1]| > 15`,
+  `nav_core` hands off into `settling_apron` (`nav_core/seat.rs`).
+- **True rest, physical traction progress, and contact:** Once oscillation damps
+  to true rest (`|ay| < 0.075 g`, `|az| < 0.15 g`, `|gyro| < 5 dps` for `>= 160 ms`),
+  `Seating` executes bounded `100 ms` straight pulses (`-0.475 PWM`). Each pulse
+  advances physically by `~6.3 mm` (`tray_traction_scale = 0.72`, matching observed
+  bounded tray progress) with a brief `~200 ms` post-pulse pitch bounce; contact
+  stays at `0 V` for a centered straight chassis until physical `x <= 26 mm` yields
+  full `5.0 V` contact and the 5 s dwell.
+- **Design limits:** Upper-lip oscillation amplitudes, ring-down timing, and
+  `0.72x` tray traction are provisional deterministic approximations (not a full
+  rigid-body suspension model), and `1400..=1402` use mild guided-tray wheel
+  asymmetry (`R/L = 1.08`) matching observed straight apron pulses.
+
+### Seed table (`1400..=1402`)
+
+| Seed | Label | Role | Focus |
+| --- | --- | --- | --- |
+| `1400` | `seat_apron_oscillation_dock` | Positive | Long upper-lip pitch/roll oscillation -> true rest -> 2–3 physical traction pulses -> `docked=true` |
+| `1401` | `seat_neg_sustained_tilt` | Negative control | Same upper-lip handoff into `settling_apron`, then sustained `-0.18 g` tilt -> `apron_limit`, no false dock |
+| `1402` | `seat_neg_stalled_apron` | Negative control | Same handoff & true rest, then stalled treads during pulse 1 (`< 0.5 mm`) -> `apron_no_progress`, no false dock |
