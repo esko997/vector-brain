@@ -423,6 +423,19 @@ impl DetectedTag {
     }
 }
 
+/// Result of the native-resolution fallback, independent of the
+/// downscaled burst depth. For diagnostics only, never an extra vote.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrintRead {
+    #[default]
+    Skipped,
+    FirstMiss,
+    PairMiss,
+    Single,
+    Pair,
+}
+
 /// Up to four stationary, downsampled views. A marked search can
 /// additionally keep one undecoded native image for a second look.
 #[derive(Debug, Default)]
@@ -431,6 +444,7 @@ pub struct FrameStacker {
     last_stamp: Option<vector_proto::camera_stamp::CameraStamp>,
     print_frame: Option<resample::PrintFrame>,
     depth: usize,
+    print_read: PrintRead,
     w: usize,
     h: usize,
 }
@@ -438,11 +452,16 @@ pub struct FrameStacker {
 impl FrameStacker {
     /// Check the interval when the pixels were exposed. An offline
     /// stationary replay supplies this guarantee by construction.
-    pub fn check_native_pair(&mut self, history: &CaptureHistory, acquired_ms: u64) {
+    /// Returns true when a saved exposure was discarded.
+    pub fn check_native_pair(&mut self, history: &CaptureHistory, acquired_ms: u64) -> bool {
         if self.print_frame.as_ref().is_some_and(|prev| !history.permits(prev.acquired_ms(), acquired_ms)) {
             self.print_frame = None;
+            return true;
         }
+        false
     }
+
+    pub fn print_read(&self) -> PrintRead { self.print_read }
 
     pub fn push_and_stack(
         &mut self,
@@ -495,6 +514,7 @@ impl FrameStacker {
         self.last_stamp = None;
         self.print_frame = None;
         self.depth = 0;
+        self.print_read = PrintRead::Skipped;
     }
 
     /// Depth of the most recently analyzed image, even for a consumed burst.
@@ -659,21 +679,27 @@ fn retry_print(
 ) {
     // Even a skipped check breaks the pair. Never reuse the inputs of
     // a successful read as evidence for the next observation.
-    let previous = stack.as_mut().and_then(|s| s.print_frame.take());
+    let previous = stack.as_mut().and_then(|s| {
+        s.print_read = PrintRead::Skipped;
+        s.print_frame.take()
+    });
     if retry != DimRetry::FindPrint || !view.tags.is_empty() || (img.width(), img.height()) != (400, 300) {
         return;
     }
     let raw = img.to_luma8();
     let t = if let Some(t) = resample::small_print(&raw, pitch, false) {
+        if let Some(st) = stack { st.print_read = PrintRead::Single; }
         t
     } else {
         let Some(st) = stack else { return; };
         let Some(stamp) = st.last_stamp else { return; };
         let current = resample::PrintFrame::new(raw, pitch, stamp);
+        st.print_read = if previous.is_some() { PrintRead::PairMiss } else { PrintRead::FirstMiss };
         let Some(t) = previous.and_then(|prev| current.combine(prev)) else {
             st.print_frame = Some(current);
             return;
         };
+        st.print_read = PrintRead::Pair;
         t
     };
     view.charger_detected = true;
@@ -2081,6 +2107,11 @@ mod tests {
             }));
             retry_print(&mut view, &DynamicImage::ImageLuma8(raw), 0., retry, Some(&mut st));
             assert!(view.charger_pose_3d.is_none() && view.tray.is_none());
+            if i == 4 {
+                assert_eq!(st.print_read(), PrintRead::Pair);
+            } else if retry != DimRetry::FindPrint {
+                assert_eq!(st.print_read(), PrintRead::Skipped);
+            }
             view.tags.first().map(|t| (t.id, t.exposures))
         };
         let a = &[6, 8, 10];

@@ -387,6 +387,11 @@ pub struct HardwareDiagnostics {
     pub provisional_clearance_mm: f32,
     pub frames_delivered: u32,
     pub stacked_frames: u32,
+    pub native_pair_discards: u32,
+    pub native_pair_checks: u32,
+    pub native_pair_reads: u32,
+    pub native_single_reads: u32,
+    pub native_approach_reads: u32,
     pub max_stack_depth: usize,
     pub repeated_frame_ticks: u32,
     pub max_frame_gap_ms: u64,
@@ -1866,7 +1871,11 @@ pub fn run_trial(world: &World, cfg: &SimConfig, wheels: WheelModel) -> TrialRes
                 let quiet = !wheels_moving_this_tick && last_yaw_dps.abs() < 4.5;
                 let stationary = if camera.stack {
                     crate::stream::stamp(&mut jpeg, vis.frame_seq, vis.frame_ms);
-                    burst.stack.check_native_pair(&burst.capture, vis.frame_ms);
+                    if burst.stack.check_native_pair(&burst.capture, vis.frame_ms) {
+                        if let Some(d) = hw_diag.as_mut() {
+                            d.native_pair_discards += 1;
+                        }
+                    }
                     burst.still(enc_pos, flashlight, quiet && prev_enc_pos == Some(enc_pos),
                         now_ms.saturating_sub(vis.frame_ms))
                 } else {
@@ -1885,6 +1894,14 @@ pub fn run_trial(world: &World, cfg: &SimConfig, wheels: WheelModel) -> TrialRes
                 if let Some(d) = hw_diag.as_mut().filter(|_| camera.stack) {
                     let n = burst.stack.depth();
                     d.stacked_frames += u32::from(n > 1);
+                    let read = burst.stack.print_read();
+                    use vision::PrintRead::{Pair, PairMiss, Single};
+                    d.native_pair_checks += u32::from(matches!(read, PairMiss | Pair));
+                    d.native_pair_reads += u32::from(read == Pair);
+                    d.native_single_reads += u32::from(read == Single);
+                    d.native_approach_reads += u32::from(
+                        docking.stage == DockStage::Approaching && matches!(read, Single | Pair)
+                    );
                     d.max_stack_depth = d.max_stack_depth.max(n);
                 }
                 view
