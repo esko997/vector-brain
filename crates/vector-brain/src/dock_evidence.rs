@@ -1,5 +1,6 @@
 //! Evidence is updated by sensor samples. Controller ticks may reuse a sample,
 //! but cannot turn it into a second observation.
+mod edges;
 use crate::charger_pose::ChargerPose3D;
 use crate::state::VisionOverlay;
 use vector_proto::{SafetyTrip, TelemetryFrame};
@@ -188,7 +189,16 @@ pub(crate) enum Maneuver {
 /// A second view must be distinct, later, and geometrically consistent with
 /// the first. A small change of sign around zero lateral error is harmless.
 #[derive(Debug, Default, Clone)]
-pub struct StandoffViews(Option<(u64, u64, ChargerPose3D, Maneuver)>);
+pub struct StandoffViews(Option<Observation>);
+
+#[derive(Debug, Clone, Copy)]
+struct Observation {
+    id: u64,
+    time: u64,
+    pose: ChargerPose3D,
+    motion: Maneuver,
+    edge_yaw: Option<f32>,
+}
 
 impl StandoffViews {
     pub(crate) fn accept(
@@ -197,14 +207,33 @@ impl StandoffViews {
         p: ChargerPose3D,
         motion: Maneuver,
     ) -> Option<ChargerPose3D> {
+        self.accept_with_pitch(v, p, motion, None)
+    }
+
+    pub(crate) fn accept_with_pitch(
+        &mut self,
+        v: &VisionOverlay,
+        p: ChargerPose3D,
+        motion: Maneuver,
+        pitch: Option<f32>,
+    ) -> Option<ChargerPose3D> {
         let previous = self.0;
-        if previous.is_some_and(|(id, time, _, _)| v.frame_seq <= id || v.frame_ms <= time) {
+        if previous.is_some_and(|seen| v.frame_seq <= seen.id || v.frame_ms <= seen.time) {
             return None;
         }
-        self.0 = Some((v.frame_seq, v.frame_ms, p, motion));
-        let (_, time, q, old_motion) = previous?;
-        if motion != old_motion
-            || v.frame_ms - time > 850
+        let edge_yaw = pitch.filter(|_| motion == Maneuver::PairedTurn)
+            .and_then(|pitch| edges::estimate(v, p, pitch));
+        self.0 = Some(Observation {
+            id: v.frame_seq,
+            time: v.frame_ms,
+            pose: p,
+            motion,
+            edge_yaw,
+        });
+        let old = previous?;
+        let q = old.pose;
+        if motion != old.motion
+            || v.frame_ms - old.time > 850
             || (matches!(motion, Maneuver::StripeTurn | Maneuver::Recenter)
                 && (pivot_error(p) - pivot_error(q)).abs() > 9.0)
             || (p.tx_mm - q.tx_mm).abs() > 6.0
@@ -213,7 +242,7 @@ impl StandoffViews {
         {
             return None;
         }
-        Some(ChargerPose3D {
+        let pair = ChargerPose3D {
             tx_mm: 0.5 * (p.tx_mm + q.tx_mm),
             tz_mm: 0.5 * (p.tz_mm + q.tz_mm),
             lateral_mm: 0.5 * (p.lateral_mm + q.lateral_mm),
@@ -221,7 +250,8 @@ impl StandoffViews {
             normal_yaw_rad: 0.5 * (p.normal_yaw_rad + q.normal_yaw_rad),
             reproj_err_px: p.reproj_err_px.max(q.reproj_err_px),
             ..p
-        })
+        };
+        Some(edges::refine(pair, old.edge_yaw, edge_yaw).unwrap_or(pair))
     }
 }
 
