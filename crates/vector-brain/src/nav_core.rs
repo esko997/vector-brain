@@ -59,6 +59,8 @@ pub struct NavAction {
     pub face: Option<(Emotion, Option<String>, (f32, f32))>,
     pub dock_stage: Option<&'static str>,
     pub dock_started: bool,
+    /// A reverse rail snag can invalidate the pose even with turning encoders.
+    pub dock_snag: bool,
     pub docked_success_ms: Option<u64>,
     pub dock_failed_reason: Option<&'static str>,
     pub nav_failed_reason: Option<(&'static str, String, &'static str)>,
@@ -1460,6 +1462,7 @@ impl DockingController {
                     }
                 }
                 if rail_snag || timed_out || unresolved_roll {
+                    act.dock_snag = rail_snag || unresolved_roll;
                     act.stop_motors = true;
                     self.retries += 1;
                     if self.retries >= 5 {

@@ -162,6 +162,7 @@ pub struct KeyframeSummary {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MapSummary {
+    pub epoch: u32,
     pub width_cells: usize,
     pub height_cells: usize,
     pub cell_mm: f32,
@@ -186,6 +187,9 @@ pub struct SpatialMap {
     /// 0 for files written before versioning existed.
     #[serde(default)]
     pub format_version: u32,
+    /// Saved routes and travel history belong to exactly one charger origin.
+    #[serde(default = "legacy_epoch")]
+    pub epoch: u32,
     pub pose: Pose2D,
     pub charger_pose: Pose2D,
     /// Log-odds occupancy per cell (-100 = definitely free, 0 = unknown, +100 = definitely wall/obstacle)
@@ -230,10 +234,12 @@ pub struct SpatialMap {
     last_pos_reloc_ms: u64,
 }
 
+fn legacy_epoch()->u32 { 1 }
 impl Default for SpatialMap {
     fn default() -> Self {
         Self {
             format_version: MAP_FORMAT_VERSION,
+            epoch: ((unix_ms() % 2_000_000_000) as u32) + 2,
             pose: Pose2D::default(),
             charger_pose: Pose2D::default(),
             grid: vec![0i8; GRID_W * GRID_H],
@@ -399,6 +405,11 @@ impl SpatialMap {
     }
 
     /// Update pose from wheel encoders + gravity-projected IMU gyro yaw, and raycast ToF proximity.
+    pub(crate) fn reset_odometry_baseline(&mut self) {
+        self.last_enc = None;
+        self.last_ts_ms = None;
+    }
+
     pub fn update_from_telemetry(&mut self, t: &TelemetryFrame) {
         let l_enc = t.encoders[0].pos;
         let r_enc = -t.encoders[1].pos; // MOTOR_RIGHT is inverted in Anki HAL
@@ -1825,6 +1836,7 @@ impl SpatialMap {
             .collect();
 
         MapSummary {
+            epoch: self.epoch,
             width_cells: GRID_W,
             height_cells: GRID_H,
             cell_mm: CELL_MM,

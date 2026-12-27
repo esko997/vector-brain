@@ -77,6 +77,7 @@ input[type="range"] { flex: 1; accent-color: var(--accent); }
     <button onclick="calibrateCliffs('air')" title="Step 1: Hold Vector in mid-air and click">1. Calib Air</button>
     <button onclick="calibrateCliffs('dark_floor')" title="Step 2: Place Vector on darkest rug/floor and click">2. Calib Dark Floor</button>
     <button onclick="clearHazards()">Clear Hazards</button>
+    <a class="btn" href="/map">Map &amp; routes</a>
     <a class="btn" href="/api/apriltags.html" target="_blank">AprilTags (Opt)</a>
     <button id="quietBtn" onclick="toggleQuiet()">Quiet Hours</button>
     <button class="danger" onclick="estop()">E-STOP</button>
@@ -255,7 +256,7 @@ function calibrateCliffs(stage='dark_floor') { postJson('/api/calibrate-cliffs',
 function clearHazards() { postJson('/api/hazards/clear', {}).then(pollMap); }
 function clearKeepouts() { postJson('/api/keepouts/clear', {}).then(pollMap); }
 function relocateCharger() {
-  if (!confirm('Place Vector on the charger in its new spot first.\nReset the 2D floorplan, keyframes, and No-Go walls to this new (0,0) dock origin?')) return;
+  if (!confirm('Place Vector on the charger in its new spot first.\nStart a new map and travel history here? Saved routes and pins stay in the previous archive. This clears the current keyframes and No-Go walls.')) return;
   postJson('/api/map/reset', { scope: 'full' }).then(pollMap);
 }
 function toggleDrawKeepout() {

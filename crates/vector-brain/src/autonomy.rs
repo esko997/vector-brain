@@ -168,6 +168,7 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
             }
         }
         if last_telem_at.elapsed() > TELEMETRY_STALE {
+            state.stop_active_route("Stale telemetry").await;
             if !telem_stale {
                 telem_stale = true;
                 state.log("safety", "Telemetry stale (>1 s): holding still").await;
@@ -216,7 +217,8 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                         // NEVER run coarse keyframe relocalization during `VisualDocking`: stale
                         // alcove keyframes can teleport `map.pose` & yank `yaw_rad` mid-180° spin
                         // or mid-reverse! During docking, pure BMI160 gyro + 3D charger PnP wins.
-                        let in_visual_docking = *state.mode.read().await == AutonomyMode::VisualDocking;
+                        let in_visual_docking = matches!(*state.mode.read().await,
+                            AutonomyMode::VisualDocking | AutonomyMode::FollowingRoute);
                         let allow_record = vision_usable
                             && !in_visual_docking
                             && !telem.on_charger
@@ -274,6 +276,7 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                         AutonomyMode::CuriousRoam
                             | AutonomyMode::ReturningHome
                             | AutonomyMode::VisualDocking
+                            | AutonomyMode::FollowingRoute
                             | AutonomyMode::Navigating
                     );
                     let visual_slip = slip_detector.update(
@@ -448,6 +451,7 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                         AutonomyMode::CuriousRoam
                             | AutonomyMode::Scan360
                             | AutonomyMode::ReturningHome
+                            | AutonomyMode::FollowingRoute
                             | AutonomyMode::Navigating
                     );
                     if quiet || !active_nav || (is_scheduled_active && scheduled_silent) {
@@ -519,11 +523,14 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
             }));
         }
 
+        if mode == AutonomyMode::VisualDocking && !state.check_route_docking().await {
+            continue;
+        }
         // A low battery warning can still allow a controlled return. A
         // shutdown or thermal fault must interrupt any autonomous drive.
         if crate::power::motion_inhibited(&telem) {
             if matches!(mode, AutonomyMode::CuriousRoam | AutonomyMode::Scan360
-                | AutonomyMode::Navigating | AutonomyMode::ReturningHome | AutonomyMode::VisualDocking) {
+                | AutonomyMode::FollowingRoute | AutonomyMode::Navigating | AutonomyMode::ReturningHome | AutonomyMode::VisualDocking) {
                 state.nav_waypoints.write().await.clear();
                 homing.reset();
                 docking.reset();
@@ -757,6 +764,8 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                 scan360_last_yaw = None;
                 charger_rollout_start = None;
             }
+
+            AutonomyMode::FollowingRoute => state.tick_route().await,
 
             AutonomyMode::Charging => {
                 if !telem.on_charger {
@@ -1358,7 +1367,11 @@ async fn apply_nav_action(
     scheduled_run_deadline: &mut Option<Instant>,
     scheduled_silent: bool,
 ) {
+    if act.dock_snag {
+        state.journal.event("rail_contact", "Reverse interrupted by a possible ramp snag").await;
+    }
     if act.dock_started {
+        state.journal.event("dock_attempt", "Visual docking started").await;
         {
             let mut ds = state.dock_stats.write().await;
             ds.attempts += 1;
@@ -1375,6 +1388,12 @@ async fn apply_nav_action(
     }
 
     if let Some((left, right, lift, head, ttl_ms)) = act.motors {
+        // Do not re-arm a route that was stopped while the dock step ran.
+        let _guard=state.journal.mission.lock().await;
+        if !matches!(*state.mode.read().await,
+            AutonomyMode::VisualDocking | AutonomyMode::ReturningHome | AutonomyMode::Navigating) {
+            return;
+        }
         state
             .send_body_cmd(BodyCommand::SetMotors {
                 left,
@@ -1393,6 +1412,7 @@ async fn apply_nav_action(
     }
 
     if let Some(dur_ms) = act.docked_success_ms {
+        state.journal.event("dock_success", &format!("Powered after {dur_ms} ms")).await;
         let silent = scheduled_run_deadline.is_some() && scheduled_silent;
         if !silent {
             state.play_chirp(ChirpPreset::Happy).await;
@@ -1425,6 +1445,10 @@ async fn apply_nav_action(
         state.broadcast_schedule().await;
         state.save_map().await;
     } else if let Some(reason) = act.dock_failed_reason {
+        if reason == "pullout_blocked" {
+            state.journal.event("blocked", "Proximity stopped the forward pullout").await;
+        }
+        state.journal.event("dock_failed", reason).await;
         *home_fail_count = home_fail_count.saturating_add(1);
         *home_backoff_until = Instant::now() + home_backoff(*home_fail_count);
         if scheduled_run_deadline.take().is_some() {
@@ -1440,6 +1464,7 @@ async fn apply_nav_action(
         }
         state.broadcast_schedule().await;
     } else if let Some((kind, msg, cap)) = act.nav_failed_reason {
+        state.journal.event("navigation_failed", &msg).await;
         if is_home_flow {
             *home_fail_count = home_fail_count.saturating_add(1);
             *home_backoff_until = Instant::now() + home_backoff(*home_fail_count);
