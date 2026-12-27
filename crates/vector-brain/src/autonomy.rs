@@ -263,7 +263,6 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                         }
                     }
 
-                    latest_fp = Some(vres.fingerprint);
                     vision_frame_at = frame_at;
                     vision_stale_marked = false;
 
@@ -273,6 +272,7 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                         telem.on_charger || points_away || docking.using_outward_view(),
                     );
                     let confirmed_charger = observation.confirmed;
+                    latest_fp = Some(vres.fingerprint);
 
                     let active_drive_mode = matches!(
                         *state.mode.read().await,
