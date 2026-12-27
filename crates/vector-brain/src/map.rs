@@ -547,21 +547,11 @@ impl SpatialMap {
             return;
         }
 
-        // Update the existing 3x3 footprint only for located motion.
+        // A 55 mm cell approximates the tread width. The eight adjacent
+        // cells can include a leg beside a stationary robot. Never erase
+        // those observations just because another body packet arrived.
         if let Some((rx, ry)) = Self::world_to_cell(self.pose.x_mm, self.pose.y_mm) {
             self.adjust_cell(rx, ry, -10);
-            for dy in -1isize..=1 {
-                for dx in -1isize..=1 {
-                    if dx == 0 && dy == 0 {
-                        continue;
-                    }
-                    let nx = rx as isize + dx;
-                    let ny = ry as isize + dy;
-                    if nx >= 0 && ny >= 0 && (nx as usize) < GRID_W && (ny as usize) < GRID_H {
-                        self.adjust_cell(nx as usize, ny as usize, -4);
-                    }
-                }
-            }
         }
 
         // Record guaranteed-traversable topological breadcrumb every 150mm of driven floor travel
@@ -2275,6 +2265,41 @@ mod tests {
         assert_eq!(map.hazards[0].kind, "cliff");
         assert_eq!(map.prune_expired_hazards(now + CLIFF_HAZARD_TTL_MS + 1), 1);
         assert!(map.hazards.is_empty());
+    }
+
+    #[test]
+    fn stationary_updates_only_clear_the_occupied_cell() {
+        let mut m = SpatialMap::default();
+        let idx = |x, y| {
+            let (u, v) = SpatialMap::world_to_cell(x, y).unwrap();
+            v * GRID_W + u
+        };
+        m.pose.x_mm = 550.;
+        m.pose.y_mm = 275.;
+        for _ in 0..2 {
+            m.raycast_angle(0., 550., true, -5, 18, 100);
+        }
+        let leg = idx(1100., 275.);
+        assert!(m.grid[leg] > OCC_THRESH);
+        m.pose.x_mm = 1155.;
+        m.pose.y_mm = 220.;
+        let weak = idx(1100., 220.);
+        m.grid[weak] = 14;
+        let center = idx(1155., 220.);
+        let mut expected = m.grid.clone();
+        expected[center] = -100;
+        for tick in 1..=25 {
+            let t = TelemetryFrame {
+                timestamp_ms: tick * 50, cliffs: [510; 4], ..Default::default()
+            };
+            m.update_from_telemetry(&t);
+        }
+        assert_eq!(m.grid[leg], 36);
+        assert_eq!(m.grid[weak], 14);
+        assert!(m.grid == expected);
+        // A later measured ray may still contradict the old point.
+        m.raycast_angle(3. * std::f32::consts::FRAC_PI_4, 300., true, -5, 18, 100);
+        assert_eq!(m.grid[leg], 31);
     }
 
     #[test]
