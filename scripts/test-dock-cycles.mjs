@@ -648,7 +648,19 @@ async function verifyTrace(){
     assert.ok(decisions.length>0);
     for(const d of decisions)assert.equal(samples.get(d.packet)?.timestamp_ms,d.body_ms);
     if(hideTag)assert.ok(decisions.some(d=>d.failure==='dock_tag_not_found'));
-    if(marked && !hideTag)assert.ok(decisions.some(d=>d.fresh && d.marker?.paired));
+    if(hideTag)assert.ok(decisions.every(d=>!d.aim));
+    if(marked && !hideTag){
+      assert.ok(decisions.some(d=>d.fresh && d.marker?.paired));
+      const turns=decisions.filter(d=>d.stage==='spinning_180' && d.next==='backing_in');
+      assert.ok(turns.length>0);
+      for(const {aim} of turns){
+        assert.ok(aim && aim.forward_mm<0 && Math.abs(aim.turn_remaining_rad)<0.047);
+        assert.ok(['paired','stripe'].includes(aim.source));
+        assert.equal(typeof aim.rail_midpoint,'boolean');
+        const delta=Math.atan2(-aim.left_mm,-aim.forward_mm)-aim.turn_remaining_rad;
+        assert.ok(Math.abs(delta)<0.0001,'settled target must agree with actual turn');
+      }
+    }
   }
   log('Compared',motors.length,'wheel commands,',samples.size,'packets and',decisions.length,'decisions');
 }

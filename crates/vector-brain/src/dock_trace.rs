@@ -13,6 +13,15 @@ const CAPACITY: usize = 8192;
 const PAGE: usize = 128;
 const SETTLE: Duration = Duration::from_secs(45);
 
+#[derive(Clone, Copy, Serialize)]
+pub(crate) struct Aim {
+    pub source: &'static str,
+    pub rail_midpoint: bool,
+    pub forward_mm: f32,
+    pub left_mm: f32,
+    pub turn_remaining_rad: f32,
+}
+
 #[derive(Clone, Serialize)]
 struct Row {
     id: u64,
@@ -45,6 +54,7 @@ enum Event {
         marker: Option<DetectedTagUi>,
         plaque: Option<crate::charger_pose::ChargerPose3D>,
         stripe: Option<crate::tray_stripe::StripeEstimate>,
+        aim: Option<Aim>,
         stage: &'static str,
         next: &'static str,
         stop: bool,
@@ -166,6 +176,7 @@ impl Trace {
         fresh: bool,
         before: DockStage,
         action: &NavAction,
+        aim: Option<Aim>,
     ) {
         self.append(link, true, || Event::Decision {
             packet: t.seq,
@@ -179,6 +190,7 @@ impl Trace {
             marker: vis.detected_tags.iter().find(|tag| tag.id == 0).cloned(),
             plaque: vis.charger_pose_3d,
             stripe: vis.tray,
+            aim,
             stage: before.as_str(),
             next: action.dock_stage.unwrap_or(before.as_str()),
             stop: action.stop_motors,
@@ -328,7 +340,7 @@ mod tests {
             ..Default::default()
         };
         let action = crate::nav_core::failed_stop("dock_tag_not_found");
-        trace.decision(1, &t, &vis, false, DockStage::Searching, &action);
+        trace.decision(1, &t, &vis, false, DockStage::Searching, &action, None);
         let row = &serde_json::to_value(trace.page(0, 1)).unwrap()["rows"][0];
         assert_eq!(row["kind"], "decision");
         assert_eq!(row["packet"], 6);

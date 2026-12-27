@@ -164,7 +164,7 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
             continue;
         }
 
-        let telem = state.telemetry.read().await.clone();
+        let (packet_link, telem) = state.telemetry_with_link().await;
 
         // 0. Telemetry age: never act on a frozen snapshot of the world
         let telem_key = (telem.seq, telem.timestamp_ms);
@@ -1322,8 +1322,8 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                         &mut map,
                     );
                     state.dock_trace.decision(
-                        state.body_generation.load(std::sync::atomic::Ordering::SeqCst),
-                        &telem, &vis, vision_fresh, before, &action,
+                        packet_link, &telem, &vis, vision_fresh, before, &action,
+                        if telem.on_charger { None } else { docking.relative_aim(map.pose) },
                     );
                     // Opt-in at 10 Hz. Retain sensor provenance and the exact
                     // decision inputs without recording camera or microphone data.

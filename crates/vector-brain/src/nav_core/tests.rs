@@ -461,6 +461,48 @@ fn ramp_twist_stops_reverse_with_both_encoders_running() {
 }
 
 #[test]
+fn relative_target_tracks_the_chassis_through_a_turn_without_world_coordinates() {
+    use crate::map::Pose2D;
+    let p = ChargerPose3D {
+        forward_mm: 220.,
+        tz_mm: 220.,
+        tx_mm: 15.,
+        lateral_mm: -15.,
+        ..Default::default()
+    };
+    let pi = std::f32::consts::PI;
+    for (x, y) in [(0., 0.), (500., -915.)] {
+        let aim = TurnAim::from_plaque((x, y), pi, p, true).unwrap();
+        let mut c = DockingController {
+            stage: DockStage::Spinning180,
+            turn_aim: Some(aim),
+            spin_target_yaw: aim.outward_yaw(x, y).unwrap(),
+            paired_turn: true,
+            ..Default::default()
+        };
+        let mut pose = Pose2D { x_mm: x, y_mm: y, yaw_rad: pi };
+        let a = c.relative_aim(pose).unwrap();
+        assert_eq!(a.source, "paired");
+        assert!(a.rail_midpoint && (a.forward_mm - 189.).abs() < 0.001);
+        assert!((a.left_mm + 15.).abs() < 0.001);
+        c.stage = DockStage::BackingOntoDock;
+        pose.yaw_rad = c.spin_target_yaw;
+        let b = c.relative_aim(pose).unwrap();
+        assert!(b.forward_mm < -189. && b.left_mm.abs() < 0.001);
+        assert!(b.turn_remaining_rad.abs() < 0.0001);
+        pose.yaw_rad = 0.;
+        let d = c.relative_aim(pose).unwrap();
+        assert!((d.left_mm - 15.).abs() < 0.001);
+        assert!((d.turn_remaining_rad + 15_f32.atan2(189.)).abs() < 0.0001);
+        c.stage = DockStage::RetryPullout;
+        assert!(c.relative_aim(pose).is_none());
+        c.stage = DockStage::BackingOntoDock;
+        pose.yaw_rad = f32::INFINITY;
+        assert!(c.relative_aim(pose).is_none());
+    }
+}
+
+#[test]
 fn lens_offset_and_measured_pivot_motion_change_the_reverse_heading() {
     let p = ChargerPose3D {
         forward_mm: 220.,

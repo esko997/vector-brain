@@ -149,6 +149,7 @@ pub(crate) fn pivot_error(p: ChargerPose3D) -> f32 {
 /// local to one turn so earlier map translation errors cancel.
 #[derive(Debug, Clone, Copy)]
 pub struct TurnAim {
+    rail_midpoint: bool,
     origin: (f32, f32),
     target: (f32, f32),
 }
@@ -174,12 +175,22 @@ impl TurnAim {
         let right = p.tx_mm + run * p.normal_yaw_rad.sin();
         let (s, c) = yaw.sin_cos();
         Some(Self {
+            rail_midpoint: use_normal,
             origin,
             target: (
                 origin.0 + c * fwd + s * right,
                 origin.1 + s * fwd - c * right,
             ),
         })
+    }
+
+    /// Express the fixed target in the current chassis axes for the
+    /// recorder. No world coordinates or headings are exported.
+    pub(crate) fn relative(&self, pose: crate::map::Pose2D) -> (f32, f32, bool) {
+        let (s, c) = pose.yaw_rad.sin_cos();
+        let dx = self.target.0 - pose.x_mm;
+        let dy = self.target.1 - pose.y_mm;
+        (c * dx + s * dy, c * dy - s * dx, self.rail_midpoint)
     }
 
     pub fn outward_yaw(&self, x: f32, y: f32) -> Option<f32> {

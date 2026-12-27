@@ -733,7 +733,7 @@ async fn handle_body_event(state: &Arc<BrainState>, generation: u64, ev: BodyEve
             let unsafe_packet = t.safety_trip != vector_proto::SafetyTrip::None || t.button_pressed
                 || t.cliff_mask != 0 || t.cliff_gray_mask != 0 || crate::power::motion_inhibited(&t)
                 || crate::power::low_warning(&t);
-            *state.telemetry.write().await = t;
+            state.publish_telemetry(generation, t).await;
             if unsafe_packet {
                 state.stop_active_route("Safety sensor interrupted route").await;
             }
@@ -808,6 +808,24 @@ mod tests {
         assert_eq!(caps["features"]["battery_gauge"], true);
         assert_eq!(caps["features"]["battery_reading"], true);
         assert_eq!(caps["features"]["map_reset"], true);
+    }
+
+    #[tokio::test]
+    async fn telemetry_keeps_its_own_link_across_a_socket_replacement() {
+        let cfg = BrainConfig::load();
+        let ai = AiBridge::new(cfg.clone()).unwrap();
+        let (mic_tx, _mic_rx) = mpsc::channel(4);
+        let (touch_tx, _touch_rx) = mpsc::channel(4);
+        let state = BrainState::new(cfg, ai, mic_tx, touch_tx);
+        let mut t = vector_proto::TelemetryFrame { seq: 15, ..Default::default() };
+        state.publish_telemetry(7, t.clone()).await;
+        state.body_generation.store(8, Ordering::SeqCst);
+        let (link, used) = state.telemetry_with_link().await;
+        t.seq = 1;
+        state.publish_telemetry(8, t).await;
+        let (next, newer) = state.telemetry_with_link().await;
+        assert_eq!((link, used.seq), (7, 15));
+        assert_eq!((next, newer.seq), (8, 1));
     }
 
     #[tokio::test]

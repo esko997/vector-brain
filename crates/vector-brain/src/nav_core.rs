@@ -593,6 +593,31 @@ impl Default for DockingController {
 }
 
 impl DockingController {
+    pub(crate) fn relative_aim(&self, pose: crate::map::Pose2D) -> Option<crate::dock_trace::Aim> {
+        if !matches!(self.stage, DockStage::Spinning180 | DockStage::BackingOntoDock) {
+            return None;
+        }
+        let (forward_mm, left_mm, rail_midpoint) = self.turn_aim?.relative(pose);
+        let (s, c) = (self.spin_target_yaw - pose.yaw_rad).sin_cos();
+        let turn_remaining_rad = s.atan2(c);
+        if !forward_mm.is_finite() || !left_mm.is_finite() || !turn_remaining_rad.is_finite() {
+            return None;
+        }
+        Some(crate::dock_trace::Aim {
+            source: if self.confirmed_tray {
+                "stripe"
+            } else if self.paired_turn {
+                "paired"
+            } else {
+                "plaque"
+            },
+            rail_midpoint,
+            forward_mm,
+            left_mm,
+            turn_remaining_rad,
+        })
+    }
+
     /// A decoded ID 0 identifies this dock for the rest of this return,
     /// including retries facing away from the charger.
     pub fn requires_tag(&self) -> bool {

@@ -330,6 +330,9 @@ pub struct BrainState {
     pub ai: AiBridge,
     pub robot: RwLock<RobotInfo>,
     pub telemetry: RwLock<TelemetryFrame>,
+    // Read and written under the telemetry lock. The active socket may
+    // already be a newer generation than the packet used for a decision.
+    telemetry_link: AtomicU64,
     pub latest_jpeg: RwLock<(u64, Vec<u8>, Instant)>,
     pub mode: RwLock<AutonomyMode>,
     pub flashlight_policy: RwLock<FlashlightPolicy>,
@@ -365,6 +368,17 @@ pub struct BrainState {
 }
 
 impl BrainState {
+    pub(crate) async fn publish_telemetry(&self, link: u64, packet: TelemetryFrame) {
+        let mut current = self.telemetry.write().await;
+        self.telemetry_link.store(link, Ordering::Relaxed);
+        *current = packet;
+    }
+
+    pub(crate) async fn telemetry_with_link(&self) -> (u64, TelemetryFrame) {
+        let current = self.telemetry.read().await;
+        (self.telemetry_link.load(Ordering::Relaxed), current.clone())
+    }
+
     pub fn new(
         cfg: BrainConfig,
         ai: AiBridge,
@@ -382,6 +396,7 @@ impl BrainState {
             ai,
             robot: RwLock::new(RobotInfo::default()),
             telemetry: RwLock::new(TelemetryFrame::default()),
+            telemetry_link: AtomicU64::new(0),
             latest_jpeg: RwLock::new((0, Vec::new(), Instant::now())),
             mode: RwLock::new(AutonomyMode::Idle),
             flashlight_policy: RwLock::new(FlashlightPolicy::Auto),
