@@ -18,7 +18,7 @@ const two = options.includes('--two-cycles');
 const packetMs = options.includes('--body-rate') ? 50 : 25;
 const trace = options.includes('--trace');
 const checkTrace = options.includes('--check-trace');
-if(checkTrace && two)throw Error('--check-trace checks one return within the recent motion buffer');
+
 const stripe = !options.includes('--no-stripe');
 const powerCheck = options.includes('--power-check');
 const short = options.includes('--short-survey');
@@ -41,6 +41,8 @@ if(hideTag && (!marked || two || stopExit))throw Error('--hide-tag needs a singl
 if(cutoff && !(short && two))throw Error('--cutoff needs --short-survey --two-cycles');
 if((cancel || interrupt) && !cutoff)throw Error('A recharge interruption needs --cutoff');
 if(cancel && interrupt)throw Error('Choose one interruption');
+if(checkTrace && two && !(interrupt && packetMs===50))
+  throw Error('--check-trace needs a single return or --body-rate --interrupt-recharge');
 if(flicker && (!short || two || stopExit || hideTag))throw Error('--contact-flicker needs one short return');
 if(stopExit && (!short || two))throw Error('--stop-on-exit needs a single --short-survey');
 const blocks=options.filter(o=>o.startsWith('--block-save='));
@@ -485,7 +487,14 @@ async function test() {
       if(now-droppedAt>7000)throw Error('Missed contact interruption');
     }
     if(cancelled && now-launches[0]>1210000) {
-      assert.equal(mode,'charging');
+      // A missing sample can land on the autonomy tick (charging -> idle)
+      // or between ticks (still charging). Both must revoke the evidence.
+      assert.ok(mode==='charging' || (interrupt && mode==='idle'),mode);
+      assert.equal(status.telemetry.on_charger,true);
+      assert.equal(status.telemetry.battery_flags,5);
+      assert.equal(p,null);
+      assert.equal(d.last_result,'docked');
+      assert.equal(d.successes,1);
       assert.equal(schedule.enabled,true);
       assert.equal(schedule.short_survey,true);
       assert.equal(schedule.completed_runs,1);
@@ -589,7 +598,7 @@ async function test() {
     }
     if(Date.now()-started>(two?1410000:165000))throw Error('Cycle timeout');
     if(!departures && Date.now()-started>firstReadyMs+9000)throw Error('Did not launch: '+JSON.stringify(status.logs.slice(-4)));
-    await pause(mode==='charging' && now-onSince>40000?500:80);
+    await pause((mode==='charging'||cancelled) && now-onSince>40000?500:80);
   }
   assert.ok(!stopExit && !cancel && !interrupt && !flicker, 'Missed the planned cancellation');
   if(two) assert.ok(launches[1]-launches[0]>=1199000);
@@ -628,8 +637,8 @@ async function verifyTrace(){
   assert.deepEqual(motors,drives);
   const samples=new Map(rows.filter(r=>r.kind==='sample').map(r=>[r.data.seq,r.data]));
   assert.ok(samples.size>10);
-  if(flicker){
-    assert.equal(samples.get(droppedSeq-1).on_charger,true);
+  if(flicker || interrupt){
+    if(flicker)assert.equal(samples.get(droppedSeq-1).on_charger,true);
     assert.equal(samples.get(droppedSeq).on_charger,false);
     assert.equal(samples.get(droppedSeq+1).on_charger,true);
   }

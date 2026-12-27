@@ -136,7 +136,7 @@ impl Trace {
                 | AutonomyMode::Navigating
                 | AutonomyMode::FollowingRoute
                 | AutonomyMode::Scan360
-        );
+        ) || (mode == AutonomyMode::Charging && !data.on_charger);
         self.append(link, active, || Event::Sample {
             mode,
             data: data.clone(),
@@ -268,6 +268,24 @@ mod tests {
         assert_eq!(rows[1]["data"]["seq"], 345);
         assert_eq!(rows[2]["command"]["type"], "emergency_stop");
         assert_eq!(rows[3]["link"], 11);
+    }
+
+    #[test]
+    fn an_interruption_during_a_long_charge_reopens_the_trace() {
+        let trace = Trace::default();
+        let mut t = TelemetryFrame {
+            on_charger: true,
+            ..Default::default()
+        };
+        trace.sample(7, AutonomyMode::Charging, &t);
+        assert_eq!(trace.page(0, u64::MAX).newest, 0);
+        t.on_charger = false;
+        trace.sample(7, AutonomyMode::Charging, &t);
+        t.on_charger = true;
+        trace.sample(7, AutonomyMode::Idle, &t);
+        let data = serde_json::to_value(trace.page(0, u64::MAX)).unwrap();
+        assert_eq!(data["rows"][0]["data"]["on_charger"], false);
+        assert_eq!(data["rows"][1]["data"]["on_charger"], true);
     }
 
     #[test]
