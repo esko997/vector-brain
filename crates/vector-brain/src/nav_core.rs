@@ -1352,21 +1352,30 @@ impl DockingController {
                 // A second bump is possible as the chassis pitches onto
                 // the level pad. Do not resume on a single dark channel,
                 // an unconfirmed turn, or a wheel dragging against a rail.
+                // A stopped body can rock from the ramp onto the tray for
+                // another 100–200 ms. Keep the brakes on during this motion.
+                // A drop at the front is only expected near the upper lip,
+                // after both rear sensors already confirmed the ramp.
+                let continuing_ramp = self.roll_brake.is_some_and(|b| b.ramp);
+                let near_apron = continuing_ramp
+                    && (24.0..=62.0).contains(&(self.last_seen_dist - rev_traveled_mm));
+                let min_front = if near_apron { 100 } else { 300 };
                 let ramp = self.confirmed_tray && !self.rechecked_ramp && self.turn_aim.is_some()
                     && (55.0..=225.0).contains(&rev_traveled_mm)
                     && (24.0..=120.0).contains(&(self.last_seen_dist - rev_traveled_mm))
                     && rev_yaw_deflect.abs() < 0.08
                     && telem.cliff_mask == 0 && telem.cliff_gray_mask == 0
-                    && telem.cliffs[..2].iter().all(|&v| v > 300)
+                    && telem.cliffs[..2].iter().all(|&v| v > min_front)
                     && telem.cliffs[2..].iter().all(|&v| (80..=300).contains(&v))
                     && self.rev_start_enc.is_some_and(|origin| {
                         let dl = origin[0].abs_diff(cur_enc[0]);
                         let dr = origin[1].abs_diff(cur_enc[1]);
                         dl.abs_diff(dr) as f32 * 0.1269 < 14.0
                     });
+                let rocking = ramp && self.roll_brake.is_some_and(|b| now_ms.saturating_sub(b.start_ms) < 200);
                 let can_settle = !timed_out && self.partial_since.is_none()
-                    && (ramp || (clear_floor && !self.roll_brake.is_some_and(|b| b.ramp)))
-                    && roll < 0.32 && rev_yaw_deflect.abs() < 0.14
+                    && (ramp || (clear_floor && !continuing_ramp))
+                    && (roll < 0.32 || (rocking && roll < 0.55)) && rev_yaw_deflect.abs() < 0.14
                     && !left_stalled && !right_stalled && !vis.visual_slip
                     && telem.safety_trip == SafetyTrip::None;
                 let mut unresolved_roll = false;
@@ -1468,8 +1477,9 @@ impl DockingController {
                         act.log = Some((
                             "dock",
                             format!(
-                                "Dock attempt {}/4 {} -> pulling forward to re-align",
-                                self.retries, snag_reason
+                                "Dock attempt {}/4 {} at {:.0}mm (roll={:+.2}g yaw={:+.1}deg IR={:?}) -> checking pullout",
+                                self.retries, snag_reason, rev_traveled_mm, telem.imu.accel_g[1],
+                                rev_yaw_deflect.to_degrees(), telem.cliffs
                             ),
                         ));
                         self.stage = DockStage::RetryPullout;

@@ -1011,3 +1011,37 @@ fn plaque_alone_cannot_authorize_a_reverse_restart_on_dark_ground() {
     assert!(a.stop_motors && a.motors.is_none());
     assert_eq!(c.stage, DockStage::RetryPullout);
 }
+
+#[test]
+fn braked_upper_lip_rocks_onto_apron_before_the_stationary_check() {
+    for distance in [219., 250.] {
+        let (mut c, mut t) = known_ramp(distance, 171., [231, 148]);
+        let v = VisionOverlay::default();
+        t.cliffs = [368, 431, 231, 148];
+        assert!(step(&mut c, 800, &t, &v).stop_motors);
+        t.cliffs = [130, 228, 235, 140];
+        t.imu.accel_g[1] = -0.47;
+        t.imu.gyro_dps[1] = 24.;
+        t.seq += 1;
+        t.timestamp_ms = 900;
+        let a = step(&mut c, 900, &t, &v);
+        assert!(a.stop_motors && a.motors.is_none());
+        if distance > 220. {
+            assert_eq!(c.stage, DockStage::RetryPullout);
+            continue;
+        }
+        assert_eq!(a.dock_stage, Some("checking_roll"));
+        t.imu.accel_g[1] = 0.04;
+        t.imu.gyro_dps[1] = 1.;
+        for ms in [1000, 1100] {
+            t.seq += 1;
+            t.timestamp_ms = ms;
+            let a = step(&mut c, ms, &t, &v);
+            if ms == 1000 {
+                assert!(a.stop_motors && a.motors.is_none());
+            } else {
+                assert!(a.motors.is_some_and(|(l, r, ..)| l < 0. && r < 0.));
+            }
+        }
+    }
+}
