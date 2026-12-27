@@ -34,8 +34,8 @@ android {
         applicationId = "io.github.esko997.vectorbrain"
         minSdk = 29
         targetSdk = 35
-        versionCode = 5
-        versionName = "0.4.1"
+        versionCode = 6
+        versionName = "0.4.2"
         buildConfigField("String", "DEFAULT_SERVER_URL", "\"$defaultServerUrl\"")
         ndk {
             abiFilters += "arm64-v8a"

@@ -5,12 +5,20 @@ import io.github.esko997.vectorbrain.protocol.JournalCell
 import io.github.esko997.vectorbrain.protocol.JournalResponse
 import io.github.esko997.vectorbrain.protocol.JournalStats
 import io.github.esko997.vectorbrain.protocol.MapSummary
+import io.github.esko997.vectorbrain.protocol.Pose2D
 import io.github.esko997.vectorbrain.protocol.SavedRoute
 import io.github.esko997.vectorbrain.protocol.StatusResponse
 import io.github.esko997.vectorbrain.protocol.WalkthroughLandmark
 import io.github.esko997.vectorbrain.protocol.WorldPoint
 import java.util.Locale
+import kotlin.math.hypot
 import kotlin.math.sqrt
+
+data class PendingGotoTarget(
+    val xMm: Float,
+    val yMm: Float,
+    val mapEpoch: Int? = null,
+)
 
 data class RouteDraftState(
     val editingRouteId: Int? = null,
@@ -382,9 +390,73 @@ object MapRoutesLogic {
     fun maxStuckCount(cells: List<JournalCell>): Int =
         cells.maxOfOrNull { it.stuck } ?: 0
 
+    fun isQuietHoursActive(status: StatusResponse, journal: JournalResponse? = null): Boolean =
+        journal?.live?.quiet == true || status.quietNow
+
+    /**
+     * Returns true when a staged legacy Go To target has finite coordinates and matches the
+     * currently displayed map epoch (when both report an epoch).
+     */
+    fun isPendingGotoValidForMap(pending: PendingGotoTarget?, map: MapSummary?): Boolean {
+        if (pending == null) return false
+        if (!pending.xMm.isFinite() || !pending.yMm.isFinite()) return false
+        val pendingEpoch = pending.mapEpoch
+        val currentEpoch = map?.epoch
+        if (pendingEpoch != null && currentEpoch != null && pendingEpoch != currentEpoch) {
+            return false
+        }
+        return true
+    }
+
+    /**
+     * Returns a human-readable blocker if legacy map Go To should not move Vector right now,
+     * or null when link, quiet hours, safety, and battery checks are clear.
+     */
+    fun computeLegacyGotoBlockedReason(
+        serverReachable: Boolean,
+        status: StatusResponse,
+    ): String? {
+        if (!serverReachable) return "Server unreachable"
+        if (!status.robot.connected) return "Vector offline"
+        if (status.quietNow) return "Blocked: quiet hours are active"
+        val trip = status.telemetry.safetyTrip.trim().lowercase(Locale.US)
+        if (trip.isNotEmpty() && trip != "none") {
+            return "Blocked: safety trip ($trip)"
+        }
+        val warn = status.battery?.warning?.trim()?.lowercase(Locale.US)?.takeIf { it.isNotEmpty() }
+        if (warn != null) {
+            return "Blocked: battery warning ($warn)"
+        }
+        return null
+    }
+
+    fun canConfirmLegacyGoto(
+        pending: PendingGotoTarget?,
+        map: MapSummary?,
+        serverReachable: Boolean,
+        status: StatusResponse,
+    ): Boolean = isPendingGotoValidForMap(pending, map) &&
+        computeLegacyGotoBlockedReason(serverReachable, status) == null
+
+    fun confirmGotoSummaryLines(
+        target: PendingGotoTarget,
+        currentPose: Pose2D? = null,
+    ): List<String> {
+        val lines = mutableListOf<String>()
+        val tx = String.format(Locale.US, "%.2f", target.xMm / 1000f)
+        val ty = String.format(Locale.US, "%.2f", target.yMm / 1000f)
+        lines.add("Send Vector to ($tx, $ty) m?")
+        if (currentPose != null && currentPose.xMm.isFinite() && currentPose.yMm.isFinite()) {
+            val distMm = hypot(target.xMm - currentPose.xMm, target.yMm - currentPose.yMm)
+            lines.add("Straight-line distance: ${formatDistance(distMm)}")
+        }
+        lines.add("Vector will drive toward this map point. Please watch Vector and keep the area clear.")
+        return lines
+    }
+
     /**
      * Returns a human-readable blocker if Vector should not start a saved route right now,
-     * or null if link, refresh, storage, epoch, and safety checks look clear. (Server still rechecks plan & safety on start.)
+     * or null if link, refresh, storage, epoch, quiet-hours, and safety checks look clear. (Server still rechecks plan & safety on start.)
      * Note: saves and STOP remain available regardless of start blockers.
      */
     fun computeBlockedReason(
@@ -405,7 +477,14 @@ object MapRoutesLogic {
         }
         val liveBlocked = journal?.live?.blocked?.trim()?.takeIf { it.isNotEmpty() }
         if (liveBlocked != null) {
-            return "Blocked: $liveBlocked"
+            return if (liveBlocked.lowercase(Locale.US).contains("quiet")) {
+                "Blocked: quiet hours are active"
+            } else {
+                "Blocked: $liveBlocked"
+            }
+        }
+        if (isQuietHoursActive(status, journal)) {
+            return "Blocked: quiet hours are active"
         }
         if (journal?.live != null && !journal.live.connected) {
             return "Blocked: robot not connected to journal"

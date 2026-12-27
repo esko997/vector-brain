@@ -102,6 +102,8 @@ fun MapRoutesPage(
     val effectiveActive = journal?.active ?: state.lastKnownActiveRoute
     val storageError = journal?.storageError?.trim()?.takeIf { it.isNotEmpty() }
     val liveBlocked = journal?.live?.blocked?.trim()?.takeIf { it.isNotEmpty() }
+    val quietHoursActive = MapRoutesLogic.isQuietHoursActive(state.status, journal) ||
+        (liveBlocked != null && liveBlocked.lowercase(Locale.US).contains("quiet"))
 
     Column(
         modifier = modifier,
@@ -125,8 +127,17 @@ fun MapRoutesPage(
             )
         }
 
-        // Server live.blocked banner (blocks Start; saves & STOP stay available)
-        if (liveBlocked != null) {
+        // Quiet-hours blocker banner (clear, explicit explanation; saves & STOP stay available)
+        if (quietHoursActive) {
+            NoticeBanner(
+                title = "Quiet hours are active",
+                detail = "Route start is blocked during quiet hours; turn off Quiet or wait until quiet hours end. Saving and STOP remain available.",
+                tone = PillTone.Warn,
+            )
+        }
+
+        // Server live.blocked banner (when not already shown by the quiet-hours banner)
+        if (liveBlocked != null && !liveBlocked.lowercase(Locale.US).contains("quiet")) {
             NoticeBanner(
                 title = "Robot start blocked: $liveBlocked",
                 detail = "Route start is blocked until cleared; saving and STOP remain available.",
@@ -146,7 +157,7 @@ fun MapRoutesPage(
         }
 
         // Link / battery / safety blocked warning banner (when not already shown above)
-        if (blockedReason != null && storageError == null && liveBlocked == null && !epochMismatch) {
+        if (blockedReason != null && storageError == null && !quietHoursActive && liveBlocked == null && !epochMismatch) {
             NoticeBanner(
                 title = blockedReason,
                 detail = "Route start is disabled until clear; saving and STOP remain available.",
@@ -1684,10 +1695,10 @@ private fun ActivityDiagnosticsCard(
                     DiagTile("Anchored", if (live.anchored) "Yes" else "No", Modifier.weight(1f), warn = !live.anchored)
                     DiagTile("Live Age", ageText, Modifier.weight(1f))
                     DiagTile(
-                        "Live Mode",
-                        live.mode.ifBlank { "--" } + if (live.quiet) " (Q)" else "",
+                        "Quiet Hours",
+                        if (live.quiet || state.status.quietNow) "Active" else "Off",
                         Modifier.weight(1f),
-                        warn = !live.blocked.isNullOrBlank(),
+                        warn = live.quiet || state.status.quietNow,
                     )
                 }
             }

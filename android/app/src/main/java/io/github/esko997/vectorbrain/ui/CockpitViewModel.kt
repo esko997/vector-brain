@@ -9,6 +9,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import io.github.esko997.vectorbrain.data.DriveMath
 import io.github.esko997.vectorbrain.data.MapRoutesLogic
+import io.github.esko997.vectorbrain.data.PendingGotoTarget
 import io.github.esko997.vectorbrain.data.RouteDraftState
 import io.github.esko997.vectorbrain.data.ServerPrefs
 import io.github.esko997.vectorbrain.data.VectorApiClient
@@ -46,6 +47,7 @@ data class CockpitUiState(
     val map: MapSummary? = null,
     val mapBitmap: ImageBitmap? = null,
     val lastGotoTargetMm: Pair<Float, Float>? = null,
+    val pendingGotoTarget: PendingGotoTarget? = null,
     val askingInFlight: Boolean = false,
     val lastReply: String? = null,
     val statusToast: String? = null,
@@ -150,6 +152,8 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
                 cameraFrame = null,
                 map = null,
                 mapBitmap = null,
+                lastGotoTargetMm = null,
+                pendingGotoTarget = null,
                 journal = null,
                 journalUnsupported = false,
                 journalRefreshFailed = false,
@@ -351,7 +355,14 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
         api.fetchMap(url).onSuccess { summary ->
             if (_ui.value.serverUrl != url) return@onSuccess
             val bmp = withContext(Dispatchers.Default) { buildOccupancyBitmap(summary) }
-            _ui.update { it.copy(map = summary, mapBitmap = bmp) }
+            _ui.update { cur ->
+                val validPending = if (MapRoutesLogic.isPendingGotoValidForMap(cur.pendingGotoTarget, summary)) {
+                    cur.pendingGotoTarget
+                } else {
+                    null
+                }
+                cur.copy(map = summary, mapBitmap = bmp, pendingGotoTarget = validPending)
+            }
             if (mapRoutesVisible &&
                 _ui.value.capabilities.features.mapRoutes &&
                 MapRoutesLogic.isMapJournalEpochMismatch(summary, _ui.value.journal)
@@ -448,6 +459,7 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
     // --- High-level Controls ---
 
     fun emergencyStop() {
+        _ui.update { it.copy(pendingGotoTarget = null) }
         stopDriveImmediate(emergency = true)
         showToast("E-STOP sent")
     }
@@ -611,6 +623,7 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
                     _ui.update {
                         it.copy(
                             lastGotoTargetMm = null,
+                            pendingGotoTarget = null,
                             routeDraft = RouteDraftState(returnHome = it.routeDraft.returnHome),
                             pinningLandmarkId = null,
                             pendingConfirmStartRoute = null,
@@ -632,12 +645,54 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun gotoWorldPoint(xMm: Float, yMm: Float) {
-        val url = _ui.value.serverUrl.ifBlank { return }
-        _ui.update { it.copy(lastGotoTargetMm = xMm to yMm) }
+    /**
+     * Stages a legacy map tap for explicit operator confirmation; never moves Vector on tap alone.
+     */
+    fun requestConfirmGoto(xMm: Float, yMm: Float) {
+        if (!xMm.isFinite() || !yMm.isFinite()) return
+        val epoch = _ui.value.map?.epoch
+        _ui.update { it.copy(pendingGotoTarget = PendingGotoTarget(xMm = xMm, yMm = yMm, mapEpoch = epoch)) }
+    }
+
+    fun dismissConfirmGoto() {
+        _ui.update { it.copy(pendingGotoTarget = null) }
+    }
+
+    /**
+     * Sends `/api/goto` ONLY after explicit user confirmation and safety/epoch recheck.
+     */
+    fun confirmPendingGoto() {
+        val cur = _ui.value
+        val pending = cur.pendingGotoTarget ?: return
+        val url = cur.serverUrl.ifBlank {
+            _ui.update { it.copy(pendingGotoTarget = null) }
+            return
+        }
+        if (!MapRoutesLogic.isPendingGotoValidForMap(pending, cur.map)) {
+            _ui.update { it.copy(pendingGotoTarget = null) }
+            showToast("Map changed — tap again to confirm Go To")
+            return
+        }
+        val blocker = MapRoutesLogic.computeLegacyGotoBlockedReason(cur.serverReachable, cur.status)
+        if (blocker != null) {
+            showToast(blocker)
+            return
+        }
+        _ui.update {
+            it.copy(
+                pendingGotoTarget = null,
+                lastGotoTargetMm = pending.xMm to pending.yMm,
+            )
+        }
         viewModelScope.launch {
-            api.gotoPoint(url, xMm, yMm).onSuccess {
-                showToast("Navigating to (${"%.2f".format(xMm / 1000f)}, ${"%.2f".format(yMm / 1000f)}) m")
+            api.gotoPoint(url, pending.xMm, pending.yMm).onSuccess {
+                if (_ui.value.serverUrl != url) return@onSuccess
+                showToast(
+                    "Navigating to (${"%.2f".format(java.util.Locale.US, pending.xMm / 1000f)}, ${"%.2f".format(java.util.Locale.US, pending.yMm / 1000f)}) m",
+                )
+            }.onFailure { err ->
+                if (_ui.value.serverUrl != url) return@onFailure
+                showToast(err.message ?: "Go To request failed")
             }
         }
     }
