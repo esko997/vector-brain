@@ -8,6 +8,7 @@ mod pivot;
 mod render;
 mod sim;
 mod stream;
+mod table_return;
 mod train_cnn;
 mod world;
 
@@ -1850,6 +1851,8 @@ fn main() {
             }
         }
         scenarios
+    } else if args.iter().any(|s| s == "--table-return") {
+        table_return::suite()
     } else if args.iter().any(|s| s == "--stream-approach") {
         stream::suite()
     } else if args.iter().any(|s| s == "--offset-approach") {
@@ -1986,6 +1989,8 @@ fn main() {
     for name in [
         "angled_near_dock",
         "living_room_drift",
+        "table_unmapped",
+        "table_aisle",
         "pitch_dark_night",
         "two_room_doorway",
         "carried_no_crumbs",

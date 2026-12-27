@@ -438,6 +438,9 @@ pub struct TrialResult {
     #[allow(dead_code)]
     pub cliff_trips: u32,
     pub stall_trips: u32,
+    /// 100 ms simulation ticks in collision before visual handoff.
+    pub homing_collision_ticks: u32,
+    pub homing_ticks: u32,
     pub final_stage: String,
     pub final_x_mm: f32,
     pub final_y_mm: f32,
@@ -1289,6 +1292,8 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
     // Active motor command (left, right, lift, head, deadline_ms)
     let mut cmd = (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0u64);
     let mut cliff_trips = 0u32;
+    let mut homing_collision_ticks = 0;
+    let mut homing_ticks = 0;
     let mut stall_trips = 0u32;
     let mut max_retries = 0u8;
     let mut final_stage = "homing".to_string();
@@ -1624,6 +1629,10 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
 
         if cliff_this_tick {
             cliff_trips += 1;
+        }
+        if mode == AutonomyMode::ReturningHome {
+            homing_ticks += 1;
+            homing_collision_ticks += u32::from(collided_this_tick);
         }
         if collided_this_tick {
             stall_trips += 1;
@@ -2502,6 +2511,8 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
                     retries: max_retries,
                     cliff_trips,
                     stall_trips,
+                    homing_collision_ticks,
+                    homing_ticks,
                     final_stage: "docked".to_string(),
                     final_x_mm: true_x,
                     final_y_mm: true_y,
@@ -2685,6 +2696,8 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
                 retries: max_retries,
                 cliff_trips,
                 stall_trips,
+                homing_collision_ticks,
+                homing_ticks,
                 final_stage: "docked".to_string(),
                 final_x_mm: true_x,
                 final_y_mm: true_y,
@@ -2719,6 +2732,8 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
         retries: max_retries,
         cliff_trips,
         stall_trips,
+        homing_collision_ticks,
+        homing_ticks,
         final_stage,
         final_x_mm: true_x,
         final_y_mm: true_y,
