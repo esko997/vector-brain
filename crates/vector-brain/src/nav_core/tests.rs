@@ -1659,6 +1659,42 @@ fn an_axis_rejection_before_staging_cannot_expire_a_new_paired_check() {
 }
 
 #[test]
+fn exposure_retry_requires_a_close_stopped_marked_approach_and_expires() {
+    let t = TelemetryFrame::default();
+    for (marked, range, paired, retry) in [
+        (false, 200., false, false), (true, 400., false, false),
+        (true, 200., true, false), (true, 200., false, true),
+    ] {
+        let mut c = DockingController {
+            active: true, stage: DockStage::Approaching, ..Default::default()
+        };
+        let mut map = SpatialMap::default();
+        map.pose.yaw_rad = std::f32::consts::PI;
+        if marked { c.require_printed_id(); }
+        let mut v = image(1, 1000, 0.);
+        v.charger_source = "apriltag".into();
+        v.charger_dist_mm = range;
+        v.charger_pose_3d.as_mut().unwrap().tz_mm = range;
+        v.detected_tags.push(crate::state::DetectedTagUi {
+            id: 0, bit_errors: 0, paired, exposures: 1, contrast_recovered: false,
+            cx_norm: 0., cy_norm: -0.2, dist_mm: range, quad: None,
+        });
+        let a = c.step(1000, &t, &v, true, 0.2, None, &mut map);
+        if retry { assert!(a.stop_motors && a.motors.is_none()); }
+        assert!(!c.check_dim_plate(1299));
+        assert_eq!(c.check_dim_plate(1300), retry);
+        assert!(!c.check_dim_plate(2201));
+        c.stage = DockStage::Searching;
+        assert!(!c.check_dim_plate(1400));
+        c.stage = DockStage::Approaching;
+        c.observe_after_ms = 1150;
+        assert!(!c.check_dim_plate(1400));
+        c.reset();
+        assert!(!c.check_dim_plate(1450));
+    }
+}
+
+#[test]
 fn a_marked_survey_rejects_lookalikes_before_the_first_tag_and_after_loss() {
     let mut m = SpatialMap::default();
     m.pose.yaw_rad = std::f32::consts::PI;

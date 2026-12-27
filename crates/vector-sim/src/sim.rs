@@ -1797,7 +1797,11 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
                     std::fs::write(path.join(&name), &jpeg).expect("write synthetic JPEG");
                     println!("JPEG {name} pitch={frame_pitch} delivered={now_ms} luma={luma:.2}");
                 }
-                vision::analyze_jpeg(&jpeg, frame_pitch, &map.charger_keyframes)
+                vision::analyze_docking_jpeg(
+                    &jpeg, frame_pitch, &map.charger_keyframes, None,
+                    !wheels_moving_this_tick && last_yaw_dps.abs() < 4.5,
+                    docking.check_dim_plate(now_ms),
+                )
                     .expect("synthetic JPEG should decode")
             } else {
                 vision::analyze_rgb_gray(

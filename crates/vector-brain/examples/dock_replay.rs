@@ -1,7 +1,8 @@
 //! Replay one camera view, with or without the optional model.
-//! Usage: dock_replay MODEL_OR_DASH [--stationary] [--pitch RADIANS] JPEG...
+//! Usage: dock_replay MODEL_OR_DASH [--stationary] [--dim-plate] [--pitch RADIANS] JPEG...
 //! Use --stationary only on one fixed, ordered burst. Restart after movement
 //! or a change of illumination. By default every image is decoded separately.
+//! --dim-plate models a stopped check after a close unpaired ID.
 //! No saved templates, motion or confirmation filter is simulated.
 use anyhow::{ensure, Context, Result};
 use serde_json::json;
@@ -21,6 +22,7 @@ fn main() -> Result<()> {
         );
     }
     let mut stack = None;
+    let mut dim_plate = false;
     let mut pitch = 0.2f32;
     let mut args = args.peekable();
     loop {
@@ -28,6 +30,10 @@ fn main() -> Result<()> {
             Some("--stationary") => {
                 args.next();
                 stack = Some(vision::FrameStacker::default());
+            }
+            Some("--dim-plate") => {
+                args.next();
+                dim_plate = true;
             }
             Some("--pitch") => {
                 args.next();
@@ -52,7 +58,7 @@ fn main() -> Result<()> {
         }
         last = identity;
         let start = Instant::now();
-        let v = vision::analyze_jpeg_stacked(&bytes, pitch, &[], stack.as_mut(), true)
+        let v = vision::analyze_docking_jpeg(&bytes, pitch, &[], stack.as_mut(), true, dim_plate)
             .with_context(|| format!("decoding {path:?}"))?;
         let us = start.elapsed().as_micros() as u64;
         println!(

@@ -427,6 +427,7 @@ pub struct DockingController {
     began_on_power: bool,
     partial_since: Option<u64>,
     rejected_since: Option<u64>,
+    waiting_for_plate: Option<u64>,
     align_goal_xy: (f32, f32),
     align_charger_xy: (f32, f32),
     align_turning_to_charger: bool,
@@ -488,6 +489,7 @@ impl Default for DockingController {
             began_on_power: false,
             partial_since: None,
             rejected_since: None,
+            waiting_for_plate: None,
             align_goal_xy: (0.0, 0.0),
             align_charger_xy: (0.0, 0.0),
             align_turning_to_charger: false,
@@ -516,6 +518,17 @@ impl DockingController {
     /// A camera frame must still supply the marker and the physical plaque.
     pub fn require_printed_id(&mut self) {
         self.printed_id_required = true;
+    }
+
+    /// Allow a different exposure analysis only during a stopped,
+    /// close-range check of an already identified, marked charger.
+    /// Leave time for unmodified frames to arrive after braking.
+    pub fn check_dim_plate(&self, now_ms: u64) -> bool {
+        self.printed_id_required && self.tagged && self.stage == DockStage::Approaching
+            && self.waiting_for_plate.is_some_and(|t| {
+                t >= self.observe_after_ms && t >= self.stage_since_ms
+                    && (300..=1200).contains(&now_ms.saturating_sub(t))
+            })
     }
 
     /// Signed yaw error from the commanded outward heading while reversing.
@@ -943,6 +956,9 @@ impl DockingController {
                     act.stop_motors = true;
                     act.dock_stage = Some("checking_axis");
                     let start = *self.rejected_since.get_or_insert(now_ms);
+                    if !paired && self.printed_id_required {
+                        self.waiting_for_plate = Some(start);
+                    }
                     if now_ms.saturating_sub(start) > 1200 {
                         self.reset();
                         return failed_stop(if vis.charger_pose_3d.is_some() && !paired {

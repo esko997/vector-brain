@@ -586,11 +586,24 @@ pub fn analyze_jpeg_stacked(
     stacker: Option<&mut FrameStacker>,
     stationary: bool,
 ) -> Option<VisionResult> {
+    analyze_docking_jpeg(jpeg, head_pitch_rad, charger_templates, stacker, stationary, false)
+}
+
+/// The printed border can serve as a local white reference during a
+/// bounded, stationary check. A processed view counts as one exposure.
+pub fn analyze_docking_jpeg(
+    jpeg: &[u8],
+    head_pitch_rad: f32,
+    charger_templates: &[VisualFingerprint],
+    stacker: Option<&mut FrameStacker>,
+    stationary: bool,
+    dim_plate: bool,
+) -> Option<VisionResult> {
     let img = image::load_from_memory(jpeg).ok()?;
     let (rgb, gray) = downscale_rgb_gray(&img, 320, 240);
     let Some(st) = stacker else {
         let mut view = analyze_rgb_gray(&rgb, &gray, 320, 240, head_pitch_rad, charger_templates);
-        retry_house(&mut view, &img, &gray, head_pitch_rad);
+        retry_house(&mut view, &img, &gray, head_pitch_rad, dim_plate && stationary);
         return Some(view);
     };
     if !st.begin_exposure(vector_proto::camera_stamp::CameraStamp::from_jpeg(jpeg)) {
@@ -600,7 +613,7 @@ pub fn analyze_jpeg_stacked(
     st.depth = n;
     let mut view = analyze_rgb_gray(&rgb, &gray, 320, 240, head_pitch_rad, charger_templates);
     if n == 1 {
-        retry_house(&mut view, &img, &gray, head_pitch_rad);
+        retry_house(&mut view, &img, &gray, head_pitch_rad, dim_plate && stationary);
     }
     for tag in &mut view.tags {
         tag.exposures = n as u8;
@@ -616,9 +629,9 @@ pub fn analyze_jpeg_stacked(
 /// The 400 x 300 camera stream has 36% of its pixels discarded by
 /// the fast nearest-neighbor path. Recover the four physical ridges
 /// directly from the full exposure on a clean tag-only miss.
-fn retry_house(view: &mut VisionResult, img: &DynamicImage, gray: &[u8], pitch: f32) {
-    retry_native(view, img, gray, pitch);
-    if view.tags.len() > 1 {
+fn retry_house(view: &mut VisionResult, img: &DynamicImage, gray: &[u8], pitch: f32, dim_plate: bool) {
+    retry_native(view, img, gray, pitch, dim_plate);
+    if !dim_plate || view.tags.len() > 1 {
         return;
     }
     let Some((t, p)) = resample::shadow_pair(img, gray, view.tags.first(), pitch) else {
@@ -635,7 +648,7 @@ fn retry_house(view: &mut VisionResult, img: &DynamicImage, gray: &[u8], pitch: 
     view.tags.push(t);
 }
 
-fn retry_native(view: &mut VisionResult, img: &DynamicImage, gray: &[u8], pitch: f32) {
+fn retry_native(view: &mut VisionResult, img: &DynamicImage, gray: &[u8], pitch: f32, dim_plate: bool) {
     if img.width() != 400 || img.height() != 300 {
         return;
     }
@@ -667,7 +680,7 @@ fn retry_native(view: &mut VisionResult, img: &DynamicImage, gray: &[u8], pitch:
     let p = if let Some(p) = native() {
         p
     } else if let Some((exact, p)) = resample::house(img, t, pitch)
-        .or_else(|| resample::dim_house(img, gray, t, pitch)) {
+        .or_else(|| if dim_plate { resample::dim_house(img, gray, t, pitch) } else { None }) {
         *t = exact;
         view.charger_size_norm = t.width_norm;
         p
@@ -2055,7 +2068,7 @@ mod tests {
             if defect == 7 { v.tags[0].bit_errors = 1; }
             if defect == 8 { v.tags[0].id = 3; }
             let before = v.charger_pose_3d;
-            retry_house(&mut v, &DynamicImage::ImageLuma8(src), &tag, 0.);
+            retry_house(&mut v, &DynamicImage::ImageLuma8(src), &tag, 0., false);
             assert_eq!(v.tags[0].paired, defect == 0, "defect {defect}");
             if defect == 0 {
                 let p = v.charger_pose_3d.unwrap();
@@ -2111,6 +2124,16 @@ mod tests {
             }
             let low = image::GrayImage::from_raw(320,240,paper.clone()).unwrap();
             let img = DynamicImage::ImageLuma8(image::imageops::resize(&low,400,300,Nearest));
+            let shadow = resample::shadow_pair(&img, &paper, Some(&first), 0.);
+            assert_eq!(shadow.is_some(), case == 0, "shadow case {case}");
+            if case == 0 {
+                let (decoded, plate) = resample::shadow_pair(&img, &paper, None, 0.).unwrap();
+                assert!(decoded.paired && decoded.contrast_recovered && decoded.bit_errors == 0);
+                assert!(plate.tx_mm.abs() < 2.);
+                let mut blank = paper.clone();
+                blank[..320*94].fill(9);
+                assert!(resample::shadow_pair(&img, &blank, None, 0.).is_none());
+            }
             let result = resample::dim_house(&img, &paper, &first, 0.);
             assert_eq!(result.is_some(), case == 0, "case {case}");
             if let Some((code, p)) = result {
@@ -2122,7 +2145,9 @@ mod tests {
                 assert!(!view.tags[0].paired);
                 let thumb = view.flow_thumb.clone();
                 let rays = view.obstacle_rays_mm;
-                retry_house(&mut view, &img, &paper, 0.);
+                retry_house(&mut view, &img, &paper, 0., false);
+                assert!(!view.tags[0].paired);
+                retry_house(&mut view, &img, &paper, 0., true);
                 assert_eq!(view.tags.len(), 1);
                 assert!(view.tags[0].paired && view.tags[0].contrast_recovered);
                 assert_eq!(view.flow_thumb, thumb);
@@ -2168,7 +2193,7 @@ mod tests {
             let img = image::GrayImage::from_raw(320,240,paper).unwrap();
             let raw = image::imageops::resize(&img,400,300,image::imageops::FilterType::Nearest);
             let old = v.charger_pose_3d.map(|p| p.corners_px);
-            retry_house(&mut v, &DynamicImage::ImageLuma8(raw), &tag, 0.);
+            retry_house(&mut v, &DynamicImage::ImageLuma8(raw), &tag, 0., false);
             assert_eq!(v.tags.len(), 1);
             assert_eq!(v.tags[0].exposures, 1);
             assert_eq!(v.tags[0].paired, case == 0, "case {case}");
