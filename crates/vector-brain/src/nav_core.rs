@@ -187,6 +187,7 @@ impl HomingController {
                     "dock",
                     "Charger locked visually on-axis -> entering precision visual docking".to_string(),
                 ));
+                act.stop_motors = true;
                 act.next_mode = Some(AutonomyMode::VisualDocking);
                 self.reset();
                 return act;
@@ -270,10 +271,7 @@ impl HomingController {
         let slip = vision_fresh && vis.visual_slip;
         let front_blocked = range.is_some_and(|d| d < 115)
             || self.corridor.blocked(pose)
-            || map.is_in_hazard(
-                pose.x_mm + 130.0 * pose.yaw_rad.cos(),
-                pose.y_mm + 130.0 * pose.yaw_rad.sin(),
-            );
+            || map.hazard_ahead(130.0);
 
         // Active reactive obstacle detour during ReturningHome (pivot around chair leg / wall)
         if let Some(until) = self.detour_until_ms {
@@ -350,6 +348,8 @@ impl HomingController {
                     .map_or(false, |t| now_ms.saturating_sub(t) >= NAV_BLOCKED_REPLAN_MS);
                 let wp_stuck = now_ms.saturating_sub(self.wp_since_ms) >= NAV_WAYPOINT_TIMEOUT_MS;
                 if blocked || wp_stuck {
+                    // Do not let the previous motor lease run through a replan.
+                    act.stop_motors = true;
                     let goal = self.goal.unwrap_or((wx, wy));
                     if returning && !retry && !slip && blocked
                         && (goal.0 - pose.x_mm).hypot(goal.1 - pose.y_mm) < 250.0
@@ -433,6 +433,7 @@ impl HomingController {
                 }
             }
             None => {
+                act.stop_motors = true;
                 if returning {
                     act.next_mode = Some(AutonomyMode::VisualDocking);
                     self.reset();

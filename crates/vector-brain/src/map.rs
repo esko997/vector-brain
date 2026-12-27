@@ -1004,6 +1004,46 @@ impl SpatialMap {
         touches_unknown
     }
 
+    /// Check the whole next straight movement. A new stall zone can
+    /// contain the robot already. It may drive out if clearance never
+    /// decreases and the endpoint clears the existing margin.
+    pub(crate) fn hazard_ahead(&self, length: f32) -> bool {
+        let (x, y) = (self.pose.x_mm, self.pose.y_mm);
+        let (sin, cos) = self.pose.yaw_rad.sin_cos();
+        let (ex, ey) = (x + length * cos, y + length * sin);
+        if self.is_in_hazard(ex, ey) {
+            return true;
+        }
+        let blocked = |ax, ay, bx, by, margin| {
+            let (cx, cy) = closest_point(x, y, ax, ay, bx, by);
+            if (cx - x).hypot(cy - y) <= margin {
+                // Distance to a segment is convex along a ray. Moving
+                // toward the nearest point would cut deeper through it.
+                return (cx == x && cy == y) || (cx - x) * cos + (cy - y) * sin > 0.;
+            }
+            // For disjoint segments the shortest gap involves an
+            // endpoint. Check the two barrier endpoints, then crossings.
+            if dist_point_to_segment(ax, ay, x, y, ex, ey) <= margin
+                || dist_point_to_segment(bx, by, x, y, ex, ey) <= margin
+            {
+                return true;
+            }
+            let cross_a = (ay - y) * cos - (ax - x) * sin;
+            let cross_b = (by - y) * cos - (bx - x) * sin;
+            if cross_a * cross_b >= 0. {
+                return false;
+            }
+            let t = cross_a / (cross_a - cross_b);
+            let d = (ax + t * (bx - ax) - x) * cos + (ay + t * (by - ay) - y) * sin;
+            (0.0..=length).contains(&d)
+        };
+        self.keepout_lines.iter().any(|l| {
+            blocked(l.x1_mm, l.y1_mm, l.x2_mm, l.y2_mm, l.margin_mm)
+        }) || self.hazards.iter().any(|h| {
+            blocked(h.x_mm, h.y_mm, h.x_mm, h.y_mm, h.radius_mm)
+        })
+    }
+
     pub fn is_in_hazard(&self, x_mm: f32, y_mm: f32) -> bool {
         self.is_near_keepout_line(x_mm, y_mm)
             || self.hazards.iter().any(|h| {
@@ -1979,16 +2019,19 @@ fn cheb(a: (usize, usize), b: (usize, usize)) -> usize {
 }
 
 pub fn dist_point_to_segment(px: f32, py: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
+    let (cx, cy) = closest_point(px, py, x1, y1, x2, y2);
+    (px - cx).hypot(py - cy)
+}
+
+fn closest_point(px: f32, py: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> (f32, f32) {
     let vx = x2 - x1;
     let vy = y2 - y1;
     let len2 = vx * vx + vy * vy;
     if len2 < 1e-4 {
-        return (px - x1).hypot(py - y1);
+        return (x1, y1);
     }
     let t = (((px - x1) * vx + (py - y1) * vy) / len2).clamp(0.0, 1.0);
-    let proj_x = x1 + t * vx;
-    let proj_y = y1 + t * vy;
-    (px - proj_x).hypot(py - proj_y)
+    (x1 + t * vx, y1 + t * vy)
 }
 
 pub fn normalize_angle(mut a: f32) -> f32 {
@@ -2582,6 +2625,41 @@ mod tests {
         assert_eq!(old.format_version, MAP_FORMAT_VERSION);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_clear_endpoint_cannot_hide_a_barrier_between_samples() {
+        let mut m = SpatialMap::default();
+        m.pose.x_mm = 1000.;
+        m.pose.y_mm = 0.;
+        m.pose.yaw_rad = 0.;
+        m.add_keepout_line("edge".into(), 1030., -300., 1030., 300., 80., false);
+        assert!(!m.is_in_hazard(1130., 0.));
+        assert!(m.hazard_ahead(130.));
+        m.pose.yaw_rad = std::f32::consts::PI;
+        assert!(!m.hazard_ahead(130.));
+        m.pose.yaw_rad = 0.;
+        m.pose.x_mm = 880.;
+        assert!(m.hazard_ahead(300.));
+        m.pose.x_mm = 965.;
+        m.pose.y_mm = 370.;
+        assert!(!m.is_in_hazard(965., 370.) && !m.is_in_hazard(1095., 370.));
+        assert!(m.hazard_ahead(130.));
+        m.pose.y_mm = 385.;
+        assert!(!m.hazard_ahead(130.));
+    }
+
+    #[test]
+    fn a_fresh_stall_allows_an_exit_but_no_shortcut_through_its_center() {
+        let mut m = SpatialMap::default();
+        m.pose.x_mm = 1200.;
+        m.pose.yaw_rad = 0.;
+        assert!(m.record_hazard("stall", 55., 130., 1));
+        assert!(m.hazard_ahead(130.));
+        assert!(m.hazard_ahead(240.));
+        m.pose.yaw_rad = std::f32::consts::PI;
+        assert!(m.hazard_ahead(55.));
+        assert!(!m.hazard_ahead(130.));
     }
 
     #[test]
