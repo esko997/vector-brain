@@ -28,12 +28,18 @@ fn snap(world: &World, sample: Sample) -> Result<Vec<u8>, Box<dyn std::error::Er
         enabled: true,
         contrast_scale: if sample.stripe { 1. } else { 0.04 },
     };
+    // The body sends axle coordinates. At a short standoff, rendering
+    // the camera at the axle adds 34 mm of phantom rail clearance.
+    let (sin, cos) = sample.yaw.sin_cos();
+    // In stationary close-ups, the house center falls about 0.056 rad
+    // below the pitch prediction in pixel coordinates (smaller image y).
+    // The renderer already places the house 2 mm below the camera.
     let (rgb, _, _) = render_camera_with_options(
         world,
-        sample.x,
-        sample.y,
+        sample.x + 34.0 * cos,
+        sample.y + 34.0 * sin,
         sample.yaw,
-        sample.pitch,
+        sample.pitch - 0.067,
         0.1,
         sample.omega,
         sample.light,
@@ -92,5 +98,8 @@ mod tests {
         let (rgb, gray) = vector_brain::vision::decode_jpeg_320x240(&bytes).unwrap();
         let v = vector_brain::vision::analyze_rgb_gray(&rgb, &gray, SIM_W, SIM_H, 0.17, &[]);
         assert!(v.tags.iter().any(|t| t.id == 0 && t.paired));
+        let p = v.charger_pose_3d.expect("physical plaque");
+        let range = 210.0 + 48.0 - 34.0;
+        assert!((p.tz_mm - range).abs() < 12.0, "{p:?}");
     }
 }

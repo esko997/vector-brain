@@ -122,7 +122,7 @@ function sample() {
   const ax=-Math.cos(pitch),az=Math.sin(pitch);
   t.imu.accel_g=[ax,-.024,az];
   t.imu.gyro_dps=[omega*ax,(pitch-oldPitch)/dt,omega*az].map(a=>a*180/Math.PI);
-  for(const [i,p] of [left/.1269,-right/.1269,0,pitch/.00214].entries()) {
+  for(const [i,p] of [left/.1269,-right/.1269,0,(pitch-.261)/.002143].entries()) {
     const e=t.encoders[i];
     e.delta=Math.round(p)-e.pos;
     e.pos+=e.delta;
