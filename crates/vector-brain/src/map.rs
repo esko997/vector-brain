@@ -608,20 +608,28 @@ impl SpatialMap {
         let steps = (dist_mm / (CELL_MM * 0.5)).ceil() as usize;
         let cos = angle_rad.cos();
         let sin = angle_rad.sin();
+        // Samples every half cell often land twice in the same cell.
+        // A ray contributes at most one free vote per cell and no free
+        // vote at its own hit, even along a diagonal.
+        let hit = if mark_hit {
+            Self::world_to_cell(self.pose.x_mm + dist_mm * cos, self.pose.y_mm + dist_mm * sin)
+        } else {
+            None
+        };
+        let mut previous = None;
         for s in 1..steps {
             let d = (s as f32) * (CELL_MM * 0.5);
             let wx = self.pose.x_mm + d * cos;
             let wy = self.pose.y_mm + d * sin;
-            if let Some((cx, cy)) = Self::world_to_cell(wx, wy) {
-                self.adjust_cell(cx, cy, free_delta);
+            if let Some(cell) = Self::world_to_cell(wx, wy) {
+                if Some(cell) != previous && Some(cell) != hit {
+                    self.adjust_cell(cell.0, cell.1, free_delta);
+                }
+                previous = Some(cell);
             }
         }
-        if mark_hit {
-            let wx = self.pose.x_mm + dist_mm * cos;
-            let wy = self.pose.y_mm + dist_mm * sin;
-            if let Some((cx, cy)) = Self::world_to_cell(wx, wy) {
-                self.adjust_cell_capped(cx, cy, hit_delta, hit_cap);
-            }
+        if let Some((cx, cy)) = hit {
+            self.adjust_cell_capped(cx, cy, hit_delta, hit_cap);
         }
     }
 
@@ -2204,6 +2212,18 @@ mod tests {
         assert_eq!(map.hazards[0].kind, "cliff");
         assert_eq!(map.prune_expired_hazards(now + CLIFF_HAZARD_TTL_MS + 1), 1);
         assert!(map.hazards.is_empty());
+    }
+
+    #[test]
+    fn a_single_ray_votes_once_in_each_cell_including_the_endpoint() {
+        for (yaw, length) in [(0.0_f32, 221.), (0.73, 277.), (-2.18, 365.)] {
+            let mut map = SpatialMap::default();
+            map.raycast_angle(yaw, length, true, -5, 18, 100);
+            let (x, y) = SpatialMap::world_to_cell(length * yaw.cos(), length * yaw.sin()).unwrap();
+            assert_eq!(map.grid[y * GRID_W + x], 18);
+            assert!(map.grid.iter().any(|&v| v == -5));
+            assert!(map.grid.iter().all(|&v| matches!(v, -5 | 0 | 18)));
+        }
     }
 
     #[test]
