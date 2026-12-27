@@ -124,12 +124,19 @@ pub struct RampProfile {
     pub reverse_tof_floor_return: bool,
     /// Transient 1-tick lateral bump (g) on first rear ramp-lip contact while moving (0.0 = off).
     pub lip_bump_g: f32,
+    /// When true, wait until both rear sensors are on the ramp lip (`rl_on && rr_on`) before
+    /// firing `lip_bump_g` so confirmed-tray on-ramp roll recheck is exercised reliably.
+    pub lip_bump_on_both_rear: bool,
     /// When snagged on a rail, model low-roll ramp twist (`|ay| < 0.08 g`, differential slip,
-    /// strong yaw deflection) instead of high-roll rail climb.
+    /// both rear channels darkened `<= 210`, strong yaw deflection) instead of high-roll rail climb.
     pub low_roll_ramp_twist: bool,
     /// Deterministic yaw-deflection angular rate (rad/s) applied during reverse on asymmetric
     /// rear ramp entry or rail snag (0.0 = none).
     pub rail_deflect_rad_s: f32,
+    /// Provisional lateral chassis scrub (mm, +Y or -Y) accumulated smoothly across a 180-deg
+    /// `Spinning180` pivot (unobserved by wheel encoders), modeling hardwood skid-steer pivot drift
+    /// so off-axis rail-snag negative controls reliably hit the raised side rails. `0.0` = disabled.
+    pub spin_scrub_y_mm: f32,
     /// Optional one-shot transient lateral bump on flat hardwood while reversing across `trigger_x_mm`
     /// `(trigger_x_mm, bump_g)`. Clears immediately when braked to rest.
     pub extra_floor_bump_at_x: Option<(f32, f32)>,
@@ -143,8 +150,10 @@ impl Default for RampProfile {
             seated_pitch_drop_rad: 0.14,
             reverse_tof_floor_return: true,
             lip_bump_g: 0.0,
+            lip_bump_on_both_rear: false,
             low_roll_ramp_twist: false,
             rail_deflect_rad_s: 0.0,
+            spin_scrub_y_mm: 0.0,
             extra_floor_bump_at_x: None,
         }
     }
@@ -207,6 +216,8 @@ pub struct HardwareDiagnostics {
     pub rr_ramp_transitions: u32,
     pub asym_rear_cliff_ticks: u32,
     pub lip_bumps_seen: u32,
+    pub ramp_roll_resumes: u32,
+    pub ramp_twist_snags: u32,
     pub ramp_tof_close_ticks: u32,
     pub min_ramp_pitch_g: Option<f32>,
     pub max_rev_yaw_deflect_deg: f32,
@@ -325,13 +336,21 @@ fn compute_ramp_cliffs(
                 (hw.floor_cliffs[i] as f32 + rng.signed() * 18.0).clamp(320.0, 960.0) as u16;
         }
     }
-    // Lifted rear corner propped on a side rail drops into low air-gap reflectance (~68).
+    // Rail-snag rear IR behavior:
+    // - Low-roll ramp twist: rear chassis pinned across the matte-black lip / outer rail rim
+    //   darkens both rear reflectance channels into <= 210 while lateral roll stays flat.
+    // - High-roll rail climb: lifted rear corner propped on the raised rail drops to ~68 air gap.
     if let Some(side) = snagged_rail {
-        let idx = match side {
-            RailSide::Left => 2,
-            RailSide::Right => 3,
+        let (idx, other) = match side {
+            RailSide::Left => (2, 3),
+            RailSide::Right => (3, 2),
         };
-        if on_ramp[idx] {
+        if hw.ramp_model.as_ref().is_some_and(|rp| rp.low_roll_ramp_twist) {
+            cliffs[idx] = (115.0 + rng.signed() * 14.0).clamp(80.0, 160.0) as u16;
+            if on_ramp[other] {
+                cliffs[other] = (165.0 + rng.signed() * 14.0).clamp(120.0, 200.0) as u16;
+            }
+        } else if on_ramp[idx] {
             cliffs[idx] = (68.0 + rng.signed() * 12.0).clamp(45.0, 110.0) as u16;
         }
     }
@@ -356,7 +375,7 @@ fn compute_ramp_tof(
         if on_ramp_rear && !front_on_ramp {
             let rear_x = true_x - 28.0;
             let bridge_frac = ((60.0 - rear_x) / 68.0).clamp(0.15, 1.0);
-            if bridge_frac < 0.35 {
+            if bridge_frac < 0.48 {
                 let mm = (114.0 + rng.signed() * 4.0).clamp(100.0, 128.0) as u16;
                 let mcps = (1400.0 + rng.signed() * 150.0).clamp(900.0, 2000.0) as u16;
                 (mm, mcps)
@@ -695,9 +714,11 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
     let mut was_on_ramp = false;
     let mut was_rl_on_ramp = false;
     let mut was_rr_on_ramp = false;
+    let mut was_both_rear_on_ramp = false;
     let mut lip_bump_fired = false;
     let mut extra_floor_bump_fired = false;
     let mut rev_start_true_yaw: Option<f32> = None;
+    let mut spin_scrub_applied_mm = 0.0f32;
     let mut hw_contact = HardwareContactTracker::default();
     let mut hw_diag = hw.map(|h| HardwareDiagnostics {
         label: h.label.to_string(),
@@ -780,8 +801,29 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
                     sign * rp.rail_deflect_rad_s.abs()
                 });
             let omega = ((vr - vl) / wheelbase_mm) * (1.0 - slip * 0.65) + ramp_lip_deflect;
+            // Optional lateral hardwood scrub during 180-deg pivot (`--ramp-alcove` off-axis controls).
+            let spin_scrub_dy = if docking.stage == vector_brain::nav_core::DockStage::Spinning180
+                && ml * mr < -0.05
+                && !was_on_ramp
+            {
+                hw.and_then(|h| h.ramp_model.as_ref())
+                    .filter(|rp| rp.spin_scrub_y_mm != 0.0)
+                    .map_or(0.0, |rp| {
+                        let rem = rp.spin_scrub_y_mm.abs() - spin_scrub_applied_mm.abs();
+                        if rem <= 0.0 {
+                            0.0
+                        } else {
+                            let step = (rp.spin_scrub_y_mm.abs()
+                                * (omega.abs() * dt / std::f32::consts::PI))
+                                .min(rem);
+                            step * rp.spin_scrub_y_mm.signum()
+                        }
+                    })
+            } else {
+                0.0
+            };
             let nx = true_x + v_lin * dt * (true_yaw + 0.5 * omega * dt).cos();
-            let ny = true_y + v_lin * dt * (true_yaw + 0.5 * omega * dt).sin();
+            let ny = true_y + v_lin * dt * (true_yaw + 0.5 * omega * dt).sin() + spin_scrub_dy;
             let nyaw = normalize_angle(true_yaw + omega * dt);
 
             if let Some(h) = hw {
@@ -790,6 +832,7 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
                     true_x = nx;
                     true_y = ny;
                     true_yaw = nyaw;
+                    spin_scrub_applied_mm += spin_scrub_dy;
                     if (ml + mr) > 0.15 {
                         snagged_rail = None;
                     }
@@ -1122,6 +1165,7 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
                     (c, m, r, r, false)
                 };
                 let on_ramp_rear = rl_on || rr_on;
+                let both_rear_on_ramp = rl_on && rr_on;
                 if rl_on && !was_rl_on_ramp {
                     if let Some(d) = hw_diag.as_mut() {
                         d.rl_ramp_transitions += 1;
@@ -1132,7 +1176,7 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
                         d.rr_ramp_transitions += 1;
                     }
                 }
-                if (cl[2] < 300) ^ (cl[3] < 300) {
+                if !on_charger && ((cl[2] < 300) ^ (cl[3] < 300)) {
                     if let Some(d) = hw_diag.as_mut() {
                         d.asym_rear_cliff_ticks += 1;
                     }
@@ -1142,12 +1186,17 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
                     if let Some(d) = hw_diag.as_mut() {
                         d.ramp_entries += 1;
                     }
-                    if rp.lip_bump_g != 0.0 && !lip_bump_fired && wheels_moving_this_tick {
-                        lip_bump_fired = true;
-                        transient_bump = Some(rp.lip_bump_g);
-                        if let Some(d) = hw_diag.as_mut() {
-                            d.lip_bumps_seen += 1;
-                        }
+                }
+                let lip_trigger = if rp.lip_bump_on_both_rear {
+                    both_rear_on_ramp && !was_both_rear_on_ramp
+                } else {
+                    on_ramp_rear && !was_on_ramp
+                };
+                if lip_trigger && rp.lip_bump_g != 0.0 && !lip_bump_fired && wheels_moving_this_tick {
+                    lip_bump_fired = true;
+                    transient_bump = Some(rp.lip_bump_g);
+                    if let Some(d) = hw_diag.as_mut() {
+                        d.lip_bumps_seen += 1;
                     }
                 }
                 if !on_ramp_rear {
@@ -1163,6 +1212,7 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
                 }
                 was_rl_on_ramp = rl_on;
                 was_rr_on_ramp = rr_on;
+                was_both_rear_on_ramp = both_rear_on_ramp;
                 was_on_ramp = on_ramp_rear;
 
                 let (sample, shock) = compute_ramp_imu(
@@ -1332,6 +1382,7 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
                 }
                 if before != DockStage::Spinning180 && docking.stage == DockStage::Spinning180 {
                     spins += 1;
+                    spin_scrub_applied_mm = 0.0;
                 }
                 if before != DockStage::BackingOntoDock && docking.stage == DockStage::BackingOntoDock {
                     rev_start_true_yaw = Some(true_yaw);
@@ -1404,6 +1455,14 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
             );
         }
         if let Some((_, msg)) = act.log {
+            if let Some(d) = hw_diag.as_mut() {
+                if msg.contains("Level at rest on ramp") {
+                    d.ramp_roll_resumes += 1;
+                }
+                if msg.contains("twisted on ramp") {
+                    d.ramp_twist_snags += 1;
+                }
+            }
             last_log = msg;
         }
         if let Some(st) = act.dock_stage {
@@ -1787,10 +1846,26 @@ mod tests {
         assert!(rl_s && rr_s);
         assert!(cl_s[2] > 340 && cl_s[3] < 220);
 
-        // 4. Lifted corner on right side rail drops to air-gap range (<110)
+        // 4. Lifted corner on right side rail drops to air-gap range (<110);
+        //    low-roll ramp twist darkens both rear sensors into (80..=200) <= 210.
         let (cl_snag, _, _, _, _) =
             compute_ramp_cliffs(&w, &hw, 38.0, -15.0, 0.0, Some(RailSide::Right), &mut rng);
         assert!(cl_snag[3] < 110);
+
+        let hw_tw = HardwareProfile {
+            ramp_model: Some(RampProfile {
+                low_roll_ramp_twist: true,
+                ..RampProfile::default()
+            }),
+            ..HardwareProfile::default()
+        };
+        let (cl_tw, _, _, _, _) =
+            compute_ramp_cliffs(&w, &hw_tw, 57.0, -22.0, 0.0, Some(RailSide::Right), &mut rng);
+        assert!(
+            (80..=200).contains(&cl_tw[2]) && (80..=200).contains(&cl_tw[3]),
+            "expected both rear channels darkened <= 200 on low-roll twist, got {:?}",
+            cl_tw
+        );
 
         // 5. Seated pose (x=0, y=0, yaw=0): front on ramp (x=+28), rear in dark contact bay (x=-28)
         let (cl_seat, _, rl_seat, rr_seat, fr_seat) =
@@ -1812,12 +1887,21 @@ mod tests {
         };
         let mut rng = SimpleRng::new(1311);
 
-        // 1. Outward ToF: open floor -> filtered None; ramp bridge -> strong close floor return (<105 mm);
+        // 1. Outward ToF: open floor -> filtered None; shallow rail mouth (bridge_frac < 0.48) ->
+        //    filtered None; deeper ramp bridge (bridge_frac >= 0.48) -> strong close floor return (<105 mm);
         //    leveled on ramp (`front_on_ramp`) -> filtered None (~132 mm @ ~950 MCPS).
         let (mm_fl, mcps_fl) = compute_ramp_tof(900.0, 150.0, 0.0, false, false, &mut rng);
         assert!(ProxSample { raw_range_mm: mm_fl, signal_rate_mcps: mcps_fl, sigma_mm: 2, ambient: 1000, spad_count: 1280 }.filtered_range_mm().is_none());
 
-        let (mm_br, mcps_br) = compute_ramp_tof(900.0, 40.0, 0.0, true, false, &mut rng);
+        let (mm_sh, mcps_sh) = compute_ramp_tof(900.0, 58.0, 0.0, true, false, &mut rng);
+        assert!(
+            ProxSample { raw_range_mm: mm_sh, signal_rate_mcps: mcps_sh, sigma_mm: 2, ambient: 1000, spad_count: 1280 }
+                .filtered_range_mm()
+                .is_none(),
+            "expected shallow rail mouth ToF to stay unfiltered, got {mm_sh}mm @ {mcps_sh}mcps"
+        );
+
+        let (mm_br, mcps_br) = compute_ramp_tof(900.0, 50.0, 0.0, true, false, &mut rng);
         let filt_br = ProxSample { raw_range_mm: mm_br, signal_rate_mcps: mcps_br, sigma_mm: 2, ambient: 1000, spad_count: 1280 }.filtered_range_mm();
         assert!(filt_br.is_some_and(|d| d < 105), "expected close ramp-bridge ToF, got {mm_br}mm @ {mcps_br}mcps");
 

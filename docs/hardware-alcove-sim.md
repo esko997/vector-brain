@@ -158,25 +158,33 @@ reverse and seating captures, not calibrated hardware ground truth:
   front ramp lip (`x in (34..60]`, `~145`), bright matte-gray center tray
   stripe (`x in (-14..34], |y| <= 18`, `~375..420`), flanking dark tray
   channels (`~135`), rear contact bay (`x in [-48..-14]`, `~185`), and rail-lifted
-  air-gap drop (`~68`). Off-center or angled reverse entries therefore produce
-  asymmetric rear cliff transitions (`RL < 300` vs. `RR >= 300`).
+  air-gap drop (`~68`). Off-center or angled reverse entries produce asymmetric
+  rear cliff transitions (`asym_rear_cliff_ticks`, counted only while
+  `!on_charger` so seated dwell ticks do not inflate asymmetry).
 - **Transient lateral bump vs. sustained roll:** One-tick moving bumps on flat
-  hardwood (`0.24 g`, seed `1301`) or at the front ramp lip (`0.18..0.26 g`,
-  seeds `1302`, `1308`) clear immediately when braked to rest (`|ay| < 0.08 g`),
+  hardwood (`0.24 g`, seed `1301`) or at the front ramp lip (`0.24 g` with
+  confirmed tray on both rear sensors in seed `1302`; `0.26 g` without confirmed
+  tray in seed `1308`) clear immediately when braked to rest (`|ay| < 0.08 g`),
   whereas sustained rail-climb roll (`±0.26 g`, seeds `1305`, `1307`) persists
-  at rest until forward pullout.
-- **Yaw deflection & low-roll ramp twist:** Asymmetric one-sided rear ramp
-  contact injects bounded yaw deflection (`rail_deflect_rad_s`). Seed `1306`
-  models low-roll ramp twist (`|ay| < 0.08 g`, snagged tread 25% crawl / free
-  tread 85% slip, strong yaw twist) to exercise yaw-deflection snag detection
-  without a lateral-roll trigger.
+  at rest until forward pullout. Diagnostics track `ramp_roll_resumes` to verify
+  confirmed-tray on-ramp roll recheck vs. unconfirmed-tray rejection.
+- **Pivot scrub, yaw deflection, and low-roll ramp twist:** Off-axis negative
+  controls (`1305`–`1307`) model unobserved hardwood skid-steer pivot scrub
+  (`spin_scrub_y_mm` applied smoothly across `Spinning180`) so pre-spin visual
+  centering does not mask rail-snag coverage. Seed `1306` models low-roll ramp
+  twist (`|ay| < 0.08 g`, both rear IR channels darkened `<= 210`, snagged tread
+  25% crawl / free tread 85% slip, yaw deflection crossing `8 deg`) and tracks
+  `ramp_twist_snags`.
 - **Nose-down ramp-bridge pitch and outward reverse ToF:** While rear treads
-  climb the ramp with front treads still on the lower floor (`rear_on_ramp &&
-  !front_on_ramp`), chassis pitch drops nose-down (`bridge_pitch_drop_rad`,
-  driving `accel_g[2]` negative) and outward-facing VL53L0X ToF sees strong
-  close hardwood floor return (`~82..105 mm` at `2,800..9,400 MCPS`, crossing
-  `filtered_range_mm() < 105`). Once front wheels climb onto the ramp, chassis
-  pitch levels (`settled_pitch_drop_rad ≈ 0.14 rad`, `accel_g[2] ≈ +0.03 g`)
+  climb past the shallow rail mouth onto the ramp bridge (`on_ramp_rear &&
+  !front_on_ramp`, `bridge_frac >= 0.48`), chassis pitch drops nose-down
+  (`bridge_pitch_drop_rad`, driving `accel_g[2]` negative) and outward-facing
+  VL53L0X ToF sees strong close hardwood floor return (`~82..105 mm` at
+  `2,800..9,400 MCPS`, crossing `filtered_range_mm() < 105`). Shallow rail-mouth
+  snags (`bridge_frac < 0.48`, seeds `1305`/`1306`) keep ToF unfiltered so
+  pullout retries run, while deeper bridge snags (seed `1307`) persist close
+  ToF through `RetryPullout` to exercise `pullout_blocked`. Once front wheels
+  climb onto the ramp, chassis pitch levels (`settled_pitch_drop_rad ≈ 0.14 rad`)
   and ToF relaxes to `~132 mm @ ~950 MCPS` (filtered out as `None`).
 
 ### Seed table (`1300..=1308`)
@@ -185,10 +193,10 @@ reverse and seating captures, not calibrated hardware ground truth:
 | --- | --- | --- | --- | --- |
 | `1300` | `ramp_clean_center` | Positive baseline | `(215, 0, 180°)` | Symmetric rear IR lip -> stripe bounce -> bridge pitch/ToF -> seated |
 | `1301` | `ramp_transient_floor_bump` | Positive / bump recovery | `(215, +4, -179°)` | Moving `0.24 g` flat-floor bump at `x=160` clearing at rest |
-| `1302` | `ramp_lip_bump_and_asymmetry` | Stress / lip transition | `(218, +14, -176°)` | Slight `+Y` offset + `0.18 g` lip bump + asymmetric rear IR + deflection |
+| `1302` | `ramp_lip_bump_and_asymmetry` | Positive / on-ramp recheck | `(218, +14, -176°)` | Confirmed tray + `0.24 g` lip bump on both rear sensors -> on-ramp `RollBrake` resume |
 | `1303` | `ramp_offset_pos30_align` | Stress / `+30 mm` align | `(220, +30, -174°)` | `+30 mm` standoff tray alignment + full ramp model |
 | `1304` | `ramp_offset_neg30_align` | Stress / `-30 mm` align | `(220, -30, +174°)` | `-30 mm` standoff tray alignment + full ramp model |
-| `1305` | `ramp_neg_sustained_rail_climb` | Negative control | `(185, +24, 174°)` | Off-axis rail snag with sustained `-0.26 g` roll + lifted IR drop |
-| `1306` | `ramp_neg_low_roll_twist` | Negative control | `(185, -24, -174°)` | Off-axis low-roll (`<0.08 g`) ramp twist with strong yaw deflection |
-| `1307` | `ramp_neg_bridge_tof_pullout` | Negative control | `(190, +26, 175°)` | Rail snag while bridging ramp step (persisted close ToF during pullout) |
-| `1308` | `ramp_neg_lip_roll_false_abort` | Negative control | `(212, +6, -178°)` | Strong `0.26 g` transient bump right at first rear lip drop |
+| `1305` | `ramp_neg_sustained_rail_climb` | Negative control | `(205, +2, 180°)` | `+23 mm` pivot scrub -> left rail snag, sustained `-0.26 g` roll + lifted IR (`lip_b=0`) |
+| `1306` | `ramp_neg_low_roll_twist` | Negative control | `(205, 0, 180°)` | `-21.5 mm` pivot scrub -> low-roll (`<0.08 g`) ramp twist, both rear IR `<=210`, `ramp_twist` |
+| `1307` | `ramp_neg_bridge_tof_pullout` | Negative control | `(205, 0, 180°)` | `+15.5 mm` pivot scrub -> bridge rail snag with persisted close ToF -> `pullout_blocked` |
+| `1308` | `ramp_neg_lip_roll_false_abort` | Negative control | `(212, +6, -178°)` | Unconfirmed tray (`0.04x`) + `0.26 g` lip bump -> refuses on-ramp resume (`retry_exhausted`) |
