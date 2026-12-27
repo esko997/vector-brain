@@ -617,7 +617,18 @@ pub fn analyze_jpeg_stacked(
 /// the fast nearest-neighbor path. Recover the four physical ridges
 /// directly from the full exposure on a clean tag-only miss.
 fn retry_house(view: &mut VisionResult, img: &DynamicImage, gray: &[u8], pitch: f32) {
-    if img.width() != 400 || img.height() != 300 || view.charger_source != "apriltag" {
+    if img.width() != 400 || img.height() != 300 {
+        return;
+    }
+    if view.charger_source == "native_chevron" && view.tags.is_empty() {
+        if let Some(t) = view.charger_pose_3d.and_then(|p| resample::print(img, gray, pitch, p)) {
+            view.charger_source = "apriltag";
+            view.charger_size_norm = t.width_norm;
+            view.tags.push(t);
+        }
+        return;
+    }
+    if view.charger_source != "apriltag" {
         return;
     }
     let Some(t) = view.tags.iter_mut().find(|t| t.id == 0 && !t.paired) else {

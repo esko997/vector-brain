@@ -60,3 +60,52 @@ pub(super) fn house(
         })?;
     Some((exact, p))
 }
+
+/// Reverse the lookup if we already measured the four corners and
+/// pictogram of the factory marker, but did not find a code. Use the
+/// centre of each output pixel instead of its top left to break ties
+/// between the print border and the dark background. Require all 36
+/// cells and the two physical scales to agree in this single exposure.
+pub(super) fn print(
+    img: &DynamicImage,
+    gray: &[u8],
+    pitch: f32,
+    house: ChargerPose3D,
+) -> Option<DetectedTag> {
+    if house.reproj_err_px > 1.35 || !(110.0..=330.0).contains(&house.dist_mm) {
+        return None;
+    }
+    // The fallback blob detector can report the same source label.
+    // Verify that the pose is specifically the outlined factory symbol.
+    let outline = crate::charger_outline::localize(gray, 320, 240, pitch)?;
+    if outline.corners_px != house.corners_px {
+        return None;
+    }
+    let rgb = imageops::resize(&img.to_rgb8(), 320, 240, imageops::FilterType::Nearest);
+    let (_, centered) = downscale_rgb_gray(&DynamicImage::ImageRgb8(rgb), 320, 240);
+    let read = |data: &[u8]| {
+        detect_apriltags(data, 320, 240)
+            .into_iter()
+            .find(|t| t.id == 0 && t.bit_errors == 0)
+    };
+    let mut t = read(&centered).or_else(|| {
+        let mut exact = read(&super::contrast::dim_retry(&centered, 320, 240)?)?;
+        exact.contrast_recovered = true;
+        Some(exact)
+    })?;
+    let p = crate::charger_pose::solve_upright_square_pose(
+        t.corners_px,
+        320,
+        240,
+        pitch,
+        super::TAG_PHYSICAL_MM,
+    )
+    .filter(|p| p.reproj_err_px <= 1.35 && p.normal_yaw_rad.abs() < 0.83)?;
+    if !tag::paired_house(t.corners_px, p.dist_mm, house) {
+        return None;
+    }
+    t.dist_mm = p.dist_mm;
+    t.bearing_rad = -p.tx_mm.atan2(p.tz_mm);
+    t.paired = true;
+    Some(t)
+}
