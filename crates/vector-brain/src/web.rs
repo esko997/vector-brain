@@ -86,12 +86,16 @@ async fn api_status(State(state): State<Arc<BrainState>>) -> Json<Value> {
     let dock_stats = state.dock_stats.read().await.clone();
     let return_volts = (cfg.low_battery_volts + (dist_home_m * 0.04).min(0.14)).clamp(3.65, 3.82);
     let battery = battery_status(&telemetry, return_volts, robot.connected);
+    let charge_progress = schedule.charge_progress(
+        now_ms(), mode, robot.connected, state.journal.stop_count.load(Ordering::SeqCst), &telemetry,
+    );
     Json(json!({
         "robot": robot,
         "mode": mode,
         "pose": pose,
         "telemetry": telemetry,
         "battery": battery,
+        "charge_progress": charge_progress,
         "vision": vision,
         "flashlight_policy": fl_policy,
         "quiet_enabled": cfg.quiet_enabled,

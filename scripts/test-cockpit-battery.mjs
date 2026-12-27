@@ -41,3 +41,30 @@ assert.equal(value.textContent,'—');
 assert.equal(bar.style.width,'0%');
 assert.equal(dock.textContent,'—');
 console.log('Passed cockpit battery state transitions');
+
+const recharge = runInNewContext(fn + '\nshowRecharge', {document:{getElementById}});
+const line = getElementById('chargeProgress');
+const status = {
+  robot:{connected:true}, telemetry:{on_charger:true},
+  schedule:{enabled:true,short_survey:true}, battery:{reading:'full_float'}
+};
+recharge(status);
+assert.equal(line.hidden,false);
+assert.match(line.textContent,/Waiting for measured charge/);
+status.charge_progress = {phase:'high',high_s:185,high_required_s:285};
+recharge(status);
+assert.match(line.textContent,/185 s of 285 s/);
+status.charge_progress = {phase:'settling',since_cutoff_s:9,settle_required_s:30};
+recharge(status);
+assert.match(line.textContent,/9 of 30 s/);
+status.charge_progress = {phase:'observed',remaining_s:1275,expires_before_interval:true};
+recharge(status);
+assert.match(line.textContent,/1275 s/);
+assert.match(line.textContent,/expires before the next scheduled interval/);
+for (const patch of [{battery:{warning:'overheat'}},{robot:{connected:false}},
+    {schedule:{enabled:false}},{telemetry:{on_charger:false}}]) {
+  recharge({...status,...patch});
+  assert.equal(line.hidden,true);
+  assert.equal(line.textContent,'');
+}
+console.log('Charge observation states and expiration notices passed.');

@@ -116,6 +116,7 @@ for(let phase=0;phase<25;phase++){
   assert.ok(Math.abs(l-.005)<1e-6 && r===0 && h===.009);
 }
 const motor=driveIntegral();
+const phases = new Set();
 let mode = 'idle', last, frame=0, now, nextFrame=0;
 let departures=0, onSince=started, launches=[], completed=0, chargeConfirmed=0;
 let x=0,y=0,yaw=0,pitch=-.082,omega=0, left=0,right=0, turnBack=false;
@@ -316,7 +317,21 @@ async function test() {
       lastLog=l.ts_ms;
       if(['dock','nav','safety','battery','schedule'].includes(l.kind))log(l.message);
     }
-    const {schedule,dock_stats:d}=status;
+    const {schedule,dock_stats:d,charge_progress:p}=status;
+    if (p) {
+      assert.ok(short && schedule.enabled && schedule.short_survey);
+      assert.equal(mode,'charging');
+      assert.ok(status.telemetry.on_charger);
+      assert.ok(!cancelled, 'Charge evidence survived an emergency stop');
+      if (!phases.has(p.phase)) log('Recharge observation',p.phase,p.high_s,p.since_cutoff_s);
+      phases.add(p.phase);
+      if (p.phase==='observed') {
+        assert.ok(cutoff && p.high_s >= p.high_required_s);
+        assert.ok(p.since_cutoff_s >= p.settle_required_s);
+        assert.ok(p.remaining_s >= 0 && !p.expires_before_interval);
+      }
+    }
+    if (cutoff && !departures) assert.equal(p,null,'Cold dock start reused prior charge');
     if(stopExit && departures===1 && !stopping && x>=145) {
       assert.equal(mode,'curious_roam');
       assert.ok(d.active_run_scheduled && !stage && !t.on_charger && x<220);
@@ -385,6 +400,7 @@ async function test() {
   assert.ok(!stopExit && !cancel, 'Missed the planned cancellation');
   if(two) assert.ok(launches[1]-launches[0]>=1199000);
   if(short)assert.equal(fromCutoff,cutoff,'Check which battery evidence authorized the launch');
+  if (cutoff) assert.deepEqual([...phases],['charging','high','settling','observed']);
   log('Passed',completed,'simulated cycle(s) with verified power.');
 }
 try {

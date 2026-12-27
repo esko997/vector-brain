@@ -164,6 +164,7 @@ input[type="range"] { flex: 1; accent-color: var(--accent); }
       <label title="Return after clearing the base. Docking may take more space."><input id="schShort" type="checkbox"> Short survey · return after rollout</label>
       <button onclick="saveSchedule()">Save</button>
     </div>
+    <div id="chargeProgress" style="font-size:12px;color:var(--muted);margin-top:6px" hidden></div>
 
     <h2><span>Event &amp; Conversation Log</span></h2>
     <div id="logBox"></div>
@@ -725,6 +726,30 @@ function showBattery(b, t, connected) {
     : (charging && !warning ? 'Charging' : 'On dock') + ' · ' + t.charger_volts.toFixed(1) + ' V';
 }
 
+function showRecharge(status) {
+  const line = document.getElementById('chargeProgress');
+  const p = status.charge_progress;
+  let message = '';
+  if (status.robot?.connected && status.schedule?.enabled && status.schedule.short_survey
+      && !status.battery?.warning && status.telemetry?.on_charger) {
+    if (p?.phase === 'high') {
+      message = `High charge voltage for ${p.high_s} s of ${p.high_required_s} s required before cutoff.`;
+    } else if (p?.phase === 'charging') {
+      message = 'Watching the recharge after this survey.';
+    } else if (p?.phase === 'settling') {
+      message = `Charge cutoff observed. Checking stable power for ${p.since_cutoff_s} of ${p.settle_required_s} s.`;
+    } else if (p?.phase === 'observed') {
+      message = `Recharge verified. Evidence expires in ${p.remaining_s} s. Schedule and safety checks still apply.`;
+    } else if (status.battery?.reading === 'full_float') {
+      message = 'Waiting for measured charge. Dock power alone cannot start a survey.';
+    }
+    if (p?.expires_before_interval) {
+      message += ' This evidence expires before the next scheduled interval.';
+    }
+  }
+  line.textContent = message;
+  line.hidden = !message;
+}
 async function pollStatus() {
   try {
     const r = await fetch('/api/status');
@@ -735,6 +760,7 @@ async function pollStatus() {
     document.getElementById('modePill').textContent = s.mode;
     const t = s.telemetry;
     showBattery(s.battery, t, s.robot.connected);
+    showRecharge(s);
     document.getElementById('stTemp').textContent = t.body_temp_c + ' °C';
     document.getElementById('stProx').textContent = t.prox.raw_range_mm + ' mm';
     document.getElementById('stLuma').textContent = `${(t.cam_luma||0).toFixed(0)} (${t.flashlight||'off'})`;

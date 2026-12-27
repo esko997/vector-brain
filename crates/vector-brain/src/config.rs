@@ -35,6 +35,9 @@ pub struct MappingSchedule {
     /// Never accept or restore runtime evidence from disk or the wire.
     #[serde(skip)]
     pub(crate) revision: u64,
+    /// Display only. The charge decision remains local to the running controller.
+    #[serde(skip)]
+    pub(crate) last_charge: Option<crate::power::recharge::Progress>,
 }
 
 impl Default for MappingSchedule {
@@ -52,6 +55,7 @@ impl Default for MappingSchedule {
             consecutive_dock_failures: 0,
             completed_runs: 0,
             revision: 0,
+            last_charge: None,
         }
     }
 }
@@ -61,6 +65,7 @@ impl MappingSchedule {
     /// last launch remain controller-owned. Clamp before narrowing integers.
     pub(crate) fn update_settings(&mut self, values: &serde_json::Value) {
         self.revision = self.revision.wrapping_add(1);
+        self.last_charge = None;
         if let Some(enabled) = values["enabled"].as_bool() {
             self.enabled = enabled;
         }

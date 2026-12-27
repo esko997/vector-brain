@@ -4,6 +4,9 @@
 //! WireOS syscon/src/analog.cpp counts five minutes above ADC_VOLTS(4.075)
 //! before cutoff, with an extra shortcut on arrival. A disabled charger or
 //! heat can also cause cutoff. Never use that shortcut as evidence here.
+mod progress;
+pub(crate) use progress::{Phase, Progress};
+
 use super::{full_float, CHARGING, DISCONNECTED, ON_CHARGER};
 use crate::config::MappingSchedule;
 use vector_proto::TelemetryFrame;
@@ -164,6 +167,57 @@ mod tests {
         }
         w
     }
+    #[test]
+    fn progress_is_ephemeral_and_follows_the_actual_evidence() {
+        use crate::state::AutonomyMode::{Charging, Idle};
+        let mut sched = MappingSchedule {
+            enabled: true,
+            short_survey: true,
+            last_run_ms: 1,
+            interval_mins: 90,
+            ..Default::default()
+        };
+        let mut w = watch_until(300_000);
+        let last_high = w.as_ref().unwrap().progress(&sched).unwrap();
+        assert_eq!(last_high.phase, Phase::High);
+        assert_eq!(last_high.high_s, 299);
+        for now in (300_000..=330_000).step_by(100) {
+            let v = Recharge::measured(&mut w, &sched, 0, now, &float(now));
+            let p = w.as_ref().unwrap().progress(&sched).unwrap();
+            assert_eq!(p.phase == Phase::Observed, v.is_some());
+            assert_eq!(p.high_s, 300);
+            assert_eq!(p.since_cutoff_s, Some((now - 300_000) / 1000));
+            assert!(p.expires_before_interval);
+            sched.last_charge = Some(p);
+        }
+        let now = 330_000;
+        let t = float(now);
+        let check = |s: &MappingSchedule| s.charge_progress(now, Charging, true, 0, &t);
+        assert_eq!(check(&sched).unwrap().remaining_s, Some(1770));
+        assert!(sched.charge_progress(now, Charging, true, 1, &t).is_none());
+        assert!(sched.charge_progress(now, Idle, true, 0, &t).is_none());
+        assert!(sched
+            .charge_progress(now + 351, Charging, true, 0, &t)
+            .is_none());
+        assert!(sched.charge_progress(now, Charging, false, 0, &t).is_none());
+        assert!(sched
+            .charge_progress(now, Charging, true, 0, &high(now))
+            .is_none());
+        let serialized = serde_json::to_value(&sched).unwrap();
+        assert!(serialized.get("last_charge").is_none());
+        assert!(check(&serde_json::from_value(serialized).unwrap()).is_none());
+        sched.interval_mins = 20;
+        assert!(
+            !w.as_ref()
+                .unwrap()
+                .progress(&sched)
+                .unwrap()
+                .expires_before_interval
+        );
+        sched.update_settings(&serde_json::json!({"last_charge":{"phase":"observed"}}));
+        assert!(check(&sched).is_none());
+    }
+
     #[test]
     fn observed_charge_returns_its_minimum_after_the_float_settles_and_expires() {
         let mut w = watch_until(300_000);

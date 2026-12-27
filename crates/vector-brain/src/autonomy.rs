@@ -665,6 +665,7 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                 let measured = crate::power::recharge::Recharge::measured(
                     &mut recharge, &sched, mission_ticket, now_epoch, &telem,
                 );
+                sched.last_charge = recharge.as_ref().and_then(|watch| watch.progress(&sched));
                 let voltage = crate::power::schedule_voltage(&telem).or(measured);
                 if guard.is_none()
                     && *state.mode.read().await == mode
@@ -673,6 +674,7 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                         sched.due_to_launch(now_epoch, local_hour, power_verified, v)
                     }) {
                     sched.last_run_ms = now_epoch;
+                    sched.last_charge = None;
                     let timing = (sched.max_run_mins, sched.silent_night_mode,
                         sched.short_survey.then_some(sched.revision));
                     drop(sched);

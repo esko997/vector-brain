@@ -298,10 +298,32 @@ async fn metrics(State(state): State<Shared>) -> String {
     };
     let active = state.journal.mission.lock().await.is_some();
     let online = state.body_connected().await;
+    let schedule = state.schedule.read().await.clone();
+    let mode = *state.mode.read().await;
     let t = state.telemetry.read().await;
+    let watch = schedule.charge_progress(
+        crate::state::now_ms(),
+        mode,
+        online,
+        state
+            .journal
+            .stop_count
+            .load(std::sync::atomic::Ordering::SeqCst),
+        &t,
+    );
     let mut out = String::new();
     for (key, typ, value) in [
         ("travel_meters_total", "counter", stats.travel_mm / 1000.),
+        (
+            "mapping_schedule_enabled",
+            "gauge",
+            u8::from(schedule.enabled) as f64,
+        ),
+        (
+            "scheduled_returns_total",
+            "counter",
+            schedule.completed_runs as f64,
+        ),
         ("stuck_events_total", "counter", stats.stuck as f64),
         ("dock_attempts_total", "counter", stats.dock_attempts as f64),
         (
@@ -326,6 +348,24 @@ async fn metrics(State(state): State<Shared>) -> String {
     if online && age.is_some_and(|t| t < 1.) {
         for (key, value) in [
             ("on_charger", u8::from(t.on_charger) as f64),
+            ("recharge_tracking", u8::from(watch.is_some()) as f64),
+            (
+                "recharge_observed",
+                u8::from(watch.is_some_and(|v| v.phase == crate::power::recharge::Phase::Observed))
+                    as f64,
+            ),
+            (
+                "recharge_high_seconds",
+                watch.map_or(0., |v| v.high_s as f64),
+            ),
+            (
+                "recharge_remaining_seconds",
+                watch.and_then(|v| v.remaining_s).unwrap_or(0) as f64,
+            ),
+            (
+                "recharge_expires_before_interval",
+                u8::from(watch.is_some_and(|v| v.expires_before_interval)) as f64,
+            ),
             ("charger_volts", t.charger_volts as f64),
             ("reported_battery_volts", t.battery_volts as f64),
             ("body_temperature_celsius", t.body_temp_c as f64),
