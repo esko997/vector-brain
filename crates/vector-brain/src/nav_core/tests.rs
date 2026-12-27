@@ -529,3 +529,37 @@ fn spin_waits_for_two_fresh_quiet_packets_and_fails_closed_on_timeout() {
     step(&mut c, 530, &t, &v);
     assert_eq!(c.stage, DockStage::BackingOntoDock);
 }
+
+#[test]
+fn reverse_trim_only_learns_on_new_moving_floor_samples() {
+    let mut c = DockingController {
+        active: true,
+        stage: DockStage::BackingOntoDock,
+        spin_target_yaw: 0.065,
+        rev_start_enc: Some([0, 0]),
+        ..Default::default()
+    };
+    let mut t = TelemetryFrame::default();
+    t.cliffs = [600; 4];
+    t.encoders[0].pos = -100;
+    t.encoders[1].pos = 100;
+    let v = VisionOverlay::default();
+    for i in 1..=15 {
+        t.seq = i;
+        t.encoders[0].pos -= 45;
+        t.encoders[1].pos += 45;
+        let a = step(&mut c, i as u64 * 100, &t, &v);
+        let (l, r, ..) = a.motors.unwrap();
+        assert!(l < r);
+        let saved = c.rev_trim;
+        assert!(saved > 0. && saved <= 0.062);
+        step(&mut c, i as u64 * 100 + 2, &t, &v);
+        assert_eq!(saved, c.rev_trim);
+    }
+    assert_eq!(c.rev_trim, 0.062);
+    t.seq += 1;
+    t.cliffs[2] = 125;
+    c.spin_target_yaw = -0.04;
+    step(&mut c, 1600, &t, &v);
+    assert_eq!(c.rev_trim, 0.062);
+}

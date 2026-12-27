@@ -384,6 +384,8 @@ pub struct DockingController {
     rev_start_enc: Option<[i32; 2]>,
     roll_brake: Option<(u64, u32, u64)>,
     rev_max_mm: f32,
+    rev_trim: f32,
+    rev_trim_seq: Option<u32>,
     rev_anchor_enc: Option<[i32; 2]>,
     rev_l_progress_ms: u64,
     rev_r_progress_ms: u64,
@@ -426,6 +428,8 @@ impl Default for DockingController {
             rev_start_enc: None,
             roll_brake: None,
             rev_max_mm: 270.0,
+            rev_trim: 0.0,
+            rev_trim_seq: None,
             rev_anchor_enc: None,
             rev_l_progress_ms: 0,
             rev_r_progress_ms: 0,
@@ -1071,7 +1075,7 @@ impl DockingController {
                     act.stop_motors = true;
                     return act;
                 }
-                if err.abs() < 0.041 {
+                if err.abs() < 0.047 {
                     // Confirm at rest on a different body packet. Never trade
                     // an approaching deadline for extra heading tolerance.
                     let (seq, ts) = *self.still_at.get_or_insert((telem.seq, telem.timestamp_ms));
@@ -1084,6 +1088,8 @@ impl DockingController {
                     self.stage_since_ms = now_ms;
                     let enc_now = [telem.encoders[0].pos, telem.encoders[1].pos];
                     self.rev_start_enc = Some(enc_now);
+                    self.rev_trim = 0.0;
+                    self.rev_trim_seq = None;
                     self.roll_brake = None;
                     // Cap blind reverse travel tightly to standoff + 85mm (max 300mm) so a
                     // missed dock entry NEVER backs 20cm past the charger under nearby furniture!
@@ -1100,8 +1106,11 @@ impl DockingController {
                 } else if err.abs() < 0.30 {
                     self.still_at = None;
                     let s = err.signum();
-                    let ttl = if err.abs() < 0.095 { 55 } else { 95 };
-                    let spd = (0.415 * batt_boost).min(0.55);
+                    // The fine pulse needs to span less than twice the
+                    // acceptance angle, or the controller oscillates across it.
+                    let fine = err.abs() < 0.135;
+                    let ttl = if fine { 50 } else { 90 };
+                    let spd = (if fine { 0.375 } else { 0.415 } * batt_boost).min(0.53);
                     act.motors = Some((-spd * s, spd * s, 0.0, 0.0, ttl));
                     self.settle_after_ms = now_ms + 180;
                 } else {
@@ -1280,7 +1289,17 @@ impl DockingController {
                     act.motors = Some((-b + 0.07 * wig, -b - 0.07 * wig, 0.0, 0.0, 200));
                 } else {
                     let yaw_err = normalize_angle(self.spin_target_yaw - pose.yaw_rad);
-                    let yaw_corr = (yaw_err * 0.45).clamp(-0.10, 0.10);
+                    // Unequal treads create steady-state yaw error under
+                    // proportional steering alone. Learn a bounded correction
+                    // from distinct moving samples before either rear sensor
+                    // reaches the tray. Freeze the estimate on the ramp.
+                    if self.rev_trim_seq != Some(telem.seq) && clear_floor
+                        && rev_traveled_mm > 3.0 && !left_stalled && !right_stalled
+                        && yaw_err.abs() < 0.13 {
+                        self.rev_trim_seq = Some(telem.seq);
+                        self.rev_trim = (self.rev_trim + 0.14 * yaw_err).clamp(-0.062, 0.062);
+                    }
+                    let yaw_corr = (yaw_err * 1.10 + self.rev_trim).clamp(-0.10, 0.10);
                     // Firm reverse (-0.52) to climb the charger's front ramp lip cleanly!
                     let base_rev = (0.52 * batt_boost).min(0.62);
                     act.motors = Some((
