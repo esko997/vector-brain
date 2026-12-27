@@ -57,7 +57,11 @@ impl CaptureHistory {
         let Some(settled) = first.checked_sub(250) else {
             return false;
         };
-        let start = first - 70;
+        // Vector-body can request a 90 ms exposure in a dark room.
+        // acquired_ms records buffer access, not shutter opening. Include
+        // the full requested interval and a short margin. The exact sensor
+        // readout delay is unknown, so still check the pixels separately.
+        let start = first - 100;
         if last <= first || last - first > 350 {
             return false;
         }
@@ -108,6 +112,25 @@ impl CaptureHistory {
 mod tests {
     use super::*;
     use FlashlightMode::{FullWhite, Off};
+
+    #[test]
+    fn check_for_motion_during_the_start_of_a_long_exposure() {
+        // Capture at 625 ms. A wheel step finished by 550 ms can still
+        // have occurred after the shutter opened at 535 ms.
+        for moving in [false, true] {
+            let mut h = CaptureHistory::default();
+            for ms in (0..=900).step_by(50) {
+                let pos = if moving && ms >= 550 {
+                    [2, -2, 0, 0]
+                } else {
+                    [0; 4]
+                };
+                h.record(ms, pos, 0., 0., FullWhite, true);
+            }
+            assert_eq!(h.permits(625, 825), !moving);
+            assert!(h.permits(650, 850));
+        }
+    }
 
     #[test]
     fn arrival_after_a_stop_cannot_hide_motion_during_exposure() {
