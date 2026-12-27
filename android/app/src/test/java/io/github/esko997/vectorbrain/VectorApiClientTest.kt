@@ -1,11 +1,13 @@
 package io.github.esko997.vectorbrain
 
 import io.github.esko997.vectorbrain.data.VectorApiClient
+import io.github.esko997.vectorbrain.protocol.WorldPoint
 import kotlinx.coroutines.runBlocking
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -86,5 +88,75 @@ class VectorApiClientTest {
         val resetReq = server.takeRequest()
         assertEquals("/api/map/reset", resetReq.path)
         assertTrue(resetReq.body.readUtf8().contains("\"scope\":\"full\""))
+    }
+
+    @Test
+    fun mapAndRoutesJournalAnchorPreviewSaveStartDeleteStop() = runBlocking {
+        val base = server.url("").toString().trimEnd('/')
+
+        server.enqueue(
+            MockResponse()
+                .setHeader("Content-Type", "application/json")
+                .setBody("""{"version":1,"epoch":3,"window":"7d","cell_mm":80,"cells":[],"trail":[],"events":[],"stats":{"travel_mm":500},"landmarks":[],"routes":[],"active":null}"""),
+        )
+        val j = client.fetchJournal(base, "7d").getOrThrow()
+        assertEquals(3, j.epoch)
+        assertEquals("/api/journal?window=7d", server.takeRequest().path)
+
+        // Pin & unpin landmark
+        server.enqueue(MockResponse().setHeader("Content-Type", "application/json").setBody("""{"ok":true}"""))
+        assertTrue(client.anchorLandmark(base, epoch = 3, id = "hall", xMm = 250f, yMm = 40f).getOrThrow().ok)
+        val pinReq = server.takeRequest()
+        assertEquals("/api/journal/anchor", pinReq.path)
+        val pinBody = pinReq.body.readUtf8()
+        assertTrue(pinBody.contains("\"epoch\":3") && pinBody.contains("\"id\":\"hall\"") && pinBody.contains("250"))
+
+        server.enqueue(MockResponse().setHeader("Content-Type", "application/json").setBody("""{"ok":true}"""))
+        assertTrue(client.anchorLandmark(base, epoch = 3, id = "hall", xMm = null, yMm = null).getOrThrow().ok)
+        val unpinReq = server.takeRequest()
+        val unpinBody = unpinReq.body.readUtf8()
+        assertTrue(unpinBody.contains("\"x_mm\":null") && unpinBody.contains("\"y_mm\":null"))
+
+        // Preview, save, confirmed start, error surface, delete, stop
+        server.enqueue(
+            MockResponse()
+                .setHeader("Content-Type", "application/json")
+                .setBody("""{"ok":true,"path":[{"x_mm":0,"y_mm":0},{"x_mm":300,"y_mm":100}],"length_mm":316.2}"""),
+        )
+        val prev = client.previewRoute(base, 3, listOf(WorldPoint(300f, 100f)), returnHome = true, name = "Window").getOrThrow()
+        assertTrue(prev.ok)
+        assertEquals(2, prev.path.size)
+        assertEquals("/api/routes/preview", server.takeRequest().path)
+
+        server.enqueue(
+            MockResponse()
+                .setHeader("Content-Type", "application/json")
+                .setBody("""{"ok":true,"route":{"id":1,"name":"Window","points":[{"x_mm":300,"y_mm":100}],"return_home":true}}"""),
+        )
+        val saved = client.saveRoute(base, 3, "Window", listOf(WorldPoint(300f, 100f)), returnHome = true).getOrThrow()
+        assertTrue(saved.ok)
+        assertEquals(1, saved.route?.id)
+        assertEquals("/api/routes/save", server.takeRequest().path)
+
+        server.enqueue(
+            MockResponse()
+                .setHeader("Content-Type", "application/json")
+                .setBody("""{"ok":false,"error":"robot blocked by cliff"}"""),
+        )
+        val started = client.startSavedRoute(base, epoch = 3, id = 1, confirm = true).getOrThrow()
+        assertFalse(started.ok)
+        assertEquals("robot blocked by cliff", started.error)
+        val startReq = server.takeRequest()
+        assertEquals("/api/routes/start", startReq.path)
+        val startBody = startReq.body.readUtf8()
+        assertTrue(startBody.contains("\"confirm\":true") && startBody.contains("\"id\":1") && startBody.contains("\"epoch\":3"))
+
+        server.enqueue(MockResponse().setHeader("Content-Type", "application/json").setBody("""{"ok":true}"""))
+        assertTrue(client.deleteRoute(base, epoch = 3, id = 1).getOrThrow().ok)
+        assertEquals("/api/routes/delete", server.takeRequest().path)
+
+        server.enqueue(MockResponse().setHeader("Content-Type", "application/json").setBody("""{"ok":true}"""))
+        assertTrue(client.stopRoute(base).getOrThrow().ok)
+        assertEquals("/api/routes/stop", server.takeRequest().path)
     }
 }

@@ -24,6 +24,7 @@ import androidx.compose.material.icons.automirrored.rounded.Chat
 import androidx.compose.material.icons.rounded.FlashlightOn
 import androidx.compose.material.icons.rounded.Gamepad
 import androidx.compose.material.icons.rounded.Map
+import androidx.compose.material.icons.rounded.Route
 import androidx.compose.material.icons.rounded.Sensors
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.Icon
@@ -35,9 +36,11 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -58,6 +61,7 @@ import io.github.esko997.vectorbrain.ui.components.CockpitActionButton
 import io.github.esko997.vectorbrain.ui.components.DriveDeckCard
 import io.github.esko997.vectorbrain.ui.components.EmotionsCard
 import io.github.esko997.vectorbrain.ui.components.LogStreamCard
+import io.github.esko997.vectorbrain.ui.components.MapRoutesPage
 import io.github.esko997.vectorbrain.ui.components.PillTone
 import io.github.esko997.vectorbrain.ui.components.ServerSettingsDialog
 import io.github.esko997.vectorbrain.ui.components.StatusPill
@@ -72,11 +76,13 @@ fun CockpitScreen(viewModel: CockpitViewModel) {
     val state by viewModel.ui.collectAsState()
     var compactTab by remember { mutableIntStateOf(0) }
     var expandedRightTab by remember { mutableIntStateOf(0) }
+    var expandedShowMapRoutes by remember { mutableStateOf(false) }
 
     val compactTabs = remember {
         listOf(
             CompactTab("Drive", Icons.Rounded.Gamepad),
             CompactTab("Map", Icons.Rounded.Map),
+            CompactTab("Routes", Icons.Rounded.Route),
             CompactTab("Voice", Icons.AutoMirrored.Rounded.Chat),
             CompactTab("Sensors", Icons.Rounded.Sensors),
         )
@@ -88,6 +94,11 @@ fun CockpitScreen(viewModel: CockpitViewModel) {
             .background(CockpitColors.Bg),
     ) {
         val isExpanded = maxWidth >= 600.dp // Z Fold 8 unfolded inner screen vs folded cover screen
+        val mapRoutesVisible = if (isExpanded) expandedShowMapRoutes else compactTab == 2
+
+        LaunchedEffect(mapRoutesVisible) {
+            viewModel.setMapRoutesVisible(mapRoutesVisible)
+        }
 
         Scaffold(
             containerColor = CockpitColors.Bg,
@@ -95,6 +106,11 @@ fun CockpitScreen(viewModel: CockpitViewModel) {
                 CockpitHeader(
                     state = state,
                     isExpanded = isExpanded,
+                    showingMapRoutes = expandedShowMapRoutes,
+                    onToggleMapRoutes = {
+                        if (!expandedShowMapRoutes) viewModel.stopDriveImmediate()
+                        expandedShowMapRoutes = !expandedShowMapRoutes
+                    },
                     onCycleFlashlight = viewModel::cycleFlashlight,
                     onToggleQuiet = viewModel::toggleQuiet,
                     onOpenSettings = viewModel::openServerDialog,
@@ -150,14 +166,34 @@ fun CockpitScreen(viewModel: CockpitViewModel) {
                     }
 
                     if (isExpanded) {
-                        ExpandedFoldCockpit(
+                        if (expandedShowMapRoutes) {
+                            MapRoutesPage(
+                                state = state,
+                                isExpanded = true,
+                                viewModel = viewModel,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(10.dp),
+                            )
+                        } else {
+                            ExpandedFoldCockpit(
+                                state = state,
+                                rightSubTab = expandedRightTab,
+                                onSelectRightSubTab = { expandedRightTab = it },
+                                viewModel = viewModel,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(10.dp),
+                            )
+                        }
+                    } else if (compactTab == 2) {
+                        MapRoutesPage(
                             state = state,
-                            rightSubTab = expandedRightTab,
-                            onSelectRightSubTab = { expandedRightTab = it },
+                            isExpanded = false,
                             viewModel = viewModel,
                             modifier = Modifier
                                 .fillMaxSize()
-                                .padding(10.dp),
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
                         )
                     } else {
                         CompactCoverCockpit(
@@ -209,6 +245,8 @@ fun CockpitScreen(viewModel: CockpitViewModel) {
 private fun CockpitHeader(
     state: CockpitUiState,
     isExpanded: Boolean,
+    showingMapRoutes: Boolean,
+    onToggleMapRoutes: () -> Unit,
     onCycleFlashlight: () -> Unit,
     onToggleQuiet: () -> Unit,
     onOpenSettings: () -> Unit,
@@ -273,6 +311,11 @@ private fun CockpitHeader(
                 Spacer(modifier = Modifier.weight(1f))
 
                 if (isExpanded) {
+                    CockpitActionButton(
+                        text = if (showingMapRoutes) "Cockpit" else "Map & Routes",
+                        active = showingMapRoutes,
+                        onClick = onToggleMapRoutes,
+                    )
                     CockpitActionButton(
                         text = "Light: ${state.status.flashlightPolicy}",
                         active = state.status.flashlightPolicy != "off",
@@ -545,7 +588,7 @@ private fun CompactCoverCockpit(
                     onSay = viewModel::sayVector,
                 )
             }
-            2 -> { // Voice & Log
+            3 -> { // Voice & Log
                 AutonomyAndVoiceCard(
                     currentMode = state.status.mode,
                     capabilities = state.capabilities,
@@ -565,7 +608,7 @@ private fun CompactCoverCockpit(
                     listHeight = 320.dp,
                 )
             }
-            else -> { // Sensors
+            else -> { // Sensors (tab 4)
                 TelemetryCard(
                     status = state.status,
                     capabilities = state.capabilities,

@@ -182,6 +182,7 @@ data class FeatureFlags(
     @SerialName("dock_stats") val dockStats: Boolean = true,
     @SerialName("battery_gauge") val batteryGauge: Boolean = true,
     @SerialName("map_reset") val mapReset: Boolean = true,
+    @SerialName("map_routes") val mapRoutes: Boolean = false,
     val ask: Boolean = true,
     val say: Boolean = true,
 )
@@ -336,6 +337,100 @@ data class ScheduleResponse(
     val ok: Boolean = true,
     val schedule: MappingSchedule = MappingSchedule(),
     @SerialName("dock_stats") val dockStats: DockStats = DockStats(),
+)
+
+@Serializable
+data class WorldPoint(
+    @SerialName("x_mm") val xMm: Float = 0f,
+    @SerialName("y_mm") val yMm: Float = 0f,
+)
+
+@Serializable
+data class JournalCell(
+    @SerialName("x_mm") val xMm: Float = 0f,
+    @SerialName("y_mm") val yMm: Float = 0f,
+    @SerialName("travel_mm") val travelMm: Float = 0f,
+    val visits: Int = 0,
+    val stuck: Int = 0,
+)
+
+@Serializable
+data class JournalEvent(
+    @SerialName("at_ms") val atMs: Long = 0L,
+    @SerialName("x_mm") val xMm: Float? = null,
+    @SerialName("y_mm") val yMm: Float? = null,
+    val kind: String = "",
+    val detail: String = "",
+)
+
+@Serializable
+data class JournalStats(
+    @SerialName("travel_mm") val travelMm: Float = 0f,
+    val stuck: Int = 0,
+    @SerialName("dock_attempts") val dockAttempts: Int = 0,
+    @SerialName("dock_successes") val dockSuccesses: Int = 0,
+    @SerialName("since_ms") val sinceMs: Long = 0L,
+)
+
+@Serializable
+data class WalkthroughLandmark(
+    val id: String = "",
+    val label: String = "",
+    @SerialName("at_s") val atS: Float = 0f,
+    val x: Float = 0.5f,
+    val y: Float = 0.5f,
+    val kind: String = "place",
+    @SerialName("x_mm") val xMm: Float? = null,
+    @SerialName("y_mm") val yMm: Float? = null,
+) {
+    val isMapped: Boolean get() = xMm != null && yMm != null
+}
+
+@Serializable
+data class SavedRoute(
+    val id: Int = 0,
+    val name: String = "",
+    val points: List<WorldPoint> = emptyList(),
+    @SerialName("return_home") val returnHome: Boolean = true,
+)
+
+@Serializable
+data class ActiveRouteStatus(
+    val id: Int = 0,
+    val name: String = "",
+    val index: Int = 0,
+    val total: Int = 0,
+    val phase: String = "",
+)
+
+@Serializable
+data class JournalResponse(
+    val version: Int = 1,
+    val epoch: Int = 1,
+    val window: String = "all",
+    @SerialName("cell_mm") val cellMm: Float = 80f,
+    val cells: List<JournalCell> = emptyList(),
+    val trail: List<WorldPoint> = emptyList(),
+    val events: List<JournalEvent> = emptyList(),
+    val stats: JournalStats = JournalStats(),
+    val landmarks: List<WalkthroughLandmark> = emptyList(),
+    val routes: List<SavedRoute> = emptyList(),
+    val active: ActiveRouteStatus? = null,
+)
+
+@Serializable
+data class RouteSaveResponse(
+    val ok: Boolean = false,
+    val route: SavedRoute? = null,
+    val error: String? = null,
+)
+
+@Serializable
+data class RoutePreviewResponse(
+    val ok: Boolean = false,
+    val path: List<WorldPoint> = emptyList(),
+    @SerialName("length_mm") val lengthMm: Float = 0f,
+    val error: String? = null,
 )
 
 @Serializable

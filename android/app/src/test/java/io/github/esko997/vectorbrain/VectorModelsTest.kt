@@ -3,10 +3,14 @@ package io.github.esko997.vectorbrain
 import io.github.esko997.vectorbrain.protocol.BatteryStatus
 import io.github.esko997.vectorbrain.protocol.CapabilitiesResponse
 import io.github.esko997.vectorbrain.protocol.CockpitWsEvent
+import io.github.esko997.vectorbrain.protocol.JournalResponse
 import io.github.esko997.vectorbrain.protocol.MapSummary
+import io.github.esko997.vectorbrain.protocol.RoutePreviewResponse
+import io.github.esko997.vectorbrain.protocol.RouteSaveResponse
 import io.github.esko997.vectorbrain.protocol.StatusResponse
 import io.github.esko997.vectorbrain.protocol.VectorJson
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -124,5 +128,62 @@ class VectorModelsTest {
         assertEquals("charger_overheat", chargerHot.warning)
         assertNull(chargerHot.percent)
         assertNull(chargerHot.estRuntimeMins)
+    }
+
+    @Test
+    fun decodesJournalRoutesAndCapabilitiesCompatibility() {
+        val legacyCaps = VectorJson.decodeFromString<CapabilitiesResponse>(
+            """{"api_version":1,"features":{"keepout_lines":true}}""",
+        )
+        assertFalse(legacyCaps.features.mapRoutes)
+
+        val newCaps = VectorJson.decodeFromString<CapabilitiesResponse>(
+            """{"api_version":1,"features":{"keepout_lines":true,"map_routes":true}}""",
+        )
+        assertTrue(newCaps.features.mapRoutes)
+
+        val journalJson = """
+            {
+              "version":1,"epoch":2,"window":"all","cell_mm":80,
+              "cells":[{"x_mm":40,"y_mm":40,"travel_mm":100,"visits":4,"stuck":1}],
+              "trail":[{"x_mm":100,"y_mm":50}],
+              "events":[{"at_ms":123,"x_mm":100,"y_mm":40,"kind":"stall","detail":"wheel slip"}],
+              "stats":{"travel_mm":1200,"stuck":1,"dock_attempts":4,"dock_successes":2,"since_ms":123},
+              "landmarks":[
+                {"id":"hall","label":"Hallway","at_s":26,"x":0.4,"y":0.2,"kind":"place","x_mm":null,"y_mm":null},
+                {"id":"dock","label":"Dock","at_s":0,"x":0.1,"y":0.9,"kind":"dock","x_mm":0,"y_mm":0}
+              ],
+              "routes":[{"id":1,"name":"Window","points":[{"x_mm":300,"y_mm":100}],"return_home":true}],
+              "active":{"id":1,"name":"Window","index":0,"total":2,"phase":"following"}
+            }
+        """.trimIndent()
+        val journal = VectorJson.decodeFromString<JournalResponse>(journalJson)
+        assertEquals(2, journal.epoch)
+        assertEquals(80f, journal.cellMm, 1e-3f)
+        assertEquals(1, journal.cells.size)
+        assertEquals(4, journal.cells[0].visits)
+        assertEquals(1, journal.events.size)
+        assertEquals("stall", journal.events[0].kind)
+        assertEquals(1200f, journal.stats.travelMm, 1e-3f)
+        assertEquals(2, journal.landmarks.size)
+        assertFalse(journal.landmarks[0].isMapped)
+        assertTrue(journal.landmarks[1].isMapped)
+        assertEquals(1, journal.routes.size)
+        assertEquals("Window", journal.routes[0].name)
+        assertEquals("following", journal.active?.phase)
+
+        val saveResp = VectorJson.decodeFromString<RouteSaveResponse>(
+            """{"ok":true,"route":{"id":3,"name":"Patrol","points":[{"x_mm":250,"y_mm":50}],"return_home":false}}""",
+        )
+        assertTrue(saveResp.ok)
+        assertEquals(3, saveResp.route?.id)
+        assertFalse(saveResp.route?.returnHome ?: true)
+
+        val prevResp = VectorJson.decodeFromString<RoutePreviewResponse>(
+            """{"ok":true,"path":[{"x_mm":0,"y_mm":0},{"x_mm":300,"y_mm":100}],"length_mm":1234}""",
+        )
+        assertTrue(prevResp.ok)
+        assertEquals(2, prevResp.path.size)
+        assertEquals(1234f, prevResp.lengthMm, 1e-3f)
     }
 }

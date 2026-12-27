@@ -1,0 +1,1529 @@
+package io.github.esko997.vectorbrain.ui.components
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import io.github.esko997.vectorbrain.data.DriveMath
+import io.github.esko997.vectorbrain.data.MapRoutesLogic
+import io.github.esko997.vectorbrain.data.RouteDraftState
+import io.github.esko997.vectorbrain.protocol.ActiveRouteStatus
+import io.github.esko997.vectorbrain.protocol.JournalResponse
+import io.github.esko997.vectorbrain.protocol.MapSummary
+import io.github.esko997.vectorbrain.protocol.SavedRoute
+import io.github.esko997.vectorbrain.protocol.StatusResponse
+import io.github.esko997.vectorbrain.protocol.WalkthroughLandmark
+import io.github.esko997.vectorbrain.ui.CockpitUiState
+import io.github.esko997.vectorbrain.ui.CockpitViewModel
+import io.github.esko997.vectorbrain.ui.theme.CockpitColors
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+@Composable
+fun MapRoutesPage(
+    state: CockpitUiState,
+    isExpanded: Boolean,
+    viewModel: CockpitViewModel,
+    modifier: Modifier = Modifier,
+) {
+    var showTravelHeat by remember { mutableStateOf(true) }
+    var showStuckHeat by remember { mutableStateOf(true) }
+    var showTrail by remember { mutableStateOf(true) }
+    var showMappedLandmarks by remember { mutableStateOf(true) }
+    var rightTab by remember { mutableIntStateOf(0) } // 0=Routes, 1=Landmarks, 2=Activity
+    var confirmStartRoute by remember { mutableStateOf<SavedRoute?>(null) }
+    var confirmDeleteRoute by remember { mutableStateOf<SavedRoute?>(null) }
+
+    val blockedReason = MapRoutesLogic.computeBlockedReason(state.serverReachable, state.status)
+    val mapRoutesSupported = state.capabilities.features.mapRoutes && !state.journalUnsupported
+    val journal = state.journal
+
+    Column(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        // Older server graceful notice
+        if (!mapRoutesSupported) {
+            NoticeBanner(
+                title = "Stored 2D map only (older server)",
+                detail = "This vector-brain server does not advertise features.map_routes yet. Pan/zoom map inspection still works; upgrade server for heatmaps, landmarks, and saved routes.",
+                tone = PillTone.Neutral,
+            )
+        }
+
+        // Link / blocked warning banner
+        if (blockedReason != null) {
+            NoticeBanner(
+                title = blockedReason,
+                detail = "Route start is disabled until Vector is connected and clear of safety/battery blocks.",
+                tone = PillTone.Warn,
+            )
+        }
+
+        // Mutation / API error banner
+        state.journalError?.let { err ->
+            NoticeBanner(
+                title = "Map & Routes error",
+                detail = err,
+                tone = PillTone.Bad,
+                actionText = "Dismiss",
+                onAction = viewModel::dismissJournalError,
+            )
+        }
+
+        // Active running route banner with instant STOP
+        journal?.active?.let { active ->
+            ActiveRouteBanner(
+                active = active,
+                inFlight = state.routeMutationInFlight,
+                onStop = viewModel::stopActiveRoute,
+            )
+        }
+
+        if (isExpanded) {
+            // Unfolded Z Fold 8 Dual-Pane Map & Routes Studio
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .weight(1.15f)
+                        .fillMaxHeight()
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    StoredMapRoutesCanvasCard(
+                        map = state.map,
+                        mapBitmap = state.mapBitmap,
+                        journal = journal,
+                        routeDraft = state.routeDraft,
+                        pinningLandmarkId = state.pinningLandmarkId,
+                        mapRoutesSupported = mapRoutesSupported,
+                        journalWindow = state.journalWindow,
+                        showTravelHeat = showTravelHeat,
+                        showStuckHeat = showStuckHeat,
+                        showTrail = showTrail,
+                        showMappedLandmarks = showMappedLandmarks,
+                        onToggleTravel = { showTravelHeat = !showTravelHeat },
+                        onToggleStuck = { showStuckHeat = !showStuckHeat },
+                        onToggleTrail = { showTrail = !showTrail },
+                        onToggleLandmarks = { showMappedLandmarks = !showMappedLandmarks },
+                        onSelectWindow = viewModel::setJournalWindow,
+                        onTapWorld = { xMm, yMm ->
+                            if (state.pinningLandmarkId != null) {
+                                viewModel.pinLandmarkAt(xMm, yMm)
+                            } else if (mapRoutesSupported) {
+                                viewModel.addRoutePoint(xMm, yMm)
+                            }
+                        },
+                        onUndoPoint = viewModel::undoRoutePoint,
+                        onClearPoints = viewModel::clearRouteDraft,
+                        onCancelPin = viewModel::cancelPinLandmark,
+                    )
+                }
+
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    MapRoutesSubTabs(
+                        selected = rightTab,
+                        routesCount = journal?.routes?.size ?: 0,
+                        landmarksCount = journal?.landmarks?.size ?: 0,
+                        eventsCount = journal?.events?.size ?: 0,
+                        onSelect = { rightTab = it },
+                    )
+                    when (rightTab) {
+                        0 -> RoutesEditorAndListCard(
+                            draft = state.routeDraft,
+                            savedRoutes = journal?.routes.orEmpty(),
+                            activeRoute = journal?.active,
+                            mapRoutesSupported = mapRoutesSupported,
+                            inFlight = state.routeMutationInFlight,
+                            serverReachable = state.serverReachable,
+                            status = state.status,
+                            onNameChange = viewModel::setRouteName,
+                            onReturnHomeChange = viewModel::setRouteReturnHome,
+                            onUndo = viewModel::undoRoutePoint,
+                            onClear = viewModel::clearRouteDraft,
+                            onPreview = viewModel::previewRouteDraft,
+                            onSave = viewModel::saveRouteDraft,
+                            onLoadRoute = viewModel::loadSavedRoute,
+                            onRequestRunRoute = { confirmStartRoute = it },
+                            onRequestDeleteRoute = { confirmDeleteRoute = it },
+                            onStopRoute = viewModel::stopActiveRoute,
+                        )
+                        1 -> WalkthroughLandmarksCard(
+                            landmarks = journal?.landmarks.orEmpty(),
+                            pinningLandmarkId = state.pinningLandmarkId,
+                            mapRoutesSupported = mapRoutesSupported,
+                            inFlight = state.routeMutationInFlight,
+                            onStartPin = viewModel::startPinLandmark,
+                            onCancelPin = viewModel::cancelPinLandmark,
+                            onUnpin = viewModel::unpinLandmark,
+                        )
+                        else -> ActivityDiagnosticsCard(
+                            journal = journal,
+                            state = state,
+                            blockedReason = blockedReason,
+                            onRefresh = viewModel::refreshJournalNow,
+                        )
+                    }
+                }
+            }
+        } else {
+            // Folded Cover Screen single-column layout
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                StoredMapRoutesCanvasCard(
+                    map = state.map,
+                    mapBitmap = state.mapBitmap,
+                    journal = journal,
+                    routeDraft = state.routeDraft,
+                    pinningLandmarkId = state.pinningLandmarkId,
+                    mapRoutesSupported = mapRoutesSupported,
+                    journalWindow = state.journalWindow,
+                    showTravelHeat = showTravelHeat,
+                    showStuckHeat = showStuckHeat,
+                    showTrail = showTrail,
+                    showMappedLandmarks = showMappedLandmarks,
+                    onToggleTravel = { showTravelHeat = !showTravelHeat },
+                    onToggleStuck = { showStuckHeat = !showStuckHeat },
+                    onToggleTrail = { showTrail = !showTrail },
+                    onToggleLandmarks = { showMappedLandmarks = !showMappedLandmarks },
+                    onSelectWindow = viewModel::setJournalWindow,
+                    onTapWorld = { xMm, yMm ->
+                        if (state.pinningLandmarkId != null) {
+                            viewModel.pinLandmarkAt(xMm, yMm)
+                        } else if (mapRoutesSupported) {
+                            viewModel.addRoutePoint(xMm, yMm)
+                        }
+                    },
+                    onUndoPoint = viewModel::undoRoutePoint,
+                    onClearPoints = viewModel::clearRouteDraft,
+                    onCancelPin = viewModel::cancelPinLandmark,
+                )
+
+                MapRoutesSubTabs(
+                    selected = rightTab,
+                    routesCount = journal?.routes?.size ?: 0,
+                    landmarksCount = journal?.landmarks?.size ?: 0,
+                    eventsCount = journal?.events?.size ?: 0,
+                    onSelect = { rightTab = it },
+                )
+
+                when (rightTab) {
+                    0 -> RoutesEditorAndListCard(
+                        draft = state.routeDraft,
+                        savedRoutes = journal?.routes.orEmpty(),
+                        activeRoute = journal?.active,
+                        mapRoutesSupported = mapRoutesSupported,
+                        inFlight = state.routeMutationInFlight,
+                        serverReachable = state.serverReachable,
+                        status = state.status,
+                        onNameChange = viewModel::setRouteName,
+                        onReturnHomeChange = viewModel::setRouteReturnHome,
+                        onUndo = viewModel::undoRoutePoint,
+                        onClear = viewModel::clearRouteDraft,
+                        onPreview = viewModel::previewRouteDraft,
+                        onSave = viewModel::saveRouteDraft,
+                        onLoadRoute = viewModel::loadSavedRoute,
+                        onRequestRunRoute = { confirmStartRoute = it },
+                        onRequestDeleteRoute = { confirmDeleteRoute = it },
+                        onStopRoute = viewModel::stopActiveRoute,
+                    )
+                    1 -> WalkthroughLandmarksCard(
+                        landmarks = journal?.landmarks.orEmpty(),
+                        pinningLandmarkId = state.pinningLandmarkId,
+                        mapRoutesSupported = mapRoutesSupported,
+                        inFlight = state.routeMutationInFlight,
+                        onStartPin = viewModel::startPinLandmark,
+                        onCancelPin = viewModel::cancelPinLandmark,
+                        onUnpin = viewModel::unpinLandmark,
+                    )
+                    else -> ActivityDiagnosticsCard(
+                        journal = journal,
+                        state = state,
+                        blockedReason = blockedReason,
+                        onRefresh = viewModel::refreshJournalNow,
+                    )
+                }
+            }
+        }
+    }
+
+    // Explicit confirmation dialog before starting any SAVED route (no automatic starts!)
+    confirmStartRoute?.let { route ->
+        val previewLen = if (state.routeDraft.editingRouteId == route.id && !state.routeDraft.dirty) {
+            state.routeDraft.previewLengthMm
+        } else {
+            null
+        }
+        AlertDialog(
+            onDismissRequest = { confirmStartRoute = null },
+            containerColor = CockpitColors.Panel,
+            title = {
+                Text(
+                    text = "Confirm Route Start",
+                    color = CockpitColors.Text,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = "Start saved route \"${route.name}\" (#${route.id})?",
+                        color = CockpitColors.Text,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    val returnText = if (route.returnHome) "Yes (returns to dock)" else "No (stops at final waypoint)"
+                    Text(
+                        text = "Waypoints: ${route.points.size} · Return home: $returnText",
+                        color = CockpitColors.Muted,
+                        fontSize = 12.sp,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                    if (previewLen != null) {
+                        Text(
+                            text = "Preview distance: ${MapRoutesLogic.formatDistance(previewLen)}",
+                            color = CockpitColors.Accent,
+                            fontSize = 12.sp,
+                            fontFamily = FontFamily.Monospace,
+                        )
+                    }
+                    Text(
+                        text = "Vector will recheck path planning and local cliff/battery safety before moving.",
+                        color = CockpitColors.Muted,
+                        fontSize = 11.sp,
+                    )
+                }
+            },
+            confirmButton = {
+                CockpitActionButton(
+                    text = "Confirm & Run",
+                    primary = true,
+                    onClick = {
+                        confirmStartRoute = null
+                        viewModel.startConfirmedSavedRoute(route)
+                    },
+                )
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmStartRoute = null }) {
+                    Text("Cancel", color = CockpitColors.Muted)
+                }
+            },
+        )
+    }
+
+    confirmDeleteRoute?.let { route ->
+        AlertDialog(
+            onDismissRequest = { confirmDeleteRoute = null },
+            containerColor = CockpitColors.Panel,
+            title = {
+                Text(
+                    text = "Delete Saved Route",
+                    color = CockpitColors.Text,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            },
+            text = {
+                Text(
+                    text = "Delete saved route \"${route.name}\" (#${route.id})?",
+                    color = CockpitColors.Muted,
+                    fontSize = 12.sp,
+                )
+            },
+            confirmButton = {
+                CockpitActionButton(
+                    text = "Delete",
+                    danger = true,
+                    onClick = {
+                        confirmDeleteRoute = null
+                        viewModel.deleteSavedRoute(route)
+                    },
+                )
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmDeleteRoute = null }) {
+                    Text("Cancel", color = CockpitColors.Muted)
+                }
+            },
+        )
+    }
+}
+
+@Composable
+private fun NoticeBanner(
+    title: String,
+    detail: String,
+    tone: PillTone,
+    actionText: String? = null,
+    onAction: (() -> Unit)? = null,
+) {
+    val bg = when (tone) {
+        PillTone.Bad -> CockpitColors.DangerContainer
+        PillTone.Warn -> CockpitColors.WarnContainer
+        PillTone.Ok -> CockpitColors.AccentContainer
+        PillTone.Neutral -> CockpitColors.Panel
+    }
+    val border = when (tone) {
+        PillTone.Bad -> CockpitColors.DangerBorder
+        PillTone.Warn -> Color(0xFF6B4B10)
+        PillTone.Ok -> CockpitColors.AccentBorder
+        PillTone.Neutral -> CockpitColors.Border
+    }
+    val titleColor = when (tone) {
+        PillTone.Bad -> Color(0xFFFFD0D6)
+        PillTone.Warn -> CockpitColors.Warn
+        PillTone.Ok -> CockpitColors.Accent
+        PillTone.Neutral -> CockpitColors.Text
+    }
+    Surface(
+        shape = RoundedCornerShape(8.dp),
+        color = bg,
+        border = BorderStroke(1.dp, border),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(text = title, color = titleColor, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                Text(text = detail, color = CockpitColors.Muted, fontSize = 11.sp)
+            }
+            if (actionText != null && onAction != null) {
+                Spacer(modifier = Modifier.width(8.dp))
+                CockpitActionButton(text = actionText, onClick = onAction)
+            }
+        }
+    }
+}
+
+@Composable
+private fun ActiveRouteBanner(
+    active: ActiveRouteStatus,
+    inFlight: Boolean,
+    onStop: () -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(8.dp),
+        color = CockpitColors.AccentContainer,
+        border = BorderStroke(1.dp, CockpitColors.AccentBorder),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = "RUNNING ROUTE: ${active.name} (#${active.id})",
+                    color = CockpitColors.Accent,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace,
+                )
+                val step = if (active.total > 0) "${(active.index + 1).coerceAtMost(active.total)}/${active.total}" else "--"
+                Text(
+                    text = "Step $step · phase: ${active.phase.ifBlank { "active" }}",
+                    color = CockpitColors.Text,
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                )
+            }
+            Spacer(modifier = Modifier.width(8.dp))
+            CockpitActionButton(
+                text = "STOP ROUTE",
+                danger = true,
+                enabled = !inFlight,
+                onClick = onStop,
+            )
+        }
+    }
+}
+
+@Composable
+private fun MapRoutesSubTabs(
+    selected: Int,
+    routesCount: Int,
+    landmarksCount: Int,
+    eventsCount: Int,
+    onSelect: (Int) -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        CockpitActionButton(
+            text = "Routes ($routesCount)",
+            active = selected == 0,
+            onClick = { onSelect(0) },
+            modifier = Modifier.weight(1f),
+        )
+        CockpitActionButton(
+            text = "Landmarks ($landmarksCount)",
+            active = selected == 1,
+            onClick = { onSelect(1) },
+            modifier = Modifier.weight(1f),
+        )
+        CockpitActionButton(
+            text = "Activity ($eventsCount)",
+            active = selected == 2,
+            onClick = { onSelect(2) },
+            modifier = Modifier.weight(1f),
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun StoredMapRoutesCanvasCard(
+    map: MapSummary?,
+    mapBitmap: ImageBitmap?,
+    journal: JournalResponse?,
+    routeDraft: RouteDraftState,
+    pinningLandmarkId: String?,
+    mapRoutesSupported: Boolean,
+    journalWindow: String,
+    showTravelHeat: Boolean,
+    showStuckHeat: Boolean,
+    showTrail: Boolean,
+    showMappedLandmarks: Boolean,
+    onToggleTravel: () -> Unit,
+    onToggleStuck: () -> Unit,
+    onToggleTrail: () -> Unit,
+    onToggleLandmarks: () -> Unit,
+    onSelectWindow: (String) -> Unit,
+    onTapWorld: (xMm: Float, yMm: Float) -> Unit,
+    onUndoPoint: () -> Unit,
+    onClearPoints: () -> Unit,
+    onCancelPin: () -> Unit,
+) {
+    var zoom by remember { mutableFloatStateOf(1f) }
+    var pan by remember { mutableStateOf(Offset.Zero) }
+
+    val heading = when {
+        pinningLandmarkId != null -> "TAP MAP TO PIN LANDMARK '$pinningLandmarkId'"
+        mapRoutesSupported -> "STORED MAP (TAP TO ADD WAYPOINTS · PINCH TO ZOOM)"
+        else -> "STORED MAP (PINCH TO ZOOM / DRAG TO PAN)"
+    }
+
+    val dimText = if (map != null) {
+        "${"%.1f".format(Locale.US, map.boundingWidthM)} × ${"%.1f".format(Locale.US, map.boundingHeightM)} m"
+    } else {
+        "0.0 × 0.0 m"
+    }
+
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = CockpitColors.Panel,
+        border = BorderStroke(
+            1.dp,
+            if (pinningLandmarkId != null) CockpitColors.Blue else CockpitColors.Border,
+        ),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = heading,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    letterSpacing = 0.6.sp,
+                    color = if (pinningLandmarkId != null) CockpitColors.Blue else CockpitColors.Muted,
+                    modifier = Modifier.weight(1f),
+                )
+                StatusPill(text = dimText)
+            }
+
+            // Heatmap / overlay toggles & window selector
+            if (mapRoutesSupported) {
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    CockpitActionButton(text = "Travel", active = showTravelHeat, onClick = onToggleTravel)
+                    CockpitActionButton(text = "Stuck", active = showStuckHeat, danger = showStuckHeat, onClick = onToggleStuck)
+                    CockpitActionButton(text = "Trail", active = showTrail, onClick = onToggleTrail)
+                    CockpitActionButton(text = "Landmarks", active = showMappedLandmarks, onClick = onToggleLandmarks)
+                    for (w in listOf("24h", "7d", "all")) {
+                        CockpitActionButton(
+                            text = w,
+                            primary = journalWindow == w,
+                            onClick = { onSelectWindow(w) },
+                        )
+                    }
+                }
+            }
+
+            // Stored Map Canvas
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(1f)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(Color(0xFF070B10))
+                    .pointerInput(map, zoom, pan, pinningLandmarkId, mapRoutesSupported) {
+                        detectTapGestures(
+                            onDoubleTap = {
+                                zoom = 1f
+                                pan = Offset.Zero
+                            },
+                            onTap = { offset ->
+                                val m = map ?: return@detectTapGestures
+                                val w = this.size.width.toFloat().coerceAtLeast(1f)
+                                val h = this.size.height.toFloat().coerceAtLeast(1f)
+                                val cx = w / 2f
+                                val cy = h / 2f
+                                val ux = (offset.x - cx - pan.x) / zoom + cx
+                                val uy = (offset.y - cy - pan.y) / zoom + cy
+                                val nx = (ux / w).coerceIn(0f, 1f)
+                                val ny = (uy / h).coerceIn(0f, 1f)
+                                val (wx, wy) = DriveMath.normalizedToWorldMm(nx, ny, m.widthCells, m.heightCells, m.cellMm)
+                                onTapWorld(wx, wy)
+                            },
+                        )
+                    }
+                    .pointerInput(Unit) {
+                        detectTransformGestures { _, gesturePan, gestureZoom, _ ->
+                            val nextZoom = (zoom * gestureZoom).coerceIn(1f, 5f)
+                            zoom = nextZoom
+                            if (nextZoom <= 1.02f) {
+                                pan = Offset.Zero
+                            } else {
+                                val maxPan = (this.size.width * (nextZoom - 1f)) / 2f
+                                pan = Offset(
+                                    (pan.x + gesturePan.x).coerceIn(-maxPan, maxPan),
+                                    (pan.y + gesturePan.y).coerceIn(-maxPan, maxPan),
+                                )
+                            }
+                        }
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                if (map == null || mapBitmap == null) {
+                    Text(
+                        text = "Loading stored map...",
+                        color = CockpitColors.Muted,
+                        fontSize = 12.sp,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                } else {
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        val w = size.width
+                        val h = size.height
+                        val cx = w / 2f
+                        val cy = h / 2f
+
+                        fun toScreen(wxMm: Float, wyMm: Float): Offset {
+                            val (nx, ny) = DriveMath.worldMmToNormalized(
+                                wxMm,
+                                wyMm,
+                                map.widthCells,
+                                map.heightCells,
+                                map.cellMm,
+                            )
+                            return Offset(
+                                (nx * w - cx) * zoom + cx + pan.x,
+                                (ny * h - cy) * zoom + cy + pan.y,
+                            )
+                        }
+
+                        val scaledW = (w * zoom).toInt().coerceAtLeast(1)
+                        val scaledH = (h * zoom).toInt().coerceAtLeast(1)
+                        val leftPx = (cx - (w * zoom) / 2f + pan.x).toInt()
+                        val topPx = (cy - (h * zoom) / 2f + pan.y).toInt()
+
+                        drawImage(
+                            image = mapBitmap,
+                            dstOffset = IntOffset(leftPx, topPx),
+                            dstSize = IntSize(scaledW, scaledH),
+                            filterQuality = FilterQuality.None,
+                        )
+
+                        val pxPerMm = (w / (map.widthCells * map.cellMm)) * zoom
+
+                        // Travel & Stuck Heatmaps
+                        if (journal != null && journal.cells.isNotEmpty()) {
+                            val cellPx = maxOf(4f, journal.cellMm * pxPerMm)
+                            val maxTravel = MapRoutesLogic.maxTravelMetric(journal.cells)
+                            val maxStuck = MapRoutesLogic.maxStuckCount(journal.cells).toFloat()
+
+                            if (showTravelHeat && maxTravel > 0f) {
+                                for (cell in journal.cells) {
+                                    val metric = MapRoutesLogic.travelMetric(cell)
+                                    val alpha = MapRoutesLogic.heatmapAlpha(metric, maxTravel)
+                                    if (alpha > 0f) {
+                                        val center = toScreen(cell.xMm, cell.yMm)
+                                        drawRect(
+                                            color = CockpitColors.Accent.copy(alpha = alpha * 0.55f),
+                                            topLeft = Offset(center.x - cellPx / 2f, center.y - cellPx / 2f),
+                                            size = Size(cellPx, cellPx),
+                                        )
+                                    }
+                                }
+                            }
+                            if (showStuckHeat && maxStuck > 0f) {
+                                for (cell in journal.cells) {
+                                    if (cell.stuck <= 0) continue
+                                    val alpha = MapRoutesLogic.heatmapAlpha(cell.stuck.toFloat(), maxStuck)
+                                    val center = toScreen(cell.xMm, cell.yMm)
+                                    drawRect(
+                                        color = CockpitColors.Danger.copy(alpha = alpha * 0.72f),
+                                        topLeft = Offset(center.x - cellPx / 2f, center.y - cellPx / 2f),
+                                        size = Size(cellPx, cellPx),
+                                    )
+                                }
+                            }
+                        }
+
+                        // Journal Trail polyline
+                        if (showTrail && journal != null && journal.trail.size >= 2) {
+                            val trailPath = Path()
+                            journal.trail.forEachIndexed { idx, pt ->
+                                val p = toScreen(pt.xMm, pt.yMm)
+                                if (idx == 0) trailPath.moveTo(p.x, p.y) else trailPath.lineTo(p.x, p.y)
+                            }
+                            drawPath(
+                                path = trailPath,
+                                color = CockpitColors.Blue.copy(alpha = 0.55f),
+                                style = Stroke(width = 1.5.dp.toPx()),
+                            )
+                        }
+
+                        // Existing keep-out lines
+                        val dash = PathEffect.dashPathEffect(floatArrayOf(10f, 8f), 0f)
+                        for (kl in map.keepoutLines) {
+                            val p1 = toScreen(kl.x1Mm, kl.y1Mm)
+                            val p2 = toScreen(kl.x2Mm, kl.y2Mm)
+                            drawLine(
+                                color = if (kl.autoLearned) CockpitColors.Warn else CockpitColors.Danger,
+                                start = p1,
+                                end = p2,
+                                strokeWidth = 2.dp.toPx(),
+                                pathEffect = dash,
+                            )
+                        }
+
+                        // Charger origin square
+                        val chargerPt = toScreen(map.chargerPose.xMm, map.chargerPose.yMm)
+                        drawRect(
+                            color = CockpitColors.Accent,
+                            topLeft = Offset(chargerPt.x - 5.dp.toPx(), chargerPt.y - 5.dp.toPx()),
+                            size = Size(10.dp.toPx(), 10.dp.toPx()),
+                        )
+
+                        // Measured-only Walkthrough Landmarks (NEVER schematic normalized x,y!)
+                        if (showMappedLandmarks && journal != null) {
+                            val lmPaint = android.graphics.Paint().apply {
+                                textSize = 10.sp.toPx()
+                                isFakeBoldText = true
+                                isAntiAlias = true
+                            }
+                            for (lm in MapRoutesLogic.mappedLandmarks(journal.landmarks)) {
+                                val p = toScreen(lm.xMm!!, lm.yMm!!)
+                                val color = landmarkKindColor(lm.kind)
+                                drawCircle(color = color, radius = 5.5.dp.toPx(), center = p)
+                                drawCircle(
+                                    color = Color.White,
+                                    radius = 5.5.dp.toPx(),
+                                    center = p,
+                                    style = Stroke(width = 1.2.dp.toPx()),
+                                )
+                                lmPaint.color = android.graphics.Color.parseColor("#E6EEF8")
+                                drawContext.canvas.nativeCanvas.drawText(lm.label, p.x + 8.dp.toPx(), p.y + 3.dp.toPx(), lmPaint)
+                            }
+                        }
+
+                        // Room labels
+                        val roomPaint = android.graphics.Paint().apply {
+                            color = android.graphics.Color.parseColor("#FDE68A")
+                            textSize = 10.sp.toPx()
+                            isFakeBoldText = true
+                            isAntiAlias = true
+                        }
+                        for (rm in map.rooms) {
+                            val p = toScreen(rm.xMm, rm.yMm)
+                            drawContext.canvas.nativeCanvas.drawText(rm.name, p.x + 4f, p.y - 6f, roomPaint)
+                        }
+
+                        // Server-computed route preview path (bright solid mint polyline)
+                        if (routeDraft.previewPath.size >= 2) {
+                            val prevPath = Path()
+                            routeDraft.previewPath.forEachIndexed { idx, pt ->
+                                val p = toScreen(pt.xMm, pt.yMm)
+                                if (idx == 0) prevPath.moveTo(p.x, p.y) else prevPath.lineTo(p.x, p.y)
+                            }
+                            drawPath(
+                                path = prevPath,
+                                color = CockpitColors.Accent,
+                                style = Stroke(width = 3.dp.toPx(), cap = StrokeCap.Round),
+                            )
+                        }
+
+                        // Draft route waypoints & connecting guide segments
+                        if (routeDraft.points.isNotEmpty()) {
+                            val pts = routeDraft.points.map { toScreen(it.xMm, it.yMm) }
+                            val wpDash = PathEffect.dashPathEffect(floatArrayOf(8f, 6f), 0f)
+                            for (i in 0 until pts.size - 1) {
+                                drawLine(
+                                    color = CockpitColors.Blue,
+                                    start = pts[i],
+                                    end = pts[i + 1],
+                                    strokeWidth = 2.dp.toPx(),
+                                    pathEffect = wpDash,
+                                )
+                            }
+                            if (routeDraft.returnHome) {
+                                drawLine(
+                                    color = CockpitColors.Accent.copy(alpha = 0.65f),
+                                    start = pts.last(),
+                                    end = chargerPt,
+                                    strokeWidth = 1.5.dp.toPx(),
+                                    pathEffect = wpDash,
+                                )
+                            }
+                            val numPaint = android.graphics.Paint().apply {
+                                color = android.graphics.Color.parseColor("#0B0F14")
+                                textSize = 10.sp.toPx()
+                                isFakeBoldText = true
+                                textAlign = android.graphics.Paint.Align.CENTER
+                                isAntiAlias = true
+                            }
+                            pts.forEachIndexed { idx, p ->
+                                drawCircle(color = CockpitColors.Blue, radius = 9.dp.toPx(), center = p)
+                                drawCircle(
+                                    color = Color.White,
+                                    radius = 9.dp.toPx(),
+                                    center = p,
+                                    style = Stroke(width = 1.2.dp.toPx()),
+                                )
+                                drawContext.canvas.nativeCanvas.drawText(
+                                    "${idx + 1}",
+                                    p.x,
+                                    p.y + 3.5.dp.toPx(),
+                                    numPaint,
+                                )
+                            }
+                        }
+
+                        // Vector live pose arrow
+                        val vp = toScreen(map.pose.xMm, map.pose.yMm)
+                        val yawDeg = Math.toDegrees(-map.pose.yawRad.toDouble()).toFloat()
+                        rotate(degrees = yawDeg, pivot = vp) {
+                            val arrow = Path().apply {
+                                moveTo(vp.x + 10.dp.toPx(), vp.y)
+                                lineTo(vp.x - 6.dp.toPx(), vp.y - 5.5.dp.toPx())
+                                lineTo(vp.x - 6.dp.toPx(), vp.y + 5.5.dp.toPx())
+                                close()
+                            }
+                            drawPath(arrow, Color.White)
+                        }
+                    }
+                }
+            }
+
+            // Map zoom + waypoint quick controls
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                CockpitActionButton(
+                    text = "+",
+                    onClick = { zoom = (zoom * 1.4f).coerceAtMost(5f) },
+                )
+                CockpitActionButton(
+                    text = "-",
+                    onClick = {
+                        val next = (zoom / 1.4f).coerceAtLeast(1f)
+                        zoom = next
+                        if (next <= 1.02f) pan = Offset.Zero
+                    },
+                )
+                if (zoom > 1.05f) {
+                    CockpitActionButton(
+                        text = "Reset (${"%.1f".format(Locale.US, zoom)}x)",
+                        onClick = {
+                            zoom = 1f
+                            pan = Offset.Zero
+                        },
+                    )
+                }
+                if (pinningLandmarkId != null) {
+                    CockpitActionButton(
+                        text = "Cancel Pin",
+                        danger = true,
+                        onClick = onCancelPin,
+                    )
+                } else if (mapRoutesSupported) {
+                    CockpitActionButton(
+                        text = "Undo Pt",
+                        enabled = routeDraft.points.isNotEmpty(),
+                        onClick = onUndoPoint,
+                    )
+                    CockpitActionButton(
+                        text = "Clear Pts",
+                        enabled = routeDraft.points.isNotEmpty(),
+                        onClick = onClearPoints,
+                    )
+                    routeDraft.previewLengthMm?.let { len ->
+                        StatusPill(
+                            text = "Preview: ${MapRoutesLogic.formatDistance(len)}",
+                            tone = PillTone.Ok,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun RoutesEditorAndListCard(
+    draft: RouteDraftState,
+    savedRoutes: List<SavedRoute>,
+    activeRoute: ActiveRouteStatus?,
+    mapRoutesSupported: Boolean,
+    inFlight: Boolean,
+    serverReachable: Boolean,
+    status: StatusResponse,
+    onNameChange: (String) -> Unit,
+    onReturnHomeChange: (Boolean) -> Unit,
+    onUndo: () -> Unit,
+    onClear: () -> Unit,
+    onPreview: () -> Unit,
+    onSave: () -> Unit,
+    onLoadRoute: (SavedRoute) -> Unit,
+    onRequestRunRoute: (SavedRoute) -> Unit,
+    onRequestDeleteRoute: (SavedRoute) -> Unit,
+    onStopRoute: () -> Unit,
+) {
+    val loadedSavedRoute = savedRoutes.firstOrNull { it.id == draft.editingRouteId }
+    val canRunCurrent = mapRoutesSupported &&
+        MapRoutesLogic.canStartSavedRoute(loadedSavedRoute, draft, serverReachable, status)
+
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = CockpitColors.Panel,
+        border = BorderStroke(1.dp, CockpitColors.Border),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = if (draft.editingRouteId != null) "ROUTE EDITOR (#${draft.editingRouteId})" else "NEW ROUTE BUILDER",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    letterSpacing = 0.8.sp,
+                    color = CockpitColors.Muted,
+                )
+                val badge = buildString {
+                    append("${draft.points.size}/${MapRoutesLogic.MAX_ROUTE_POINTS} pts")
+                    if (draft.dirty) append(" · unsaved")
+                }
+                StatusPill(
+                    text = badge,
+                    tone = if (draft.dirty) PillTone.Warn else PillTone.Neutral,
+                )
+            }
+
+            OutlinedTextField(
+                value = draft.name,
+                onValueChange = onNameChange,
+                enabled = mapRoutesSupported && !inFlight,
+                label = { Text("Route name", fontSize = 11.sp) },
+                placeholder = { Text("e.g. Window patrol", fontSize = 12.sp, color = CockpitColors.Muted) },
+                singleLine = true,
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedContainerColor = CockpitColors.PanelInner,
+                    unfocusedContainerColor = CockpitColors.PanelInner,
+                    focusedBorderColor = CockpitColors.Accent,
+                    unfocusedBorderColor = CockpitColors.Border,
+                    focusedTextColor = CockpitColors.Text,
+                    unfocusedTextColor = CockpitColors.Text,
+                ),
+                modifier = Modifier.fillMaxWidth(),
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(
+                        checked = draft.returnHome,
+                        onCheckedChange = onReturnHomeChange,
+                        enabled = mapRoutesSupported && !inFlight,
+                        colors = CheckboxDefaults.colors(
+                            checkedColor = CockpitColors.Accent,
+                            uncheckedColor = CockpitColors.Muted,
+                            checkmarkColor = CockpitColors.Bg,
+                        ),
+                    )
+                    Text(text = "Return home to dock", color = CockpitColors.Text, fontSize = 12.sp)
+                }
+                draft.previewLengthMm?.let { len ->
+                    Text(
+                        text = MapRoutesLogic.formatDistance(len),
+                        color = CockpitColors.Accent,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                }
+            }
+
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                CockpitActionButton(
+                    text = "Undo",
+                    enabled = mapRoutesSupported && !inFlight && draft.points.isNotEmpty(),
+                    onClick = onUndo,
+                )
+                CockpitActionButton(
+                    text = "Clear",
+                    enabled = mapRoutesSupported && !inFlight && (draft.points.isNotEmpty() || draft.editingRouteId != null),
+                    onClick = onClear,
+                )
+                CockpitActionButton(
+                    text = "Preview",
+                    active = draft.previewPath.isNotEmpty(),
+                    enabled = mapRoutesSupported && !inFlight && draft.canPreview,
+                    onClick = onPreview,
+                )
+                CockpitActionButton(
+                    text = if (draft.editingRouteId != null) "Update" else "Save",
+                    primary = true,
+                    enabled = mapRoutesSupported && !inFlight && draft.canSave,
+                    onClick = onSave,
+                )
+                CockpitActionButton(
+                    text = "Run Saved",
+                    active = canRunCurrent,
+                    enabled = !inFlight && canRunCurrent,
+                    onClick = { loadedSavedRoute?.let(onRequestRunRoute) },
+                )
+                if (activeRoute != null) {
+                    CockpitActionButton(
+                        text = "Stop",
+                        danger = true,
+                        enabled = !inFlight,
+                        onClick = onStopRoute,
+                    )
+                }
+            }
+
+            if (draft.editingRouteId != null && draft.dirty) {
+                Text(
+                    text = "Save changes before running this route.",
+                    color = CockpitColors.Warn,
+                    fontSize = 11.sp,
+                )
+            }
+
+            // Saved routes list
+            Text(
+                text = "SAVED ROUTES (${savedRoutes.size})",
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                letterSpacing = 0.8.sp,
+                color = CockpitColors.Muted,
+            )
+
+            if (savedRoutes.isEmpty()) {
+                Text(
+                    text = if (mapRoutesSupported) "No saved routes yet. Tap the map to add points, name it, and tap Save." else "Requires a server with map_routes enabled.",
+                    color = CockpitColors.Muted,
+                    fontSize = 12.sp,
+                )
+            } else {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    for (route in savedRoutes) {
+                        val isLoaded = draft.editingRouteId == route.id
+                        val isRunning = activeRoute?.id == route.id
+                        val canRunItem = mapRoutesSupported &&
+                            MapRoutesLogic.canStartSavedRoute(route, draft, serverReachable, status)
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = CockpitColors.PanelInner,
+                            border = BorderStroke(
+                                1.dp,
+                                when {
+                                    isRunning -> CockpitColors.AccentBorder
+                                    isLoaded -> CockpitColors.Blue
+                                    else -> CockpitColors.BorderSubtle
+                                },
+                            ),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = "${route.name} (#${route.id})",
+                                        color = CockpitColors.Text,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    val meta = "${route.points.size} pts" + if (route.returnHome) " · Home" else ""
+                                    StatusPill(
+                                        text = if (isRunning) "RUNNING" else meta,
+                                        tone = if (isRunning) PillTone.Ok else PillTone.Neutral,
+                                    )
+                                }
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    CockpitActionButton(
+                                        text = if (isLoaded) "Loaded" else "Load",
+                                        active = isLoaded,
+                                        enabled = !inFlight,
+                                        onClick = { onLoadRoute(route) },
+                                    )
+                                    CockpitActionButton(
+                                        text = "Run",
+                                        primary = canRunItem,
+                                        enabled = !inFlight && canRunItem,
+                                        onClick = { onRequestRunRoute(route) },
+                                    )
+                                    CockpitActionButton(
+                                        text = "Delete",
+                                        danger = true,
+                                        enabled = !inFlight && !isRunning,
+                                        onClick = { onRequestDeleteRoute(route) },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun WalkthroughLandmarksCard(
+    landmarks: List<WalkthroughLandmark>,
+    pinningLandmarkId: String?,
+    mapRoutesSupported: Boolean,
+    inFlight: Boolean,
+    onStartPin: (String) -> Unit,
+    onCancelPin: () -> Unit,
+    onUnpin: (String) -> Unit,
+) {
+    val ordered = MapRoutesLogic.orderedWalkthroughLandmarks(landmarks)
+
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = CockpitColors.Panel,
+        border = BorderStroke(1.dp, CockpitColors.Border),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "WALKTHROUGH LANDMARKS",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    letterSpacing = 0.8.sp,
+                    color = CockpitColors.Muted,
+                )
+                val mappedCount = MapRoutesLogic.mappedLandmarks(ordered).size
+                StatusPill(
+                    text = "$mappedCount/${ordered.size} pinned",
+                    tone = if (mappedCount > 0) PillTone.Ok else PillTone.Neutral,
+                )
+            }
+
+            // Normalized schematic walkthrough preview (explicitly non-metric, never used for motion)
+            if (ordered.isNotEmpty()) {
+                Text(
+                    text = "Schematic walkthrough (pin on measured map to anchor — never used as motion points)",
+                    color = CockpitColors.Muted,
+                    fontSize = 11.sp,
+                )
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(128.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(CockpitColors.LogBg),
+                ) {
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        val pad = 18.dp.toPx()
+                        val drawW = (size.width - pad * 2).coerceAtLeast(1f)
+                        val drawH = (size.height - pad * 2).coerceAtLeast(1f)
+                        val pts = ordered.map { lm ->
+                            Offset(
+                                pad + lm.x.coerceIn(0f, 1f) * drawW,
+                                pad + lm.y.coerceIn(0f, 1f) * drawH,
+                            )
+                        }
+                        if (pts.size >= 2) {
+                            val p = Path().apply {
+                                moveTo(pts[0].x, pts[0].y)
+                                for (i in 1 until pts.size) lineTo(pts[i].x, pts[i].y)
+                            }
+                            drawPath(
+                                path = p,
+                                color = CockpitColors.Border,
+                                style = Stroke(width = 2.dp.toPx()),
+                            )
+                        }
+                        val paint = android.graphics.Paint().apply {
+                            color = android.graphics.Color.parseColor("#E6EEF8")
+                            textSize = 9.5.sp.toPx()
+                            isAntiAlias = true
+                        }
+                        ordered.forEachIndexed { idx, lm ->
+                            val pt = pts[idx]
+                            val col = landmarkKindColor(lm.kind)
+                            drawCircle(color = col, radius = 5.dp.toPx(), center = pt)
+                            if (lm.isMapped) {
+                                drawCircle(
+                                    color = Color.White,
+                                    radius = 7.dp.toPx(),
+                                    center = pt,
+                                    style = Stroke(width = 1.2.dp.toPx()),
+                                )
+                            }
+                            drawContext.canvas.nativeCanvas.drawText(lm.label, pt.x + 8.dp.toPx(), pt.y + 3.dp.toPx(), paint)
+                        }
+                    }
+                }
+            }
+
+            if (ordered.isEmpty()) {
+                Text(
+                    text = if (mapRoutesSupported) "No walkthrough landmarks recorded in this journal." else "Walkthrough landmarks unavailable on older server.",
+                    color = CockpitColors.Muted,
+                    fontSize = 12.sp,
+                )
+            } else {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    for (lm in ordered) {
+                        val isPinning = pinningLandmarkId == lm.id
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = CockpitColors.PanelInner,
+                            border = BorderStroke(
+                                1.dp,
+                                if (isPinning) CockpitColors.Blue else CockpitColors.BorderSubtle,
+                            ),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            text = lm.label.ifBlank { lm.id },
+                                            color = CockpitColors.Text,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                        StatusPill(
+                                            text = lm.kind,
+                                            tone = when (lm.kind) {
+                                                "dock" -> PillTone.Ok
+                                                "hazard" -> PillTone.Warn
+                                                else -> PillTone.Neutral
+                                            },
+                                        )
+                                    }
+                                    val coordText = if (lm.isMapped) {
+                                        "Pinned (${"%.2f".format(Locale.US, lm.xMm!! / 1000f)}m, ${"%.2f".format(Locale.US, lm.yMm!! / 1000f)}m) · @${lm.atS.toInt()}s"
+                                    } else {
+                                        "Unpinned schematic · @${lm.atS.toInt()}s"
+                                    }
+                                    Text(
+                                        text = coordText,
+                                        color = if (lm.isMapped) CockpitColors.Accent else CockpitColors.Muted,
+                                        fontSize = 11.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                    )
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    CockpitActionButton(
+                                        text = if (isPinning) "Tap Map..." else "Pin",
+                                        active = isPinning,
+                                        enabled = mapRoutesSupported && !inFlight,
+                                        onClick = { if (isPinning) onCancelPin() else onStartPin(lm.id) },
+                                    )
+                                    if (lm.isMapped) {
+                                        CockpitActionButton(
+                                            text = "Unpin",
+                                            enabled = mapRoutesSupported && !inFlight,
+                                            onClick = { onUnpin(lm.id) },
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ActivityDiagnosticsCard(
+    journal: JournalResponse?,
+    state: CockpitUiState,
+    blockedReason: String?,
+    onRefresh: () -> Unit,
+) {
+    val timeFmt = remember { SimpleDateFormat("MM-dd HH:mm:ss", Locale.getDefault()) }
+    val stats = journal?.stats
+
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = CockpitColors.Panel,
+        border = BorderStroke(1.dp, CockpitColors.Border),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "ACTIVITY & DIAGNOSTICS",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    letterSpacing = 0.8.sp,
+                    color = CockpitColors.Muted,
+                )
+                CockpitActionButton(text = "Refresh", onClick = onRefresh)
+            }
+
+            // Stats summary row
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                DiagTile("Travel", MapRoutesLogic.formatDistance(stats?.travelMm ?: 0f), Modifier.weight(1f))
+                DiagTile("Stuck", "${stats?.stuck ?: 0}", Modifier.weight(1f), warn = (stats?.stuck ?: 0) > 0)
+                DiagTile("Dock OK", "${stats?.dockSuccesses ?: 0}/${stats?.dockAttempts ?: 0}", Modifier.weight(1f))
+            }
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                DiagTile("Epoch", "${journal?.epoch ?: "--"}", Modifier.weight(1f))
+                DiagTile("Window", journal?.window ?: state.journalWindow, Modifier.weight(1f))
+                DiagTile(
+                    "Link",
+                    when {
+                        !state.serverReachable -> "No Server"
+                        !state.status.robot.connected -> "Bot Offline"
+                        blockedReason != null -> "Blocked"
+                        else -> "Ready"
+                    },
+                    Modifier.weight(1f),
+                    warn = blockedReason != null,
+                )
+            }
+
+            if (stats != null && stats.sinceMs > 0L) {
+                Text(
+                    text = "Journal window since: ${timeFmt.format(Date(stats.sinceMs))}",
+                    color = CockpitColors.Muted,
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                )
+            }
+
+            Text(
+                text = "RECENT EVENTS (${journal?.events?.size ?: 0})",
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                letterSpacing = 0.8.sp,
+                color = CockpitColors.Muted,
+            )
+
+            val events = journal?.events.orEmpty().reversed().take(40)
+            if (events.isEmpty()) {
+                Text(
+                    text = "No activity events in this window.",
+                    color = CockpitColors.Muted,
+                    fontSize = 12.sp,
+                )
+            } else {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(CockpitColors.LogBg)
+                        .padding(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    for (ev in events) {
+                        val ts = if (ev.atMs > 0L) timeFmt.format(Date(ev.atMs)) else "--"
+                        val coord = if (ev.xMm != null && ev.yMm != null) {
+                            " (${"%.2f".format(Locale.US, ev.xMm / 1000f)}, ${"%.2f".format(Locale.US, ev.yMm / 1000f)}m)"
+                        } else {
+                            ""
+                        }
+                        Text(
+                            text = "$ts [${ev.kind}]$coord ${ev.detail}",
+                            color = if (ev.kind in listOf("stall", "stuck", "cliff", "error")) CockpitColors.Warn else CockpitColors.Text,
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            lineHeight = 15.sp,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DiagTile(
+    label: String,
+    value: String,
+    modifier: Modifier = Modifier,
+    warn: Boolean = false,
+) {
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(7.dp),
+        color = CockpitColors.PanelInner,
+        border = BorderStroke(1.dp, if (warn) CockpitColors.Warn else CockpitColors.BorderSubtle),
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)) {
+            Text(text = label, fontSize = 10.sp, color = CockpitColors.Muted)
+            Text(
+                text = value,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                fontFamily = FontFamily.Monospace,
+                color = if (warn) CockpitColors.Warn else CockpitColors.Text,
+                maxLines = 1,
+            )
+        }
+    }
+}
+
+private fun landmarkKindColor(kind: String): Color = when (kind.lowercase(Locale.US)) {
+    "dock" -> CockpitColors.Accent
+    "hazard" -> CockpitColors.Danger
+    else -> CockpitColors.Blue
+}
