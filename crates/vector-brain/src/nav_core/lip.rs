@@ -13,6 +13,11 @@ fn position(t: &TelemetryFrame) -> [i32; 2] {
     [t.encoders[0].pos, t.encoders[1].pos]
 }
 
+// Inverted right encoder. Keep the two direction conventions explicit.
+fn forward_mm(start: [i32; 2], end: [i32; 2]) -> [f32; 2] {
+    reverse_mm(end, start)
+}
+
 fn clean(t: &TelemetryFrame) -> bool {
     !t.on_charger
         && t.charger_volts < 0.6
@@ -158,7 +163,16 @@ impl Pullout {
     ) -> Option<NavAction> {
         let close = t.prox.filtered_range_mm().is_some_and(|d| d < 105);
         if self.probe.is_none() && !close {
-            if let Some(start) = self.blocked_at.take() {
+            if let Some(start) = self.blocked_at {
+                // A dead sensor or safety event is not a new clear view.
+                if !clean(t)
+                    || slip
+                    || !(21..=1200).contains(&t.prox.raw_range_mm)
+                    || t.prox.signal_rate_mcps == 0
+                {
+                    return Some(blocked("invalid sample after braking"));
+                }
+                self.blocked_at = None;
                 *stage_start += now.saturating_sub(start);
                 self.still = None;
             }
@@ -178,7 +192,7 @@ impl Pullout {
             && (500.0..=11000.0).contains(&signal);
         if let Some(p) = self.probe {
             let pulse_age = now.saturating_sub(p.pulsed_at);
-            let [l, r] = reverse_mm(position(t), p.start.at.wheels);
+            let [l, r] = forward_mm(p.start.at.wheels, position(t));
             if !valid
                 || elapsed > 2200
                 || pulse_age > PULSE_MS + 540
@@ -245,7 +259,7 @@ impl Pullout {
         };
         let mut p = match self.probe {
             Some(p) => {
-                let [l, r] = reverse_mm(at.wheels, p.prev.at.wheels);
+                let [l, r] = forward_mm(p.prev.at.wheels, at.wheels);
                 if !(2.5..=19.).contains(&l) || !(2.5..=19.).contains(&r) || (l - r).abs() > 5. {
                     return Some(blocked("no straight progress or obstacle closing"));
                 }
@@ -271,13 +285,13 @@ impl Pullout {
                 if !close || !on_bridge || clears(prior) {
                     return Some(brake());
                 }
-                let [l, r] = reverse_mm(p.start.at.wheels, at.wheels);
+                let [l, r] = forward_mm(p.start.at.wheels, at.wheels);
                 let relieved = signal < 0.85 * p.prev.signal
                     || at.pitch - p.prev.at.pitch >= 1_f32.to_radians()
                     || d >= p.prev.range + 6;
                 if !relieved
                     || p.count >= 3
-                    || l.max(r) + 16. > 40.
+                    || l.max(r) + 19. > 40.
                     || elapsed + PULSE_MS + 210 > 2200
                 {
                     return Some(blocked("no ramp relief or pulse budget spent"));

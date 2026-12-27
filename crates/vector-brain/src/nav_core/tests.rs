@@ -1453,3 +1453,35 @@ fn improving_floor_echo_cannot_renew_forever() {
         }
     }
 }
+
+#[test]
+fn cumulative_forward_limit_reserves_a_full_next_pulse() {
+    let (mut c, mut t) = first_exit_pulse();
+    // Each pulse advances ~14 mm. Two fit, a third might exceed 40 mm.
+    for (i, signal) in [4900, 4000].into_iter().enumerate() {
+        t.prox.signal_rate_mcps = signal;
+        t.encoders[0].pos += 110;
+        t.encoders[1].pos -= 110;
+        for delta in [200, 300, 400] {
+            let a = echo_tick(&mut c, &mut t, 1300 + 400 * i as u64 + delta);
+            if delta < 400 {
+                assert!(a.stop_motors && a.motors.is_none());
+            } else if i == 0 {
+                assert_eq!(a.motors, Some((0.43, 0.43, 0., 0., 165)));
+            } else {
+                assert!(a.stop_motors && a.motors.is_none());
+                assert_eq!(a.dock_failed_reason, Some("pullout_blocked"));
+            }
+        }
+    }
+}
+
+#[test]
+fn loss_of_return_is_not_clearance_after_a_close_reading() {
+    let (mut c, mut t) = floor_echo();
+    assert!(echo_tick(&mut c, &mut t, 900).stop_motors);
+    t.prox.raw_range_mm = 0;
+    let a = echo_tick(&mut c, &mut t, 1000);
+    assert!(a.stop_motors && a.motors.is_none());
+    assert_eq!(a.dock_failed_reason, Some("pullout_blocked"));
+}
