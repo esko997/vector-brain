@@ -4,6 +4,8 @@
 use crate::state::{BatteryReading, BatteryWarning};
 use vector_proto::TelemetryFrame;
 
+pub(crate) mod recharge;
+
 const ON_CHARGER: u16 = 1;
 const CHARGING: u16 = 2;
 const DISCONNECTED: u16 = 4;

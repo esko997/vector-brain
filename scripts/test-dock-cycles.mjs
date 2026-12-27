@@ -17,10 +17,12 @@ const trace = options.includes('--trace');
 const stripe = !options.includes('--no-stripe');
 const powerCheck = options.includes('--power-check');
 const short = options.includes('--short-survey');
+const cutoff = options.includes('--cutoff');
+if(cutoff && !(short && two))throw Error('--cutoff needs --short-survey --two-cycles');
 const firstReadyMs = powerCheck ? 13500 : 5000;
 if (!simPath || typeof WebSocket === 'undefined' ||
-    options.some(o => !['--two-cycles', '--trace', '--no-stripe', '--power-check', '--short-survey'].includes(o))) {
-  throw Error('node scripts/test-dock-cycles.mjs BRAIN SIM [--two-cycles] [--no-stripe] [--power-check] [--short-survey] [--trace]');
+    options.some(o => !['--two-cycles', '--trace', '--no-stripe', '--power-check', '--short-survey', '--cutoff'].includes(o))) {
+  throw Error('node scripts/test-dock-cycles.mjs BRAIN SIM [--two-cycles] [--no-stripe] [--power-check] [--short-survey] [--cutoff] [--trace]');
 }
 
 for (const path of [brainPath, simPath]) accessSync(resolve(path), constants.X_OK);
@@ -149,6 +151,17 @@ function sample() {
   t.charger_volts=contact?5.02:0;
   t.battery_flags=contact?3:0;
   t.battery_volts=contact?(departures&&now-onSince<30000?3.89:4.06):(turnBack?3.61:4.06);
+  if(cutoff && contact && departures===1) {
+    // After a low sample, reach the top of charge. Hold readings for
+    // 30 seconds at a time and switch to the floating supply after five minutes.
+    const age=now-onSince;
+    if(age>=330000) {
+      t.battery_flags=5;
+      t.battery_volts=3.565;
+    } else if(age>=30000) {
+      t.battery_volts=4.081+Math.floor((age-30000)/30000)*.001;
+    }
+  }
   if(powerCheck) {
     const age = now - onSince;
     if(contact && !departures && age < firstReadyMs) {
@@ -212,6 +225,7 @@ async function test() {
   assert.equal(settings.schedule.enabled,true);
   if(short)assert.equal(settings.schedule.short_survey,true);
   const shortReturns = new Set();
+  let fromCutoff=false;
   let stage='',lastState='',lastLog=0;
   for(;;){
     check();
@@ -224,6 +238,7 @@ async function test() {
     }
     if(short) for(const l of status.logs) {
       if(l.kind==='schedule' && l.message.includes('Short survey cleared the dock'))shortReturns.add(l.ts_ms);
+      if(l.kind==='schedule' && l.message.includes('verified recharge=true'))fromCutoff=true;
       if(l.kind==='battery' && l.message.includes('Low battery'))throw Error('Unexpected low trigger');
     }
     if(trace) for(const l of status.logs) {
@@ -255,6 +270,7 @@ async function test() {
     await pause(mode==='charging' && now-onSince>40000?500:80);
   }
   if(two) assert.ok(launches[1]-launches[0]>=1199000);
+  if(short)assert.equal(fromCutoff,cutoff,'Check which battery evidence authorized the launch');
   log('Passed',completed,'simulated cycle(s) with verified power.');
 }
 try {

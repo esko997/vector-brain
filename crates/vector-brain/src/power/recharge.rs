@@ -1,0 +1,214 @@
+//! A qualified recharge is a history of measurements from the current
+//! uninterrupted docking session. A float voltage by itself proves nothing.
+//!
+//! WireOS syscon/src/analog.cpp counts five minutes above ADC_VOLTS(4.075)
+//! before cutoff, with an extra shortcut on arrival. A disabled charger or
+//! heat can also cause cutoff. Never use that shortcut as evidence here.
+use super::{full_float, CHARGING, DISCONNECTED, ON_CHARGER};
+use vector_proto::{SafetyTrip, TelemetryFrame};
+
+const HIGH_MS: u64 = 285_000;
+const SETTLE_MS: u64 = 30_000;
+const EXPIRY_MS: u64 = 30 * 60_000;
+
+#[derive(Default)]
+pub(crate) struct Recharge {
+    last: Option<(u64, u64, u32)>,
+    wheels: Option<[i32; 2]>,
+    high: Option<High>,
+    cutoff: Option<(u64, u64)>,
+}
+
+struct High {
+    start: (u64, u64),
+    min: f32,
+    max: f32,
+}
+
+impl Recharge {
+    /// Arm only on a successful return from a short scheduled survey.
+    /// Any gap, motion or fault invalidates the rest of this session.
+    pub fn observe(watch: &mut Option<Self>, now: u64, t: &TelemetryFrame) -> Option<f32> {
+        let this = watch.as_mut()?;
+        match this.next(now, t) {
+            Ok(measured) => measured,
+            Err(()) => {
+                *watch = None;
+                None
+            }
+        }
+    }
+
+    fn next(&mut self, now: u64, t: &TelemetryFrame) -> Result<Option<f32>, ()> {
+        if !t.on_charger
+            || !(4.5..=5.5).contains(&t.charger_volts)
+            || t.body_temp_c >= 55
+            || t.safety_trip != SafetyTrip::None
+            || t.button_pressed
+            || t.touched
+            || t.cliff_mask != 0
+            || t.cliff_gray_mask != 0
+        {
+            return Err(());
+        }
+        let pos = [t.encoders[0].pos, t.encoders[1].pos];
+        if *self.wheels.get_or_insert(pos) != pos {
+            return Err(());
+        }
+        let ts = t.timestamp_ms;
+        if let Some((host, body, seq)) = self.last {
+            let step = t.seq.wrapping_sub(seq);
+            if now < host
+                || now - host > 350
+                || ts < body
+                || ts - body > 350
+                || step > i32::MAX as u32
+            {
+                return Err(());
+            }
+            if step == 0 || ts == body {
+                return if ts == body && step == 0 {
+                    Ok(None)
+                } else {
+                    Err(())
+                };
+            }
+        }
+        self.last = Some((now, ts, t.seq));
+        if t.battery_flags == ON_CHARGER | CHARGING && self.cutoff.is_none() {
+            let v = t.battery_volts;
+            if !(3.0..=4.25).contains(&v) {
+                return Err(());
+            }
+            if v >= 4.075 {
+                let high = self.high.get_or_insert(High {
+                    start: (now, ts),
+                    min: v,
+                    max: v,
+                });
+                high.min = high.min.min(v);
+                high.max = high.max.max(v);
+            } else {
+                self.high = None;
+            }
+            return Ok(None);
+        }
+        let high = self.high.as_ref().ok_or(())?;
+        let end = *self.cutoff.get_or_insert((now, ts));
+        if t.battery_flags != ON_CHARGER | DISCONNECTED
+            || !full_float(t)
+            || high.max - high.min < 0.001
+            || end.0 - high.start.0 < HIGH_MS
+            || end.1 - high.start.1 < HIGH_MS
+            || now - end.0 > EXPIRY_MS
+            || ts - end.1 > EXPIRY_MS
+        {
+            return Err(());
+        }
+        // Report the lowest *measured* voltage in the high window to the
+        // existing schedule check. The displayed pack estimate is unchanged.
+        Ok((now - end.0 >= SETTLE_MS && ts - end.1 >= SETTLE_MS).then_some(high.min))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn high(ms: u64) -> TelemetryFrame {
+        TelemetryFrame {
+            seq: 1 + (ms / 100) as u32,
+            timestamp_ms: ms,
+            on_charger: true,
+            charger_volts: 5.03,
+            battery_flags: 3,
+            battery_volts: if ms < 120_000 { 4.081 } else { 4.089 },
+            body_temp_c: 39,
+            ..Default::default()
+        }
+    }
+    fn float(ms: u64) -> TelemetryFrame {
+        TelemetryFrame {
+            battery_flags: 5,
+            battery_volts: 3.563,
+            ..high(ms)
+        }
+    }
+    fn watch_until(ms: u64) -> Option<Recharge> {
+        let mut w = Some(Recharge::default());
+        for n in (0..ms).step_by(100) {
+            assert!(Recharge::observe(&mut w, n, &high(n)).is_none());
+        }
+        w
+    }
+    #[test]
+    fn observed_charge_returns_its_minimum_after_the_float_settles_and_expires() {
+        let mut w = watch_until(300_000);
+        for dt in (0..=EXPIRY_MS + 100).step_by(100) {
+            let ms = 300_000 + dt;
+            let observed = Recharge::observe(&mut w, ms, &float(ms));
+            assert_eq!(
+                observed,
+                (SETTLE_MS..=EXPIRY_MS).contains(&dt).then_some(4.081)
+            );
+            assert_eq!(super::super::schedule_voltage(&float(ms)), None);
+        }
+        assert!(w.is_none());
+    }
+
+    #[test]
+    fn never_infer_charge_from_a_short_high_a_frozen_reading_or_float_alone() {
+        for end in [0, 600, 60_000, HIGH_MS - 100] {
+            let mut w = watch_until(end);
+            assert!(Recharge::observe(&mut w, end, &float(end)).is_none());
+            assert!(w.is_none());
+        }
+        let mut w = Some(Recharge::default());
+        for ms in (0..300_000).step_by(100) {
+            let t = TelemetryFrame {
+                battery_volts: 4.09,
+                ..high(ms)
+            };
+            assert!(Recharge::observe(&mut w, ms, &t).is_none());
+        }
+        assert!(Recharge::observe(&mut w, 300_000, &float(300_000)).is_none());
+        assert!(w.is_none());
+    }
+
+    #[test]
+    fn charge_history_cannot_survive_motion_warnings_or_an_interruption() {
+        for case in 0..19 {
+            let mut w = watch_until(300_000);
+            for ms in (300_000..330_000).step_by(100) {
+                assert!(Recharge::observe(&mut w, ms, &float(ms)).is_none());
+            }
+            let mut t = float(330_000);
+            let mut now = 330_000;
+            match case {
+                0 => t.battery_flags |= 0x08,
+                1 => t.battery_flags |= 0x10,
+                2 => t.battery_flags |= 0x20,
+                3 => t.battery_flags |= 0x40,
+                4 => t.battery_flags |= 0x8000,
+                5 => t.body_temp_c = 55,
+                6 => t.cliff_mask = 4,
+                7 => t.touched = true,
+                8 => t.encoders[1].pos += 3,
+                9 => t.safety_trip = SafetyTrip::PickedUp,
+                10 => t.charger_volts = 2.2,
+                11 => t.on_charger = false,
+                12 => t.battery_volts = 4.1,
+                13 => t.battery_volts = f32::NAN,
+                14 => t.seq = 1,
+                15 => t.timestamp_ms -= 1000,
+                16 => t.timestamp_ms += 400,
+                17 => now += 400,
+                18 => t.button_pressed = true,
+                _ => unreachable!(),
+            }
+            assert_eq!(Recharge::observe(&mut w, now, &t), None, "case {case}");
+            assert!(w.is_none(), "case {case}");
+            assert!(Recharge::observe(&mut w, 330_100, &float(330_100)).is_none());
+        }
+    }
+}
