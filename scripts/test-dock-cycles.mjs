@@ -3,7 +3,7 @@
 // A synthetic low reading at the end of the straight survey exercises automatic
 // return without a test-only command in the production controller.
 import assert from 'node:assert/strict';
-import {mkdtempSync, writeFileSync, rmSync} from 'node:fs';
+import {accessSync, constants, mkdtempSync, writeFileSync, rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join, resolve} from 'node:path';
 import {createServer} from 'node:net';
@@ -20,6 +20,7 @@ if (!simPath || typeof WebSocket === 'undefined' ||
   throw Error('node scripts/test-dock-cycles.mjs BRAIN SIM [--two-cycles] [--no-stripe] [--trace]');
 }
 
+for (const path of [brainPath, simPath]) accessSync(resolve(path), constants.X_OK);
 const listener = createServer().listen(0, '127.0.0.1');
 await once(listener, 'listening');
 const bind = '127.0.0.1:' + listener.address().port;
@@ -36,6 +37,10 @@ writeFileSync(join(root,'spatial_map.json'), JSON.stringify({
 const brain = spawn(resolve(brainPath), [], {env, cwd:root, stdio:['ignore','ignore','inherit']});
 const camera = spawn(resolve(simPath), ['--camera-stdio'], {env, cwd:root, stdio:['pipe','pipe','inherit']});
 let ws, tick, fault;
+const fail = err => { fault ??= err; };
+for (const child of [camera,brain]) child.on('error',fail);
+camera.stdin.on('error',fail);
+for (const signal of ['SIGTERM','SIGINT']) process.once(signal,()=>fail(Error(signal)));
 const started = Date.now();
 const sec = () => ((Date.now()-started)/1000).toFixed(2);
 const log = (...args) => console.log(sec(), ...args);
@@ -227,7 +232,7 @@ try {
 } finally {
   clearInterval(tick);ws?.close();camera.stdin.end();
   for (const p of [camera,brain]) {
-    if(p.exitCode!==null)continue;
+    if(!p.pid || p.signalCode || p.exitCode!==null)continue;
     const done=once(p,'exit');
     p.kill('SIGTERM');
     const kill=setTimeout(()=>p.kill('SIGKILL'),2000);

@@ -1548,6 +1548,42 @@ fn paired_alcove_suite() -> Vec<(World, SimConfig)> {
         .collect()
 }
 
+/// Additional dim, unstriped approaches. Keep the original paired seeds fixed.
+/// Start one set facing out after a short survey, another looking at the house
+/// from either side of the centerline. Alternate which tread leads.
+fn survey_approach_suite() -> Vec<(World, SimConfig)> {
+    let mut trials = Vec::new();
+    let (world, sample) = paired_alcove_suite()
+        .into_iter()
+        .find(|(_, cfg)| cfg.seed == 1612)
+        .expect("centered pad control");
+    for (x, offsets, heading) in [
+        (454., [-18., -10., 0., 10., 18.], 0_f32),
+        (265., [-40., -22., 0., 22., 40.], 180.),
+    ] {
+        for y in offsets {
+            for side in [1., -1.] {
+                let mut cfg = sample.clone();
+                cfg.seed = 1700 + trials.len() as u64;
+                cfg.start_x_mm = x;
+                cfg.start_y_mm = y;
+                cfg.start_yaw_rad = (heading + side).to_radians();
+                cfg.left_wheel_scale = 1. - side * 0.027;
+                cfg.right_wheel_scale = 1. + side * 0.027;
+                cfg.battery_volts = 3.61;
+                cfg.gyro_bias_dps = side * 0.25;
+                cfg.max_sim_secs = 100.;
+                let hw = cfg.hardware.as_mut().unwrap();
+                hw.label = "survey_no_stripe";
+                hw.paired_tag = Some(PairedTagRender::id0_dim_mount());
+                hw.frame_intervals_ticks = [2, 2, 2, 3, 2, 2, 2, 2];
+                trials.push((world.clone(), cfg));
+            }
+        }
+    }
+    trials
+}
+
 fn format_hardware_diag(r: &TrialResult) -> Option<String> {
     let d = r.hw_diag.as_ref()?;
     let tray_str = if d.tray_recognized {
@@ -1779,7 +1815,9 @@ fn main() {
             .windows(2)
             .any(|w| w[0] == "--suite" && (w[1] == "paired" || w[1] == "paired-alcove"));
 
-    let suite = if paired_opt_in {
+    let suite = if args.iter().any(|s| s == "--survey-approach") {
+        survey_approach_suite()
+    } else if paired_opt_in {
         paired_alcove_suite()
     } else if args.iter().any(|s| s == "--lip-alcove") {
         lip_alcove_suite()
