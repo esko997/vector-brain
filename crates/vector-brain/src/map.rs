@@ -473,7 +473,15 @@ impl SpatialMap {
             && t.cliffs[2..].iter().any(|&v| (1..=300).contains(&v))
     }
 
-    pub(crate) fn integrate_telemetry(&mut self, t: &TelemetryFrame, anchored: bool) {
+    /// Individual body packets that may contribute to a survey. The
+    /// caller also checks the pose anchor, packet age and map epoch.
+    pub fn survey_packet(t: &TelemetryFrame) -> bool {
+        t.safety_trip == SafetyTrip::None && t.cliff_mask == 0 && t.cliff_gray_mask == 0
+    }
+
+    /// Set anchored to false to track relative motion without making
+    /// persistent edits from a pose that is no longer trusted.
+    pub fn integrate_telemetry(&mut self, t: &TelemetryFrame, anchored: bool) {
         let l_enc = t.encoders[0].pos;
         let r_enc = t.encoders[1].pos.wrapping_neg(); // MOTOR_RIGHT is inverted in Anki HAL
 
@@ -543,7 +551,7 @@ impl SpatialMap {
 
         // Preserve relative odometry for docking without writing a trail,
         // clearing walls or creating obstacles from unlocated motion.
-        if picked_up || !anchored {
+        if !anchored || !Self::survey_packet(t) {
             return;
         }
 
@@ -2429,6 +2437,30 @@ mod tests {
         m.pose.x_mm = 110.;
         m.integrate_telemetry(&t, true);
         assert!(m.grid[index] < 12);
+    }
+
+    #[test]
+    fn a_trip_or_ambiguous_cliff_reading_cannot_write_free_space() {
+        let mut m = SpatialMap::default();
+        let mut t = TelemetryFrame::default();
+        t.prox.raw_range_mm = 210;
+        t.prox.signal_rate_mcps = 5600;
+        for (trip, black, gray) in [
+            (SafetyTrip::Stall, 0, 0),
+            (SafetyTrip::Cliff, 0, 0),
+            (SafetyTrip::None, 1, 0),
+            (SafetyTrip::None, 0, 8),
+        ] {
+            t.safety_trip = trip;
+            t.cliff_mask = black;
+            t.cliff_gray_mask = gray;
+            m.integrate_telemetry(&t, true);
+        }
+        assert!(m.grid.iter().all(|v| *v == 0));
+        assert!(m.breadcrumbs.is_empty());
+        t.cliff_gray_mask = 0;
+        m.integrate_telemetry(&t, true);
+        assert!(m.grid.iter().any(|v| *v > 0));
     }
 
     #[test]

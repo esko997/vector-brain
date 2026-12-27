@@ -311,9 +311,7 @@ impl Journal {
         (tr.anchored
             && at.elapsed() <= Duration::from_millis(750)
             && t.timestamp_ms.checked_sub(prev)? <= 750
-            && t.safety_trip == SafetyTrip::None
-            && t.cliff_mask == 0
-            && t.cliff_gray_mask == 0)
+            && SpatialMap::survey_packet(t))
             .then_some(live.data.epoch)
     }
 
