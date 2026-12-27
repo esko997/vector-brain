@@ -548,18 +548,16 @@ impl SpatialMap {
         if self.on_dock_slope(t) {
             return;
         }
-        // Raycast the metric ToF sensor away from the ramp.
-        // Use filtered_range_mm() so lowered lift-bar crosstalk (~36mm @ 1.6 MCPS in open space)
-        // never paints phantom walls in front of Vector's nose!
+        // A filtered sample can mean lift glare, a weak return or a
+        // missing reading. None of those measures the distance to an
+        // obstacle. Only a valid range can clear cells beyond the treads.
+        // The motion controller still receives the unmodified sample.
         if let Some(r_mm) = t.prox.filtered_range_mm() {
             let range_mm = r_mm as f32;
             if range_mm >= 35.0 && range_mm <= 850.0 {
                 let hit = range_mm < 650.0;
                 self.raycast_angle(self.pose.yaw_rad, range_mm.min(650.0), hit, -5, 18, 100);
             }
-        } else {
-            // Open space ahead: gently carve free corridor cells without erasing confirmed walls.
-            self.raycast_open_free(self.pose.yaw_rad, 480.0, -2);
         }
     }
 
@@ -624,26 +622,6 @@ impl SpatialMap {
             if let Some((cx, cy)) = Self::world_to_cell(wx, wy) {
                 self.adjust_cell_capped(cx, cy, hit_delta, hit_cap);
             }
-        }
-    }
-
-    /// Carve free cells along an open-space ToF ray, stopping immediately before any confirmed
-    /// hard wall (`>= OCC_THRESH`) so faint dark obstacles are never erased.
-    fn raycast_open_free(&mut self, angle_rad: f32, dist_mm: f32, free_delta: i8) {
-        let steps = (dist_mm / (CELL_MM * 0.5)).ceil() as usize;
-        let cos = angle_rad.cos();
-        let sin = angle_rad.sin();
-        for s in 1..=steps {
-            let d = (s as f32) * (CELL_MM * 0.5);
-            let wx = self.pose.x_mm + d * cos;
-            let wy = self.pose.y_mm + d * sin;
-            let Some((cx, cy)) = Self::world_to_cell(wx, wy) else {
-                break;
-            };
-            if self.grid[cy * GRID_W + cx] >= OCC_THRESH {
-                break;
-            }
-            self.adjust_cell(cx, cy, free_delta);
         }
     }
 
@@ -2226,6 +2204,43 @@ mod tests {
         assert_eq!(map.hazards[0].kind, "cliff");
         assert_eq!(map.prune_expired_hazards(now + CLIFF_HAZARD_TTL_MS + 1), 1);
         assert!(map.hazards.is_empty());
+    }
+
+    #[test]
+    fn missing_or_weak_ranges_do_not_qualify_unknown_floor_or_clear_soft_obstacles() {
+        let mut map = SpatialMap::default();
+        let index = |mm| {
+            let (x, y) = SpatialMap::world_to_cell(mm, 0.).unwrap();
+            y * GRID_W + x
+        };
+        map.grid[index(275.)] = 14;
+        map.grid[index(385.)] = 62;
+        let mut t = TelemetryFrame { cliffs: [520; 4], ..Default::default() };
+        for (raw, signal) in [(0, 0), (36, 1750), (90, 2750), (245, 1800), (1350, 3400)] {
+            t.prox.raw_range_mm = raw;
+            t.prox.signal_rate_mcps = signal;
+            assert_eq!(t.prox.filtered_range_mm(), None);
+            for _ in 0..10 {
+                t.timestamp_ms += 50;
+                map.update_from_telemetry(&t);
+            }
+        }
+        assert!(map.grid[index(0.)] < -5);
+        assert_eq!(map.grid[index(165.)], 0);
+        assert_eq!(map.grid[index(275.)], 14);
+        assert_eq!(map.grid[index(385.)], 62);
+        assert_eq!(map.grid[index(495.)], 0);
+
+        t.prox.raw_range_mm = 330;
+        t.prox.signal_rate_mcps = 3200;
+        for _ in 0..4 {
+            t.timestamp_ms += 50;
+            map.update_from_telemetry(&t);
+        }
+        assert!(map.grid[index(165.)] < -5);
+        assert!(map.grid[index(275.)] < 14);
+        assert!(map.grid[index(330.)] > OCC_THRESH);
+        assert_eq!(map.grid[index(385.)], 62);
     }
 
     #[test]
