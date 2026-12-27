@@ -141,16 +141,21 @@ pub(super) fn dim_house(
     let mut exact = detect_apriltags(&raised, 320, 240)
         .into_iter()
         .find(|t| same_print(original, t))?;
-    let square = crate::charger_pose::solve_upright_square_pose(
+    // The paper can lean back. As for the unscaled image, use a
+    // reliable upright fit if available and its measured width otherwise.
+    // All wheel geometry must come from the separate plastic plaque.
+    if let Some(square) = crate::charger_pose::solve_upright_square_pose(
         exact.corners_px,
         320,
         240,
         pitch,
         super::TAG_PHYSICAL_MM,
     )
-    .filter(|p| p.reproj_err_px <= 1.35 && p.normal_yaw_rad.abs() < 0.83)?;
-    exact.dist_mm = square.dist_mm;
-    exact.bearing_rad = -square.tx_mm.atan2(square.tz_mm);
+    .filter(|p| p.reproj_err_px <= 1.60 && p.normal_yaw_rad.abs() < 0.93)
+    {
+        exact.dist_mm = square.dist_mm;
+        exact.bearing_rad = -square.tx_mm.atan2(square.tz_mm);
+    }
     let valid = |p: &ChargerPose3D| {
         p.reproj_err_px <= 1.35
             && (150.0..=330.0).contains(&p.dist_mm)
