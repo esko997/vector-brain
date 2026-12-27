@@ -517,7 +517,7 @@ pub struct DockingController {
     align_charger_xy: (f32, f32),
     align_turning_to_charger: bool,
     staging_source: StagingSource,
-    tray_staged: bool,
+    visually_staged: bool,
     align_maneuvers: u8,
     search_relocates: u8,
     search_dir: f32,
@@ -579,7 +579,7 @@ impl Default for DockingController {
             align_charger_xy: (0.0, 0.0),
             align_turning_to_charger: false,
             staging_source: StagingSource::Axis,
-            tray_staged: false,
+            visually_staged: false,
             align_maneuvers: 0,
             search_relocates: 0,
             search_dir: 1.0,
@@ -1140,15 +1140,16 @@ impl DockingController {
                 }
                 if self.align_maneuvers < 3 && est_dist < 420.0 && cx.abs() <= 0.24
                     && !viable_close_pose && stripe.is_none() {
-                    // After a measured tray intercept, the dead-reckoned dock
+                    // After a measured plate or tray intercept, the saved dock
                     // axis can point across the lane we just centered on. Keep
                     // visual corrections, without undoing them between frames.
-                    if self.retries == 0 && !self.tray_staged
+                    if self.retries == 0 && !self.visually_staged
                         && est_dist < 320.0
                         && ray_axis_err.abs() > 0.19
                         && ray_axis_err.abs() <= 0.78
                     {
                         // Position-drift-immune centerline intercept using live visual distance + BMI160 yaw!
+                        act.stop_motors = true;
                         self.staging_source = StagingSource::Axis;
                         let d = est_dist.clamp(120.0, 320.0);
                         let chg_x = pose.x_mm + d * ray_yaw.cos();
@@ -1179,6 +1180,7 @@ impl DockingController {
                                 && p.lateral_mm.abs() > 38.0
                                 && p.reproj_err_px <= 1.35
                         }) {
+                            act.stop_motors = true;
                             self.staging_source = StagingSource::Plate;
                             let (fwd_mm, right_mm) = p3.stage_point_robot_frame(210.0);
                             let c = pose.yaw_rad.cos();
@@ -1279,7 +1281,7 @@ impl DockingController {
                     self.settle_after_ms = 0;
                     self.still_at = None;
                     act.stop_motors = true;
-                    self.tray_staged = false;
+                    self.visually_staged = false;
                     self.stage = DockStage::Spinning180;
                     self.stage_since_ms = now_ms;
                     act.dock_stage = Some(self.stage.as_str());
@@ -1430,7 +1432,7 @@ impl DockingController {
                         .atan2(self.align_charger_xy.0 - pose.x_mm);
                     let err = normalize_angle(des_yaw - pose.yaw_rad);
                     if err.abs() < 0.16 {
-                        self.tray_staged |= self.staging_source == StagingSource::Tray;
+                        self.visually_staged |= self.staging_source != StagingSource::Axis;
                         act.stop_motors = true;
                         self.stage = DockStage::Searching;
                         self.stage_since_ms = now_ms;

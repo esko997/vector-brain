@@ -1269,8 +1269,9 @@ fn a_measured_plate_gets_a_tighter_target_than_the_saved_axis() {
             let p = v.charger_pose_3d.as_mut().unwrap();
             p.tz_mm = 200.;
             p.normal_yaw_rad = 0.23;
-            c.step(200 * seq, &t, &v, true, 0.2, None, &mut m);
+            let a = c.step(200 * seq, &t, &v, true, 0.2, None, &mut m);
             if c.stage == DockStage::AlignCenterline {
+                assert!(a.stop_motors && a.motors.is_none());
                 break;
             }
         }
@@ -1307,19 +1308,20 @@ fn interrupting_a_slide_brakes_before_searching() {
         let a = step(&mut c, ms, &TelemetryFrame::default(), &v);
         assert!(a.stop_motors && a.motors.is_none());
         assert_eq!(c.stage, DockStage::Searching);
-        assert!(!c.tray_staged);
+        assert!(!c.visually_staged);
     }
 }
 
 #[test]
-fn completed_tray_alignment_is_not_undone_by_a_drifted_axis_on_reacquisition() {
-    for (measured, slipped) in [(true, false), (true, true), (false, false)] {
+fn measured_alignment_is_not_undone_by_a_drifted_axis_on_reacquisition() {
+    use StagingSource::*;
+    for (source, slipped) in [(Tray, false), (Tray, true), (Plate, false), (Plate, true), (Axis, false)] {
         let mut m = SpatialMap::default();
         m.pose.yaw_rad = 2.90;
         let mut c = DockingController {
             active: true,
             stage: DockStage::AlignCenterline,
-            staging_source: if measured { StagingSource::Tray } else { StagingSource::Axis },
+            staging_source: source,
             align_turning_to_charger: true,
             align_charger_xy: (-260., 64.),
             align_maneuvers: 1,
@@ -1332,8 +1334,8 @@ fn completed_tray_alignment_is_not_undone_by_a_drifted_axis_on_reacquisition() {
         };
         c.step(100, &t, &v, true, 0.2, None, &mut m);
         assert_eq!(c.stage, DockStage::Searching);
-        let completed = measured && !slipped;
-        assert_eq!(c.tray_staged, completed);
+        let completed = source != Axis && !slipped;
+        assert_eq!(c.visually_staged, completed);
         v = image(2, 300, 8.);
         v.charger_pose_3d.as_mut().unwrap().forward_mm = 280.;
         v.charger_dist_mm = 280.;
