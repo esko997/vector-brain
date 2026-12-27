@@ -1,9 +1,9 @@
 //! Headless differential-drive physics + sensor simulation driving the real `vector-brain` code.
 
-use crate::render::{render_camera, SimpleRng, SIM_H, SIM_W};
+use crate::render::{render_camera, render_camera_with_tray, SimpleRng, TrayStripeRender, SIM_H, SIM_W};
 use crate::world::{DockContact, RailSide, World, PROVISIONAL_NOMINAL_CLEARANCE_MM};
 use std::collections::VecDeque;
-use vector_brain::dock_evidence::DWELL_MS;
+use vector_brain::dock_evidence::{tray_pose, DWELL_MS};
 use vector_brain::map::{normalize_angle, Pose2D, SpatialMap};
 use vector_brain::nav_core::{DockingController, HomingController};
 use vector_brain::state::{AutonomyMode, VisionOverlay};
@@ -92,6 +92,16 @@ pub struct HardwareProfile {
     pub momentary_bounce_ticks: Option<u32>,
     /// When `momentary_bounce_ticks` fires, settle into Partial (2.2V) graze instead of None (0V).
     pub bounce_to_partial: bool,
+    /// Opt-in synthetic dock tray + center stripe rendering (`--stripe-alcove` only).
+    pub render_tray_stripe: bool,
+    /// Contrast multiplier for the rendered tray stripe (`1.0` nominal; `<= 0.08` negative control).
+    pub tray_contrast_scale: f32,
+    /// Head motor angular speed at 1.0 PWM (rad/s). Legacy default `1.4`; measured live `0.256 rad`
+    /// over `65 ms` at `0.48` PWM corresponds to `~8.2 rad/s` (`--stripe-alcove`).
+    pub head_speed_rad_s: f32,
+    /// When true, hardware IMU `accel_g[2]` tracks live `head_pitch` (minus ramp tilt) and the
+    /// controller receives the low-passed gravity pitch matching `autonomy.rs`.
+    pub imu_follows_head_pitch: bool,
 }
 
 impl Default for HardwareProfile {
@@ -113,6 +123,10 @@ impl Default for HardwareProfile {
             brake_coast_mm: 4.5,
             momentary_bounce_ticks: None,
             bounce_to_partial: false,
+            render_tray_stripe: false,
+            tray_contrast_scale: 1.0,
+            head_speed_rad_s: 1.4,
+            imu_follows_head_pitch: false,
         }
     }
 }
@@ -135,6 +149,13 @@ pub struct HardwareDiagnostics {
     pub right_rail_snags: u32,
     pub momentary_contact_bounces: u32,
     pub partial_contact_ticks: u32,
+    pub tray_recognized: bool,
+    pub tray_hits: u32,
+    pub tray_pose_hits: u32,
+    pub first_tray_lat_mm: Option<f32>,
+    pub last_tray_lat_mm: Option<f32>,
+    pub last_tray_yaw_deg: Option<f32>,
+    pub final_head_pitch_rad: f32,
     pub failed_reason: Option<String>,
     pub within_provisional_10mm: bool,
 }
@@ -198,16 +219,30 @@ fn compute_hardware_cliffs(
     (cliffs, mask, on_ramp_rear)
 }
 
+fn step_head_pitch(head_pitch: f32, mhead: f32, head_speed_rad_s: f32, dt: f32) -> f32 {
+    // Real Vector head motor has ~0.45 PWM stiction deadband.
+    let eff_head = if mhead.abs() < 0.45 { 0.0 } else { mhead };
+    (head_pitch + eff_head * head_speed_rad_s * dt).clamp(-0.38, 0.75)
+}
+
 fn compute_hardware_imu(
     hw: &HardwareProfile,
     tick: u64,
+    head_pitch: f32,
     last_yaw_dps: f32,
     on_ramp_rear: bool,
     wheels_moving: bool,
     snagged_rail: Option<RailSide>,
     rng: &mut SimpleRng,
 ) -> (ImuSample, bool) {
-    let pitch_z: f32 = if on_ramp_rear { 0.085 } else { 0.205 };
+    let pitch_z: f32 = if hw.imu_follows_head_pitch {
+        let eff_pitch = head_pitch - if on_ramp_rear { 0.12 } else { 0.0 };
+        eff_pitch.sin().clamp(-0.65, 0.75)
+    } else if on_ramp_rear {
+        0.085
+    } else {
+        0.205
+    };
     let mut floor_shock = false;
     let ay: f32 = if let Some(side) = snagged_rail {
         // Propped on a raised side rail: sustained roll persists even after braking to rest.
@@ -393,6 +428,8 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
 
     let hw = cfg.hardware.as_ref();
     let wheelbase_mm = hw.map_or(WHEELBASE_MM, |h| h.wheelbase_mm);
+    let head_speed_rad_s = hw.map_or(1.4, |h| h.head_speed_rad_s);
+    let mut head_pitch_filt: Option<f32> = None;
     let mut snagged_rail: Option<RailSide> = None;
     let mut next_capture_tick: u64 = 0;
     let mut capture_idx: usize = 0;
@@ -436,8 +473,7 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
             }
 
             // Head & lift kinematics (real Vector head motor has ~0.45 PWM stiction!)
-            let eff_head = if mhead.abs() < 0.45 { 0.0 } else { mhead };
-            head_pitch = (head_pitch + eff_head * 1.4 * dt).clamp(-0.38, 0.75);
+            head_pitch = step_head_pitch(head_pitch, mhead, head_speed_rad_s, dt);
             lift = (lift + mlift * 1.6 * dt).clamp(0.0, 1.0);
 
             // Check 4 corner IR cliffs before moving
@@ -658,18 +694,40 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
             // The lens sits ahead of the pivot. Only the hardware suite
             // models this lever arm. Keep the legacy camera at the origin.
             let lens_offset = if hw.is_some() { 34.0 } else { 0.0 };
-            let (rgb, gray, luma) = render_camera(
-                world,
-                true_x + lens_offset * true_yaw.cos(),
-                true_y + lens_offset * true_yaw.sin(),
-                true_yaw,
-                cam_pitch,
-                lift,
-                last_omega_rad_s,
-                flashlight,
-                luma_cap,
-                &mut rng,
-            );
+            let tray_render = hw.filter(|h| h.render_tray_stripe).map(|h| TrayStripeRender {
+                enabled: true,
+                contrast_scale: h.tray_contrast_scale,
+            });
+            let cam_x = true_x + lens_offset * true_yaw.cos();
+            let cam_y = true_y + lens_offset * true_yaw.sin();
+            let (rgb, gray, luma) = if tray_render.is_some() {
+                render_camera_with_tray(
+                    world,
+                    cam_x,
+                    cam_y,
+                    true_yaw,
+                    cam_pitch,
+                    lift,
+                    last_omega_rad_s,
+                    flashlight,
+                    luma_cap,
+                    tray_render,
+                    &mut rng,
+                )
+            } else {
+                render_camera(
+                    world,
+                    cam_x,
+                    cam_y,
+                    true_yaw,
+                    cam_pitch,
+                    lift,
+                    last_omega_rad_s,
+                    flashlight,
+                    luma_cap,
+                    &mut rng,
+                )
+            };
             cam_queue.push_back((tick + cfg.camera_delay_ticks as u64, rgb, gray, luma, cam_pitch));
         }
 
@@ -727,6 +785,18 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
             vis.charger_dist_mm = if confirmed { vres.charger_dist_mm } else { 0.0 };
             vis.charger_pose_3d = if confirmed { vres.charger_pose_3d } else { None };
             vis.tray = if confirmed { vres.tray } else { None };
+            if let Some(d) = hw_diag.as_mut() {
+                if let Some(t) = vis.tray {
+                    d.tray_recognized = true;
+                    d.tray_hits += 1;
+                    d.first_tray_lat_mm.get_or_insert(t.lateral_mm);
+                    d.last_tray_lat_mm = Some(t.lateral_mm);
+                    d.last_tray_yaw_deg = Some(t.normal_yaw_rad.to_degrees());
+                    if tray_pose(&vis).is_some() {
+                        d.tray_pose_hits += 1;
+                    }
+                }
+            }
             vis.visual_slip = visual_slip;
             vis.charger_source = if confirmed {
                 vres.charger_source.to_string()
@@ -765,6 +835,7 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
             let (sample, shock) = compute_hardware_imu(
                 h,
                 tick,
+                head_pitch,
                 last_yaw_dps,
                 on_ramp_rear,
                 wheels_moving_this_tick,
@@ -834,6 +905,21 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
         // 3. Feed telemetry into the REAL `SpatialMap` + `HomingController` / `DockingController`!
         map.update_from_telemetry(&telem);
 
+        let ctrl_head_pitch = if hw.is_some_and(|h| h.imu_follows_head_pitch) {
+            // Mirror `autonomy.rs` low-passed BMI160 gravity pitch estimate.
+            let raw = telem.imu.accel_g[2]
+                .atan2(-telem.imu.accel_g[0].min(-0.1))
+                .clamp(-0.6, 0.7);
+            let filt = match head_pitch_filt {
+                Some(prev) => prev * 0.8 + raw * 0.2,
+                None => raw,
+            };
+            head_pitch_filt = Some(filt);
+            filt
+        } else {
+            head_pitch
+        };
+
         let vision_fresh = vis.frame_seq != 0 && now_ms.saturating_sub(vis.frame_ms) < 1000;
         let act = match mode {
             AutonomyMode::ReturningHome => homing.step(
@@ -856,7 +942,7 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
                     &telem,
                     &vis,
                     vision_fresh,
-                    head_pitch,
+                    ctrl_head_pitch,
                     latest_fp.as_ref(),
                     &mut map,
                 );
@@ -971,6 +1057,7 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
         ) {
             if let Some(d) = hw_diag.as_mut() {
                 d.within_provisional_10mm = true_y.abs() <= PROVISIONAL_NOMINAL_CLEARANCE_MM;
+                d.final_head_pitch_rad = head_pitch;
             }
             trajectory.push((true_x, true_y));
             return TrialResult {
@@ -998,6 +1085,7 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
 
     if let Some(d) = hw_diag.as_mut() {
         d.within_provisional_10mm = true_y.abs() <= PROVISIONAL_NOMINAL_CLEARANCE_MM;
+        d.final_head_pitch_rad = head_pitch;
         if d.failed_reason.is_none() && final_stage != "docked" {
             d.failed_reason = Some(final_stage.clone());
         }
@@ -1098,7 +1186,7 @@ mod tests {
 
         // Moving on flat floor at shock tick -> isolated lateral spike > 0.20g
         let (shock_imu, is_shock) =
-            compute_hardware_imu(&hw, 15, 40.0, false, true, None, &mut rng);
+            compute_hardware_imu(&hw, 15, 0.205, 40.0, false, true, None, &mut rng);
         assert!(is_shock);
         assert!(shock_imu.accel_g[1].abs() > 0.20);
         // Gravity-projected gyro preserves exact yaw rate
@@ -1114,15 +1202,15 @@ mod tests {
 
         // Braked at rest on flat floor -> settles below 0.12g so nav_core continues reverse
         let (rest_imu, rest_shock) =
-            compute_hardware_imu(&hw, 15, 0.0, false, false, None, &mut rng);
+            compute_hardware_imu(&hw, 15, 0.205, 0.0, false, false, None, &mut rng);
         assert!(!rest_shock);
         assert!(rest_imu.accel_g[1].abs() < 0.12);
 
         // Snagged on left/right rail -> sustained roll persists even when braked at rest
         let (left_imu, _) =
-            compute_hardware_imu(&hw, 16, 0.0, true, false, Some(RailSide::Left), &mut rng);
+            compute_hardware_imu(&hw, 16, 0.205, 0.0, true, false, Some(RailSide::Left), &mut rng);
         let (right_imu, _) =
-            compute_hardware_imu(&hw, 16, 0.0, true, false, Some(RailSide::Right), &mut rng);
+            compute_hardware_imu(&hw, 16, 0.205, 0.0, true, false, Some(RailSide::Right), &mut rng);
         assert!(left_imu.accel_g[1] < -0.20);
         assert!(right_imu.accel_g[1] > 0.20);
         assert!(left_imu.accel_g[2] < 0.12); // ramp pitch shift
@@ -1204,5 +1292,77 @@ mod tests {
         assert!(d.frames_delivered > 0);
         assert!(d.repeated_frame_ticks > 0);
         assert!(d.max_frame_gap_ms >= 300 && d.max_frame_gap_ms <= 600);
+        assert!(!d.tray_recognized);
+        assert_eq!(d.tray_hits, 0);
+    }
+
+    #[test]
+    fn stripe_head_motor_pulse_and_imu_pitch_coupling() {
+        // Measured live pulse: 0.48 PWM for 65 ms moved pitch from -0.082 to +0.175 rad (+0.256 rad).
+        let after = step_head_pitch(-0.082, 0.48, 8.2, 0.065);
+        assert!(
+            (after - 0.174).abs() < 0.008,
+            "expected ~+0.174 rad after 65ms @ 0.48 PWM, got {after:+.3}"
+        );
+        // Sub-stiction command (< 0.45 PWM) produces no motion.
+        assert_eq!(step_head_pitch(-0.082, 0.35, 8.2, 0.065), -0.082);
+
+        // Opt-in IMU pitch coupling follows live head pitch on flat floor and shifts on ramp.
+        let hw = HardwareProfile {
+            imu_follows_head_pitch: true,
+            ..HardwareProfile::default()
+        };
+        let mut rng = SimpleRng::new(19);
+        let (low_imu, _) = compute_hardware_imu(&hw, 1, -0.082, 0.0, false, false, None, &mut rng);
+        let (high_imu, _) = compute_hardware_imu(&hw, 2, 0.175, 0.0, false, false, None, &mut rng);
+        let (ramp_imu, _) = compute_hardware_imu(&hw, 3, 0.175, 0.0, true, false, None, &mut rng);
+        assert!((low_imu.accel_g[2] - (-0.082f32).sin()).abs() < 1e-4);
+        assert!((high_imu.accel_g[2] - 0.175f32.sin()).abs() < 1e-4);
+        assert!(ramp_imu.accel_g[2] < high_imu.accel_g[2] - 0.08);
+    }
+
+    #[test]
+    fn stripe_head_settling_and_tray_recognition_tracked_in_trial() {
+        let w = World::alcove_4leg_table(8.0);
+        let stripe_hw = HardwareProfile {
+            label: "stripe_unit_pos30",
+            render_tray_stripe: true,
+            tray_contrast_scale: 1.0,
+            head_speed_rad_s: 8.2,
+            imu_follows_head_pitch: true,
+            ..HardwareProfile::default()
+        };
+        let mut cfg = test_hardware_cfg(9910, 220.0, 30.0, -174.0, stripe_hw);
+        cfg.scenario = "stripe_alcove".to_string();
+        cfg.start_head_pitch_rad = -0.082;
+        cfg.max_sim_secs = 5.0;
+        let r = run_homing_dock_trial(&w, &cfg);
+        let d = r.hw_diag.expect("stripe diagnostics present");
+        assert!(
+            (0.05..=0.35).contains(&d.final_head_pitch_rad),
+            "head pitch did not settle near +0.20 rad: {:+.3}",
+            d.final_head_pitch_rad
+        );
+        assert!(d.tray_recognized && d.tray_hits >= 1);
+        let first_lat = d.first_tray_lat_mm.expect("first tray lateral offset recorded");
+        assert!(first_lat > 18.0 && first_lat < 36.0, "unexpected +Y lateral {first_lat:+.1}mm");
+
+        // Negative low-contrast control must not report false tray recognition.
+        let neg_hw = HardwareProfile {
+            label: "stripe_unit_low_contrast",
+            render_tray_stripe: true,
+            tray_contrast_scale: 0.04,
+            head_speed_rad_s: 8.2,
+            imu_follows_head_pitch: true,
+            ..HardwareProfile::default()
+        };
+        let mut neg_cfg = test_hardware_cfg(9911, 215.0, 12.0, -177.0, neg_hw);
+        neg_cfg.scenario = "stripe_alcove".to_string();
+        neg_cfg.start_head_pitch_rad = -0.082;
+        neg_cfg.max_sim_secs = 5.0;
+        let r_neg = run_homing_dock_trial(&w, &neg_cfg);
+        let d_neg = r_neg.hw_diag.expect("negative stripe diagnostics present");
+        assert!(!d_neg.tray_recognized);
+        assert_eq!(d_neg.tray_hits, 0);
     }
 }

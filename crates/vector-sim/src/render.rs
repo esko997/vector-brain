@@ -5,10 +5,22 @@
 use crate::world::World;
 use vector_brain::charger_pose::{POSE_HFOV_RAD, POSE_VFOV_RAD};
 use vector_brain::map::normalize_angle;
+use vector_brain::tray_stripe::PROVISIONAL_STRIPE_WIDTH_MM;
 use vector_proto::FlashlightMode;
 
 pub const SIM_W: usize = 320;
 pub const SIM_H: usize = 240;
+
+/// Opt-in synthetic dock tray and center-stripe rendering options (`--stripe-alcove`).
+/// Dimensions (ramp slope, tray extent, and `PROVISIONAL_STRIPE_WIDTH_MM`) are provisional
+/// approximations for simulator coverage and not measured hardware ground truth.
+#[derive(Debug, Clone, Copy)]
+pub struct TrayStripeRender {
+    pub enabled: bool,
+    /// Contrast multiplier for the gray center stripe relative to the matte-black tray
+    /// (`1.0` = nominal matte-gray stripe; `<= 0.08` = washed-out negative control).
+    pub contrast_scale: f32,
+}
 
 pub struct SimpleRng(u64);
 
@@ -31,7 +43,8 @@ impl SimpleRng {
 }
 
 /// Render a 320x240 RGB + grayscale synthetic camera frame from Vector's current physical pose.
-/// Returns `(rgb, gray, raw_cam_luma)`.
+/// Returns `(rgb, gray, raw_cam_luma)`. Keeps legacy / `--direct-alcove` / `--hardware-alcove`
+/// scenes unchanged (no synthetic tray stripe).
 pub fn render_camera(
     world: &World,
     x_mm: f32,
@@ -42,6 +55,37 @@ pub fn render_camera(
     omega_rad_s: f32,
     flashlight: FlashlightMode,
     luma_cap: Option<f32>,
+    rng: &mut SimpleRng,
+) -> (Vec<u8>, Vec<u8>, f32) {
+    render_camera_with_tray(
+        world,
+        x_mm,
+        y_mm,
+        yaw_rad,
+        head_pitch_rad,
+        lift_height,
+        omega_rad_s,
+        flashlight,
+        luma_cap,
+        None,
+        rng,
+    )
+}
+
+/// Render a 320x240 synthetic camera frame with an optional provisional dock tray + center stripe
+/// projected from the dock ramp plane (`--stripe-alcove`).
+#[allow(clippy::too_many_arguments)]
+pub fn render_camera_with_tray(
+    world: &World,
+    x_mm: f32,
+    y_mm: f32,
+    yaw_rad: f32,
+    head_pitch_rad: f32,
+    lift_height: f32,
+    omega_rad_s: f32,
+    flashlight: FlashlightMode,
+    luma_cap: Option<f32>,
+    tray_stripe: Option<TrayStripeRender>,
     rng: &mut SimpleRng,
 ) -> (Vec<u8>, Vec<u8>, f32) {
     let w = SIM_W;
@@ -236,6 +280,125 @@ pub fn render_camera(
         }
     }
 
+    // 2b. Opt-in 3D ray-plane projection of the matte-black charger tray base + centered
+    //     matte-gray guide stripe sloping down from the backplate toward the front ramp lip.
+    //     Provisional dimensions only (pending physical caliper verification).
+    if let Some(tray_cfg) = tray_stripe.filter(|t| t.enabled) {
+        if x_mm > world.dock.backplate_x + 12.0
+            && dist_c > 70.0
+            && dist_c < 1400.0
+            && rel_bear.abs() < (POSE_HFOV_RAD * 0.65)
+            && view_ang < 1.25
+        {
+            let cos_y = yaw_rad.cos();
+            let sin_y = yaw_rad.sin();
+            let cos_p = head_pitch_rad.cos();
+            let sin_p = head_pitch_rad.sin();
+            let cam_z_mm = 38.0f32;
+
+            // Provisional sloped tray ramp plane: z(x) = z_back - (x - backplate_x) * tan(slope)
+            let tray_z_back_mm = 10.0f32;
+            let tan_slope = 10.0_f32.to_radians().tan();
+            let c_plane = tray_z_back_mm + world.dock.backplate_x * tan_slope;
+            let tray_x_min = world.dock.backplate_x;
+            let tray_x_max = 64.0f32;
+            let stripe_x_min = -24.0f32; // Recessed dark contact-pin bay ahead of backplate
+            let stripe_x_max = 60.0f32;
+            let tray_hw = 48.0f32;
+            let stripe_hw = 0.5 * PROVISIONAL_STRIPE_WIDTH_MM;
+
+            let mut u_min = w as f32;
+            let mut u_max = 0.0f32;
+            let mut v_min = h as f32;
+            let mut v_max = 0.0f32;
+            let mut any_visible = false;
+            for &wx in &[tray_x_min, tray_x_max] {
+                let wz = tray_z_back_mm - (wx - world.dock.backplate_x) * tan_slope;
+                for &wy in &[-tray_hw, tray_hw] {
+                    let rx_w = wx - x_mm;
+                    let ry_w = wy - y_mm;
+                    let rz_w = wz - cam_z_mm;
+                    let zr = rx_w * cos_y + ry_w * sin_y;
+                    let xr = rx_w * sin_y - ry_w * cos_y;
+                    let yr = -rz_w;
+                    let xc = xr;
+                    let yc = yr * cos_p + zr * sin_p;
+                    let zc = -yr * sin_p + zr * cos_p;
+                    if zc > 20.0 {
+                        any_visible = true;
+                        let u = cx + fx * (xc / zc);
+                        let v = cy + fy * (yc / zc);
+                        u_min = u_min.min(u);
+                        u_max = u_max.max(u);
+                        v_min = v_min.min(v);
+                        v_max = v_max.max(v);
+                    } else {
+                        // Near-plane clipping: front corners close to/behind lens span bottom edge.
+                        any_visible = true;
+                        u_min = 0.0;
+                        u_max = w as f32;
+                        v_max = h as f32;
+                    }
+                }
+            }
+
+            if any_visible {
+                let px0 = (u_min.floor() as isize - 1).clamp(0, w as isize - 1) as usize;
+                let px1 = (u_max.ceil() as isize + 1).clamp(0, w as isize - 1) as usize;
+                let py0 = (v_min.floor() as isize - 1).clamp(0, h as isize - 1) as usize;
+                let py1 = (v_max.ceil() as isize + 1).clamp(0, h as isize - 1) as usize;
+
+                let depth_m = (dist_c * rel_bear.cos()).max(60.0) / 1000.0;
+                let tray_illum = ((world.ambient_luma + fl_power / (depth_m * depth_m + 0.22)) / 72.0)
+                    .clamp(0.09, 1.35);
+                let tray_blk = (16.0 * tray_illum).clamp(4.0, 42.0);
+                let stripe_nom = 115.0 * tray_illum;
+                let c_scale = tray_cfg.contrast_scale.clamp(0.0, 1.5);
+                let tray_blk_u8 = tray_blk as u8;
+                let stripe_u8 = (tray_blk + (stripe_nom - tray_blk) * c_scale)
+                    .clamp(tray_blk, 235.0) as u8;
+
+                let plane_num = c_plane - (cam_z_mm + x_mm * tan_slope);
+                for py in py0..=py1 {
+                    let yc_ray = (py as f32 + 0.5 - cy) / fy;
+                    for px in px0..=px1 {
+                        let xc_ray = (px as f32 + 0.5 - cx) / fx;
+                        let xr = xc_ray;
+                        let yr = yc_ray * cos_p - sin_p;
+                        let zr = yc_ray * sin_p + cos_p;
+                        let rdx = zr * cos_y + xr * sin_y;
+                        let rdy = zr * sin_y - xr * cos_y;
+                        let rdz = -yr;
+                        let denom = rdz + rdx * tan_slope;
+                        if denom >= -1e-4 {
+                            continue;
+                        }
+                        let t = plane_num / denom;
+                        if t <= 20.0 {
+                            continue;
+                        }
+                        let ray_xy_dist = t * rdx.hypot(rdy);
+                        if col_dists[px] + 15.0 < ray_xy_dist {
+                            continue;
+                        }
+                        let hx = x_mm + t * rdx;
+                        let hy = y_mm + t * rdy;
+                        if hx >= tray_x_min && hx <= tray_x_max && hy.abs() <= tray_hw {
+                            let on_stripe =
+                                hx >= stripe_x_min && hx <= stripe_x_max && hy.abs() <= stripe_hw;
+                            let val = if on_stripe { stripe_u8 } else { tray_blk_u8 };
+                            let idx = (py * w + px) * 3;
+                            rgb[idx] = val;
+                            rgb[idx + 1] = val;
+                            rgb[idx + 2] = val;
+                            gray[py * w + px] = val;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // 3. Raised lift occlusion (if lift_height > 0.35, Vector's black lift arm blocks bottom-middle view!)
     if lift_height > 0.35 {
         let bar_y = ((h as f32) * (0.85 - (lift_height - 0.35) * 0.5)).clamp(80.0, 210.0) as usize;
@@ -299,4 +462,242 @@ pub fn render_camera(
     }
 
     (rgb, gray, raw_luma)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vector_brain::charger_pose::CHARGER_SQUARE_MM;
+    use vector_brain::dock_evidence::tray_pose;
+    use vector_brain::state::VisionOverlay;
+    use vector_brain::tray_stripe;
+    use vector_brain::vision;
+
+    fn project_icon_corners(
+        world: &World,
+        x_mm: f32,
+        y_mm: f32,
+        yaw_rad: f32,
+        cam_pitch_rad: f32,
+    ) -> [(f32, f32); 4] {
+        let cx = SIM_W as f32 * 0.5;
+        let cy = SIM_H as f32 * 0.5;
+        let fx = cx / (POSE_HFOV_RAD * 0.5).tan();
+        let fy = cy / (POSE_VFOV_RAD * 0.5).tan();
+        let cos_y = yaw_rad.cos();
+        let sin_y = yaw_rad.sin();
+        let cos_p = cam_pitch_rad.cos();
+        let sin_p = cam_pitch_rad.sin();
+        let cam_z = 38.0f32;
+        let icon_z = 36.0f32;
+        let half = 0.5 * CHARGER_SQUARE_MM;
+        let pts = [
+            (-half, icon_z + half), // TL
+            (half, icon_z + half),  // TR
+            (half, icon_z - half),  // BR
+            (-half, icon_z - half), // BL
+        ];
+        let mut corners = [(0.0f32, 0.0f32); 4];
+        for (i, &(wy, wz)) in pts.iter().enumerate() {
+            let rx_w = world.dock.backplate_x - x_mm;
+            let ry_w = wy - y_mm;
+            let rz_w = wz - cam_z;
+            let zr = rx_w * cos_y + ry_w * sin_y;
+            let xr = rx_w * sin_y - ry_w * cos_y;
+            let yr = -rz_w;
+            let xc = xr;
+            let yc = yr * cos_p + zr * sin_p;
+            let zc = -yr * sin_p + zr * cos_p;
+            assert!(zc > 20.0, "icon corner behind camera");
+            corners[i] = (cx + fx * (xc / zc), cy + fy * (yc / zc));
+        }
+        corners
+    }
+
+    #[test]
+    fn tray_stripe_head_on_and_offset_views_recover_signed_lateral_mm() {
+        let world = World::alcove_4leg_table(8.0);
+        let tray_on = Some(TrayStripeRender {
+            enabled: true,
+            contrast_scale: 1.0,
+        });
+        let lens_offset = 34.0f32;
+
+        // (chassis_x, chassis_y, yaw_deg) covering head-on, ±15mm, and ±30mm offsets
+        // with the 34mm hardware camera lever arm applied to the lens position.
+        let cases = [
+            (215.0f32, 0.0f32, 180.0f32, 0.0f32),
+            (216.0, 15.0, -176.0, 0.0),
+            (216.0, -15.0, 176.0, 0.0),
+            (220.0, 30.0, -174.0, 0.0),
+            (220.0, -30.0, 174.0, 0.0),
+            (220.0, 30.0, 180.0, 0.0),
+            (220.0, -30.0, 180.0, 0.0),
+        ];
+
+        for (i, &(cx_mm, cy_mm, yaw_deg, cam_pitch)) in cases.iter().enumerate() {
+            let yaw = yaw_deg.to_radians();
+            let lx = cx_mm + lens_offset * yaw.cos();
+            let ly = cy_mm + lens_offset * yaw.sin();
+            let mut rng = SimpleRng::new(7100 + i as u64);
+            let (rgb, gray, _) = render_camera_with_tray(
+                &world,
+                lx,
+                ly,
+                yaw,
+                cam_pitch,
+                0.0,
+                0.0,
+                FlashlightMode::FullWhite,
+                Some(11.0),
+                tray_on,
+                &mut rng,
+            );
+            let corners = project_icon_corners(&world, lx, ly, yaw, cam_pitch);
+            let est = tray_stripe::estimate(&gray, SIM_W, SIM_H, corners)
+                .expect("stable standoff view should recognize tray stripe");
+            assert!(
+                (est.lateral_mm - ly).abs() < 4.5,
+                "case {i} (lens_y={ly:+.1}): got lat={:+.2}mm",
+                est.lateral_mm
+            );
+            if ly.abs() >= 10.0 {
+                assert_eq!(
+                    est.lateral_mm.signum(),
+                    ly.signum(),
+                    "case {i} wrong sign: got {:+.2}mm for lens_y={ly:+.1}",
+                    est.lateral_mm
+                );
+            } else {
+                assert!(est.lateral_mm.abs() < 3.0, "head-on lat={:+.2}mm", est.lateral_mm);
+                assert!(
+                    est.normal_yaw_rad.abs() < 0.06,
+                    "head-on yaw={:+.3}rad",
+                    est.normal_yaw_rad
+                );
+            }
+            assert!(est.confidence >= 0.65, "case {i} low conf={:.2}", est.confidence);
+
+            // End-to-end check through `vision::analyze_rgb_gray` + `dock_evidence::tray_pose`
+            let vres = vision::analyze_rgb_gray(&rgb, &gray, SIM_W, SIM_H, cam_pitch, &[]);
+            assert!(vres.charger_detected, "case {i} charger not detected");
+            let vtray = vres.tray.expect("case {i} vision pipeline missed tray stripe");
+            assert!(
+                (vtray.lateral_mm - ly).abs() < 6.0,
+                "case {i} vision tray lat={:+.2}mm vs lens_y={ly:+.1}mm",
+                vtray.lateral_mm
+            );
+            let overlay = VisionOverlay {
+                charger_pose_3d: vres.charger_pose_3d,
+                tray: vres.tray,
+                ..Default::default()
+            };
+            assert!(
+                tray_pose(&overlay).is_some(),
+                "case {i} tray_pose geometric consistency gate rejected clean render"
+            );
+        }
+    }
+
+    #[test]
+    fn tray_stripe_rejects_clipped_low_contrast_and_legacy_views() {
+        let world = World::alcove_4leg_table(8.0);
+        let tray_on = Some(TrayStripeRender {
+            enabled: true,
+            contrast_scale: 1.0,
+        });
+
+        // 1. Legacy renderer (`render_camera`) keeps tray disabled
+        let mut rng_leg = SimpleRng::new(7200);
+        let (_, gray_leg, _) = render_camera(
+            &world,
+            181.0,
+            0.0,
+            std::f32::consts::PI,
+            0.0,
+            0.0,
+            0.0,
+            FlashlightMode::FullWhite,
+            Some(11.0),
+            &mut rng_leg,
+        );
+        let c_leg = project_icon_corners(&world, 181.0, 0.0, std::f32::consts::PI, 0.0);
+        assert!(tray_stripe::estimate(&gray_leg, SIM_W, SIM_H, c_leg).is_none());
+
+        // 2. Clipped close-up view (fwd = 94 mm): tray extends past image bottom
+        let mut rng_clip = SimpleRng::new(7201);
+        let (_, gray_clip, _) = render_camera_with_tray(
+            &world,
+            46.0,
+            5.0,
+            std::f32::consts::PI,
+            0.0,
+            0.0,
+            0.0,
+            FlashlightMode::FullWhite,
+            Some(11.0),
+            tray_on,
+            &mut rng_clip,
+        );
+        let c_clip = project_icon_corners(&world, 46.0, 5.0, std::f32::consts::PI, 0.0);
+        assert!(tray_stripe::estimate(&gray_clip, SIM_W, SIM_H, c_clip).is_none());
+
+        // 3. Clipped by upward head pitch at close standoff
+        let mut rng_up = SimpleRng::new(7202);
+        let (_, gray_up, _) = render_camera_with_tray(
+            &world,
+            92.0,
+            0.0,
+            std::f32::consts::PI,
+            0.24,
+            0.0,
+            0.0,
+            FlashlightMode::FullWhite,
+            Some(11.0),
+            tray_on,
+            &mut rng_up,
+        );
+        let c_up = project_icon_corners(&world, 92.0, 0.0, std::f32::consts::PI, 0.24);
+        assert!(tray_stripe::estimate(&gray_up, SIM_W, SIM_H, c_up).is_none());
+
+        // 4. Low-contrast washed-out tray negative control at nominal standoff
+        let mut rng_low = SimpleRng::new(7203);
+        let (_, gray_low, _) = render_camera_with_tray(
+            &world,
+            181.0,
+            12.0,
+            (-176.0f32).to_radians(),
+            0.0,
+            0.0,
+            0.0,
+            FlashlightMode::FullWhite,
+            Some(11.0),
+            Some(TrayStripeRender {
+                enabled: true,
+                contrast_scale: 0.04,
+            }),
+            &mut rng_low,
+        );
+        let c_low = project_icon_corners(&world, 181.0, 12.0, (-176.0f32).to_radians(), 0.0);
+        assert!(tray_stripe::estimate(&gray_low, SIM_W, SIM_H, c_low).is_none());
+
+        // 5. Negative away-facing view (no charger, no tray)
+        let mut rng_away = SimpleRng::new(7204);
+        let (rgb_away, gray_away, _) = render_camera_with_tray(
+            &world,
+            215.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            FlashlightMode::FullWhite,
+            Some(11.0),
+            tray_on,
+            &mut rng_away,
+        );
+        let vres_away = vision::analyze_rgb_gray(&rgb_away, &gray_away, SIM_W, SIM_H, 0.0, &[]);
+        assert!(!vres_away.charger_detected);
+        assert!(vres_away.tray.is_none());
+    }
 }
