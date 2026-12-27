@@ -229,9 +229,126 @@ pub(super) fn paired_house(
         && (0.80..=1.40).contains(&(cw / tw))
         && (1.0..=1.92).contains(&((cy - ty) / tw))
         && (cx - tx).abs() < tw * 0.33
-        && house.corners_px[0].1.min(house.corners_px[1].1)
-            > tag[2].1.max(tag[3].1) - 3.
+        && house.corners_px[0].1.min(house.corners_px[1].1) > tag[2].1.max(tag[3].1) - 3.
         && (house.dist_mm - tag_range).abs() < (tag_range * 0.24).min(53.)
+}
+
+/// A dim border can break into disconnected components. The printed
+/// marker provides a small search region, but none of the pose corners.
+/// Locate the lower square independently and check the interior pictogram
+/// in the perspective of that square. An empty frame cannot stand in for it.
+pub(super) fn guided_house(
+    gray: &[u8],
+    w: usize,
+    h: usize,
+    pitch: f32,
+    tag: Quad,
+    range: f32,
+) -> Option<crate::charger_pose::ChargerPose3D> {
+    let tw = (tag[1].0 - tag[0].0 + tag[2].0 - tag[3].0) * 0.5;
+    if !(23.0..=82.0).contains(&tw)
+        || !(110.0..=330.0).contains(&range)
+        || w < 64
+        || h < 48
+        || gray.len() != w.checked_mul(h)?
+    {
+        return None;
+    }
+    let x = tag.iter().map(|p| p.0).sum::<f32>() * 0.25;
+    let y = tag.iter().map(|p| p.1).sum::<f32>() * 0.25;
+    let img = Image { gray, w, h };
+    let mut best = None;
+    let mut max_score = 0.;
+    for (dy, scale) in [(1.24, 1.45), (1.5, 1.35), (1.22, 1.23)] {
+        let size = tw * scale;
+        let left = (x - size * 0.5).round();
+        let top = (y + dy * tw - size * 0.5).round();
+        if left < 1. || top < 1. || left + size >= w as f32 || top + size >= h as f32 {
+            continue;
+        }
+        let Some(p) = crate::charger_pose::estimate_charger_pose_3d(
+            gray,
+            w,
+            h,
+            left as usize,
+            top as usize,
+            size.round() as usize,
+            pitch,
+        ) else {
+            continue;
+        };
+        if !paired_house(tag, range, p) || p.reproj_err_px > 1.75 {
+            continue;
+        }
+        if let Some(score) = img.house_score(p.corners_px) {
+            if score > max_score {
+                max_score = score;
+                best = Some(p);
+            }
+        }
+    }
+    best
+}
+
+impl Image<'_> {
+    fn house_score(&self, q: Quad) -> Option<f32> {
+        let project = projector(q)?;
+        let sample = |x, y| self.value(project(x, y));
+        // A bright ridge with dark material on both sides is required on
+        // all four edges. Work in local contrast to tolerate uneven light.
+        let mut outer = 0.;
+        for side in 0..4 {
+            let mut good = 0;
+            for i in 0..9 {
+                let u = 0.22 + i as f32 * 0.07;
+                let at = |v| match side {
+                    0 => sample(u, v),
+                    1 => sample(1. - v, u),
+                    2 => sample(u, 1. - v),
+                    _ => sample(v, u),
+                };
+                let light = (at(0.042)? + at(0.070)?) * 0.5;
+                let diff = light - at(-0.047)?.max(at(0.17)?);
+                if diff > 10. {
+                    good += 1;
+                }
+                outer += diff;
+            }
+            if good < 6 {
+                return None;
+            }
+        }
+        let contrast = outer / 36.;
+        if contrast < 17. {
+            return None;
+        }
+        let delta = (contrast * 0.29).max(7.);
+        // The roof peaks between the side posts. The space between
+        // them and the two strips beyond the walls must remain dark.
+        let mut roof = 0;
+        for y in [0.30, 0.34, 0.38] {
+            if sample(0.5, y)? > 0.5 * (sample(0.24, y)? + sample(0.76, y)?) + delta {
+                roof += 1;
+            }
+        }
+        if roof < 2 {
+            return None;
+        }
+        for side in [-1., 1.] {
+            let mut post = 0;
+            for y in [0.51, 0.55, 0.59, 0.63, 0.67] {
+                let wall = sample(0.5 + side * 0.135, y)?.max(sample(0.5 + side * 0.16, y)?);
+                let moat = sample(0.5 + side * 0.26, y)?.max(sample(0.5, y)?);
+                if wall > moat + delta {
+                    post += 1;
+                }
+            }
+            if post < 3 {
+                return None;
+            }
+        }
+        Some(contrast)
+    }
 }
 
 #[cfg(test)]
@@ -241,6 +358,30 @@ mod tests {
 
     fn square(x: f32, y: f32, w: f32) -> Quad {
         [(x, y), (x + w, y), (x + w, y + w), (x, y + w)]
+    }
+
+    #[test]
+    fn raw_house_search_needs_four_ridges_and_an_intact_icon() {
+        let tag = square(140., 48., 40.);
+        for defect in 0..6 {
+            let mut gray = vec![12; 320 * 240];
+            for y in 0..44 {
+                for x in 0..44 {
+                    let rim = x < 4 || x >= 40 || y < 4 || y >= 40;
+                    let post = (22..31).contains(&y)
+                        && ((defect != 1 && (14..18).contains(&x))
+                            || (defect != 2 && (26..30).contains(&x)));
+                    let roof = defect != 3
+                        && (12..22).contains(&y)
+                        && (x as i32 - 22).unsigned_abs() as usize <= y - 10;
+                    if rim && (defect != 4 || x > 4) || (defect != 5 && (post || roof)) {
+                        gray[(96 + y) * 320 + 138 + x] = 56;
+                    }
+                }
+            }
+            let p = guided_house(&gray, 320, 240, 0., tag, 192.);
+            assert_eq!(p.is_some(), defect == 0, "defect {defect}, {p:?}");
+        }
     }
 
     #[test]

@@ -658,7 +658,11 @@ pub fn analyze_rgb_gray(
             t0.bearing_rad = -p.tx_mm.atan2(p.tz_mm);
         }
         let house = crate::charger_outline::localize(gray, w, h, head_pitch_rad)
-            .filter(|&p| tag::paired_house(t0.corners_px, t0.dist_mm, p));
+            .filter(|&p| tag::paired_house(t0.corners_px, t0.dist_mm, p))
+            .or_else(|| {
+                if t0.bit_errors != 0 {return None;}
+                tag::guided_house(gray, w, h, head_pitch_rad, t0.corners_px, t0.dist_mm)
+            });
         t0.paired = house.is_some();
         let pose = house.or(paper);
         let tray = house.and_then(tray_at);
