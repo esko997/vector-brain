@@ -1855,11 +1855,24 @@ fn main() {
     } else {
         build_benchmark_suite()
     };
+    let image_dir = args.iter().position(|a| a == "--trace-images").map(|i| {
+        assert!(args.windows(2).any(|w| w[0] == "--trace-seed"),
+            "--trace-images requires --trace-seed");
+        let name = args.get(i+1).filter(|s| !s.starts_with("--"))
+            .expect("--trace-images requires a new directory name");
+        std::path::PathBuf::from(name)
+    });
     if let Some(w) = args.windows(2).find(|w| w[0] == "--trace-seed") {
         let target_seed: u64 = w[1].parse().expect("seed u64");
         for (world, mut cfg) in suite {
             if cfg.seed == target_seed {
                 cfg.trace = true;
+                if let Some(path) = &image_dir {
+                    let hw = cfg.hardware.as_mut().filter(|h| h.camera_stream.is_some())
+                        .expect("--trace-images requires --stream-approach or --varied-approach");
+                    std::fs::create_dir(path).expect("create a new trace directory");
+                    hw.image_dir = Some(path.clone());
+                }
                 let r = run_homing_dock_trial(&world, &cfg);
                 println!("RESULT: docked={} t={:.1}s stage={} pos=({:.0},{:.0}) yaw={:.0}deg retries={} stalls={}",
                     r.docked, r.sim_secs, r.final_stage, r.final_x_mm, r.final_y_mm, r.final_yaw_deg, r.retries, r.stall_trips);

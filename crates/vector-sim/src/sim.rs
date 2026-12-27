@@ -114,6 +114,7 @@ pub struct HardwareProfile {
     /// Render the body JPEG at sensor output size with a separate
     /// optical elevation and pose-solver pitch.
     pub camera_stream: Option<crate::stream::Camera>,
+    pub image_dir: Option<std::path::PathBuf>,
 }
 
 /// Opt-in ramp-transition sensor & dynamics profile for `--ramp-alcove` stress tests.
@@ -313,6 +314,7 @@ impl Default for HardwareProfile {
             ramp_model: None,
             paired_tag: None,
             camera_stream: None,
+            image_dir: None,
         }
     }
 }
@@ -1793,6 +1795,11 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
             cam_luma = luma;
             let vres = if stream.is_some() {
                 let jpeg = crate::stream::encode(&rgb);
+                if let Some(path) = hw.and_then(|h| h.image_dir.as_ref()) {
+                    let name = format!("{:06}-{:09}.jpg", vis.frame_seq, vis.frame_ms);
+                    std::fs::write(path.join(&name), &jpeg).expect("write synthetic JPEG");
+                    println!("JPEG {name} pitch={frame_pitch} delivered={now_ms} luma={luma:.2}");
+                }
                 vision::analyze_jpeg(&jpeg, frame_pitch, &map.charger_keyframes)
                     .expect("synthetic JPEG should decode")
             } else {

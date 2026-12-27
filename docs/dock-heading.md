@@ -22,6 +22,8 @@ done
 target/release/vector-sim --varied-approach --trace-seed 2620
 ```
 
+For a single stream or varied trace, add `--trace-images NEW_DIRECTORY` to save each original synthetic JPEG. Its name contains the frame number and capture time in milliseconds. The trace reports the pose-fit pitch and delivery time. Use that pitch with `dock_replay` for single-frame comparisons.
+
 When cross-compiling, use the target-specific release directory. These are optional simulations with the native detector. Check `hw_diag.paired_diag.standoffs` for the pitch, two quads and physical pose at the controller decision. `reverses` records the actual start of each reverse. The simulated truth stays outside the controller.
 
 | Suite | What changes | Earlier aim | Revised aim |
