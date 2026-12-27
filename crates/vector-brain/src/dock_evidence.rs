@@ -1,6 +1,7 @@
 //! Evidence is updated by sensor samples. Controller ticks may reuse a sample,
 //! but cannot turn it into a second observation.
 mod edges;
+pub(crate) use edges::paired_direction;
 use crate::charger_pose::ChargerPose3D;
 use crate::state::VisionOverlay;
 use vector_proto::{SafetyTrip, TelemetryFrame};

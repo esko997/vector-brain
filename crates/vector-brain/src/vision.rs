@@ -1927,7 +1927,7 @@ mod tests {
         let t = resample::print(&img, &gray, 0., house).expect("valid distant pair");
         assert_eq!((t.id, t.bit_errors, t.exposures, t.paired), (0, 0, 1, true));
         let mut close = house;
-        close.forward_mm = 246.;
+        close.dist_mm = 150.;
         assert!(resample::print(&img, &gray, 0., close).is_none());
         assert!(resample::print(&img, &vec![20; 320 * 240], 0., house).is_none());
         let mut shifted = house;

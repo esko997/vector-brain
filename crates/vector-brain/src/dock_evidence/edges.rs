@@ -8,14 +8,25 @@ use crate::charger_pose::{POSE_HFOV_RAD, POSE_VFOV_RAD};
 /// image coordinates. Parallel edges have m = -b*tan(phi). Allow a small
 /// common slope offset for roll. Reject observations with poor leverage.
 pub(super) fn estimate(v: &VisionOverlay, p: ChargerPose3D, pitch: f32) -> Option<f32> {
-    if !(-0.5..=0.6).contains(&pitch) || !(110.0..=265.).contains(&p.tz_mm) {
-        return None;
-    }
     let paper = v
         .detected_tags
         .iter()
         .find(|t| t.id == 0 && t.paired && t.bit_errors <= 1)?
         .quad?;
+    paired_direction(paper, p, pitch)
+}
+
+/// A second way to sample one exposure can recover the code on a
+/// house whose individual outline fits the wrong viewing direction.
+/// Check all four horizontal edges before accepting such a close pair.
+pub(crate) fn paired_direction(
+    paper: [(f32, f32); 4],
+    p: ChargerPose3D,
+    pitch: f32,
+) -> Option<f32> {
+    if !(-0.5..=0.6).contains(&pitch) || !(110.0..=265.).contains(&p.tz_mm) {
+        return None;
+    }
     let house = p.corners_px.map(|(x, y)| (x / 320., y / 240.));
     let (s, c) = pitch.sin_cos();
     let project = |(x, y): (f32, f32)| {
@@ -174,6 +185,15 @@ mod tests {
             },
             pose,
         )
+    }
+
+    #[test]
+    fn inconsistent_outline_normal_cannot_confirm_a_recovered_code() {
+        let (v, mut p) = view(0., 0.17);
+        let q = v.detected_tags[0].quad.unwrap();
+        assert!(paired_direction(q, p, 0.17).is_some());
+        p.normal_yaw_rad = 0.34;
+        assert!(paired_direction(q, p, 0.17).is_none());
     }
 
     #[test]

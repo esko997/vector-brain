@@ -72,9 +72,10 @@ pub(super) fn print(
     pitch: f32,
     house: ChargerPose3D,
 ) -> Option<DetectedTag> {
-    // Only restore approach guidance outside the 246 mm staging band.
-    // A resampled outline close in can trigger a different lateral move.
-    if house.reproj_err_px > 1.35 || house.forward_mm <= 246.0 || house.dist_mm > 330.0 {
+    if !(0.0..=1.35).contains(&house.reproj_err_px)
+        || !(165.0..=330.0).contains(&house.dist_mm)
+        || !house.forward_mm.is_finite()
+    {
         return None;
     }
     // The fallback blob detector can report the same source label.
@@ -103,8 +104,13 @@ pub(super) fn print(
         super::TAG_PHYSICAL_MM,
     )
     .filter(|p| p.reproj_err_px <= 1.35 && p.normal_yaw_rad.abs() < 0.83)?;
-    if p.forward_mm <= 246.0 || !tag::paired_house(t.corners_px, p.dist_mm, house) {
+    if !tag::paired_house(t.corners_px, p.dist_mm, house) {
         return None;
+    }
+    // Inside the staging band an inconsistent normal could send Vector
+    // sideways. Require the existing shared-direction check as well.
+    if house.forward_mm <= 246.0 {
+        crate::dock_evidence::paired_direction(t.quad, house, pitch)?;
     }
     t.dist_mm = p.dist_mm;
     t.bearing_rad = -p.tx_mm.atan2(p.tz_mm);
