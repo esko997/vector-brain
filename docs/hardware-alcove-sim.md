@@ -12,8 +12,12 @@ target/release/vector-sim --hardware-alcove --trace-seed 1106
 target/release/vector-sim --hardware-alcove --svg "$OUT/hw-alcove.svg"
 ```
 
-All legacy runs keep `SimConfig.hardware = None` and retain their exact original
-physics, contact windows, camera cadence, and JSON report shape.
+Legacy runs keep `SimConfig.hardware = None`, original contact windows, camera
+cadence and JSON report shape. All suites now apply motor expiry at substep
+resolution, including turns shorter than one controller tick. The hardware
+suite alone projects the lens from 34 mm ahead of the pivot, estimated from
+changes in bearing across stationary views separated by a turn. The estimate
+depends on the pinhole model and gyro calibration.
 
 ## Modeled hardware mechanisms
 

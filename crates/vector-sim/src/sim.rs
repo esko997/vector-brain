@@ -332,6 +332,14 @@ fn should_score_docked(
     }
 }
 
+/// Duration of the previous command within a substep ending at or before
+/// `now`. Checking the deadline only at the 100 ms controller tick erases
+/// short trim pulses and makes the simulated gyro miss the entire turn.
+fn command_ms(now: u64, substep: u64, deadline: u64) -> u64 {
+    let start = now.saturating_sub(100) + substep * 20;
+    deadline.saturating_sub(start).min(20)
+}
+
 /// Run one full headless Return-Home -> Visual-Docking trial against the real `vector-brain`
 /// `SpatialMap`, `vision::analyze_rgb_gray`, `HomingController`, and `DockingController`.
 pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
@@ -413,10 +421,16 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
         let mut cliff_this_tick = false;
         let mut wheels_moving_this_tick = false;
 
-        for _ in 0..5 {
-            let dt = 0.02f32;
+        let mut yaw_sum = 0.0;
+        let mut partial_pulse = false;
+        for substep in 0..5 {
             let (mut ml, mut mr, mlift, mhead, deadline) = cmd;
-            if now_ms > deadline {
+            let issued = command_ms(now_ms, substep, deadline);
+            let dt = issued as f32 / 1000.0;
+            if now_ms > deadline && now_ms.saturating_sub(100) < deadline {
+                partial_pulse = true;
+            }
+            if issued == 0 {
                 ml = 0.0;
                 mr = 0.0;
             }
@@ -567,6 +581,10 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
                     collided_this_tick = true;
                 }
             }
+            yaw_sum += (last_yaw_dps - cfg.gyro_bias_dps) * (issued as f32 * 0.01);
+        }
+        if partial_pulse {
+            last_yaw_dps = yaw_sum + cfg.gyro_bias_dps;
         }
 
         if cliff_this_tick {
@@ -637,10 +655,13 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
         };
         if should_capture {
             let luma_cap = hw.map(|h| h.luma_cap).or_else(|| cfg.direct_dock.then_some(11.0));
+            // The lens sits ahead of the pivot. Only the hardware suite
+            // models this lever arm. Keep the legacy camera at the origin.
+            let lens_offset = if hw.is_some() { 34.0 } else { 0.0 };
             let (rgb, gray, luma) = render_camera(
                 world,
-                true_x,
-                true_y,
+                true_x + lens_offset * true_yaw.cos(),
+                true_y + lens_offset * true_yaw.sin(),
                 true_yaw,
                 cam_pitch,
                 lift,
@@ -1006,6 +1027,16 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trim_pulse_expires_between_controller_ticks() {
+        let length = |end, ttl| (0..5).map(|step| command_ms(end, step, 1000 + ttl)).sum::<u64>();
+        assert_eq!(length(1100, 55), 55);
+        assert_eq!(length(1100, 230), 100);
+        assert_eq!(length(1200, 55), 0);
+        assert_eq!(length(1200, 160), 60);
+        assert_eq!(length(1300, 230), 30);
+    }
 
     fn test_hardware_cfg(seed: u64, x: f32, y: f32, yaw_deg: f32, hw: HardwareProfile) -> SimConfig {
         SimConfig {
