@@ -41,6 +41,7 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import io.github.esko997.vectorbrain.data.ScheduleLogic
 import io.github.esko997.vectorbrain.protocol.CapabilitiesResponse
 import io.github.esko997.vectorbrain.protocol.DockStats
 import io.github.esko997.vectorbrain.protocol.LogEntry
@@ -61,7 +62,7 @@ fun AutonomyAndVoiceCard(
     lastReply: String?,
     onSetMode: (String) -> Unit,
     onToggleSchedule: () -> Unit,
-    onSaveSchedule: (enabled: Boolean, startHour: Int, endHour: Int, intervalMins: Int, maxRunMins: Int, silentNightMode: Boolean) -> Unit,
+    onSaveSchedule: (startHour: Int, endHour: Int, intervalMins: Int, maxRunMins: Int, silentNightMode: Boolean, shortSurvey: Boolean?) -> Unit,
     onAsk: (String) -> Unit,
     onSay: (String) -> Unit,
     modifier: Modifier = Modifier,
@@ -73,6 +74,7 @@ fun AutonomyAndVoiceCard(
     var intervalDraft by remember { mutableStateOf(schedule.intervalMins.toString()) }
     var maxRunDraft by remember { mutableStateOf(schedule.maxRunMins.toString()) }
     var silentDraft by remember { mutableStateOf(schedule.silentNightMode) }
+    var shortSurveyDraft by remember { mutableStateOf(schedule.isShortSurveyEnabled) }
 
     // Keep editor drafts hydrated with server state whenever the editor isn't actively open
     LaunchedEffect(schedule, editScheduleExpanded) {
@@ -82,6 +84,7 @@ fun AutonomyAndVoiceCard(
             intervalDraft = schedule.intervalMins.toString()
             maxRunDraft = schedule.maxRunMins.toString()
             silentDraft = schedule.silentNightMode
+            shortSurveyDraft = schedule.isShortSurveyEnabled
         }
     }
 
@@ -162,12 +165,16 @@ fun AutonomyAndVoiceCard(
                         active = editScheduleExpanded,
                         onClick = { editScheduleExpanded = !editScheduleExpanded },
                     )
+                    if (schedule.isShortSurveyEnabled) {
+                        StatusPill(
+                            text = "Short Survey (~44cm)",
+                            tone = PillTone.Ok,
+                        )
+                    }
                 }
 
-                val silentTag = if (schedule.silentNightMode) "Silent" else "Audible"
-                val activeTag = if (dockStats.activeRunScheduled) " · ACTIVE RUN" else ""
                 Text(
-                    text = "${"%02d".format(schedule.startHour)}:00–${"%02d".format(schedule.endHour)}:00 · every ${schedule.intervalMins}m · max ${schedule.maxRunMins}m · $silentTag · runs: ${schedule.completedRuns}$activeTag",
+                    text = ScheduleLogic.formatSummaryLine(schedule, dockStats.activeRunScheduled),
                     fontSize = 11.sp,
                     fontFamily = FontFamily.Monospace,
                     color = if (dockStats.activeRunScheduled) CockpitColors.Accent else CockpitColors.Muted,
@@ -192,6 +199,32 @@ fun AutonomyAndVoiceCard(
                                 ScheduleNumberField("End Hr", endHourDraft, { endHourDraft = it }, Modifier.weight(1f))
                                 ScheduleNumberField("Every (m)", intervalDraft, { intervalDraft = it }, Modifier.weight(1f))
                                 ScheduleNumberField("Max (m)", maxRunDraft, { maxRunDraft = it }, Modifier.weight(1f))
+                            }
+                            if (ScheduleLogic.shouldShowShortSurveyOption(schedule)) {
+                                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Checkbox(
+                                            checked = shortSurveyDraft,
+                                            onCheckedChange = { shortSurveyDraft = it },
+                                            colors = CheckboxDefaults.colors(
+                                                checkedColor = CockpitColors.Accent,
+                                                uncheckedColor = CockpitColors.Muted,
+                                                checkmarkColor = CockpitColors.Bg,
+                                            ),
+                                        )
+                                        Text(
+                                            text = "Short survey (~44 cm outbound)",
+                                            color = CockpitColors.Text,
+                                            fontSize = 12.sp,
+                                        )
+                                    }
+                                    Text(
+                                        text = "After guarded charger departure (~44 cm or less), request home right away instead of roaming. Bounds the outbound leg only, not docking maneuvers. Saving preserves Auto Map on/off.",
+                                        color = CockpitColors.Muted,
+                                        fontSize = 11.sp,
+                                        modifier = Modifier.padding(start = 12.dp),
+                                    )
+                                }
                             }
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -222,7 +255,8 @@ fun AutonomyAndVoiceCard(
                                         val eh = (endHourDraft.toIntOrNull() ?: schedule.endHour).coerceIn(0, 23)
                                         val iv = (intervalDraft.toIntOrNull() ?: schedule.intervalMins).coerceIn(20, 720)
                                         val mr = (maxRunDraft.toIntOrNull() ?: schedule.maxRunMins).coerceIn(2, 25)
-                                        onSaveSchedule(schedule.enabled, sh, eh, iv, mr, silentDraft)
+                                        val ss = ScheduleLogic.shortSurveyValueToSave(schedule, shortSurveyDraft)
+                                        onSaveSchedule(sh, eh, iv, mr, silentDraft, ss)
                                         editScheduleExpanded = false
                                     },
                                 )

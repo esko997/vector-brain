@@ -11,6 +11,7 @@ import io.github.esko997.vectorbrain.data.DriveMath
 import io.github.esko997.vectorbrain.data.MapRoutesLogic
 import io.github.esko997.vectorbrain.data.PendingGotoTarget
 import io.github.esko997.vectorbrain.data.RouteDraftState
+import io.github.esko997.vectorbrain.data.ScheduleLogic
 import io.github.esko997.vectorbrain.data.ServerPrefs
 import io.github.esko997.vectorbrain.data.VectorApiClient
 import io.github.esko997.vectorbrain.protocol.ActiveRouteStatus
@@ -527,57 +528,76 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
     fun toggleSchedule() {
         val url = _ui.value.serverUrl.ifBlank { return }
         val curSched = _ui.value.status.schedule
-        val targetEnabled = if (curSched.isPaused) true else !curSched.enabled
+        val targetEnabled = ScheduleLogic.nextToggleEnabled(curSched)
         viewModelScope.launch {
             api.updateSchedule(
                 baseUrl = url,
                 enabled = targetEnabled,
                 resetFailures = true,
             ).onSuccess { resp ->
+                if (_ui.value.serverUrl != url) return@onSuccess
                 _ui.update { cur ->
-                    cur.copy(
-                        status = cur.status.copy(
-                            schedule = resp.schedule,
-                            dockStats = resp.dockStats,
-                        ),
-                    )
+                    if (cur.serverUrl != url) {
+                        cur
+                    } else {
+                        cur.copy(
+                            status = cur.status.copy(
+                                schedule = resp.schedule,
+                                dockStats = resp.dockStats,
+                            ),
+                        )
+                    }
                 }
                 showToast(if (resp.schedule.enabled) "Auto Map enabled" else "Auto Map disabled")
+            }.onFailure { err ->
+                if (_ui.value.serverUrl != url) return@onFailure
+                showToast(err.message ?: "Failed to update Auto Map")
             }
         }
     }
 
+    /**
+     * Saves schedule parameters without touching `enabled` or `consecutive_dock_failures`
+     * (never enables or unpauses a schedule automatically) and preserves all other server settings.
+     */
     fun saveSchedule(
-        enabled: Boolean,
         startHour: Int,
         endHour: Int,
         intervalMins: Int,
         maxRunMins: Int,
         silentNightMode: Boolean,
+        shortSurvey: Boolean?,
     ) {
         val url = _ui.value.serverUrl.ifBlank { return }
         viewModelScope.launch {
             api.updateSchedule(
                 baseUrl = url,
-                enabled = enabled,
+                enabled = null,
                 startHour = startHour,
                 endHour = endHour,
                 intervalMins = intervalMins,
                 maxRunMins = maxRunMins,
                 silentNightMode = silentNightMode,
-                resetFailures = true,
+                shortSurvey = shortSurvey,
+                resetFailures = false,
             ).onSuccess { resp ->
+                if (_ui.value.serverUrl != url) return@onSuccess
                 _ui.update { cur ->
-                    cur.copy(
-                        status = cur.status.copy(
-                            schedule = resp.schedule,
-                            dockStats = resp.dockStats,
-                        ),
-                    )
+                    if (cur.serverUrl != url) {
+                        cur
+                    } else {
+                        cur.copy(
+                            status = cur.status.copy(
+                                schedule = resp.schedule,
+                                dockStats = resp.dockStats,
+                            ),
+                        )
+                    }
                 }
-                showToast(
-                    "Schedule saved (${"%02d".format(resp.schedule.startHour)}:00–${"%02d".format(resp.schedule.endHour)}:00, every ${resp.schedule.intervalMins}m)",
-                )
+                showToast(ScheduleLogic.formatSaveToast(resp.schedule))
+            }.onFailure { err ->
+                if (_ui.value.serverUrl != url) return@onFailure
+                showToast(err.message ?: "Failed to save schedule")
             }
         }
     }
