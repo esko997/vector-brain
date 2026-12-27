@@ -346,6 +346,7 @@ class VectorApiClient(
         maxRunMins: Int? = null,
         minLaunchVolts: Float? = null,
         silentNightMode: Boolean? = null,
+        shortSurvey: Boolean? = null,
         resetFailures: Boolean = false,
     ): Result<ScheduleResponse> = postJson(
         baseUrl,
@@ -358,6 +359,7 @@ class VectorApiClient(
             maxRunMins?.let { put("max_run_mins", JsonPrimitive(it.coerceIn(2, 25))) }
             minLaunchVolts?.let { put("min_launch_volts", JsonPrimitive(it.coerceIn(3.85f, 4.20f))) }
             silentNightMode?.let { put("silent_night_mode", JsonPrimitive(it)) }
+            shortSurvey?.let { put("short_survey", JsonPrimitive(it)) }
             if (resetFailures) put("reset_failures", JsonPrimitive(true))
         },
     )

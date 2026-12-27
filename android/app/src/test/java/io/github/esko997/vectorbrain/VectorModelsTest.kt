@@ -58,6 +58,9 @@ class VectorModelsTest {
         assertTrue(parsed.schedule.enabled)
         assertTrue(parsed.schedule.isPaused)
         assertEquals(5, parsed.schedule.completedRuns)
+        assertNull(parsed.schedule.shortSurvey)
+        assertFalse(parsed.schedule.supportsShortSurvey)
+        assertFalse(parsed.schedule.isShortSurveyEnabled)
         assertEquals(6, parsed.dockStats.attempts)
         assertEquals("docked", parsed.dockStats.lastStage)
         assertTrue(parsed.dockStats.activeRunScheduled)
@@ -101,11 +104,21 @@ class VectorModelsTest {
         assertEquals(42L, wsEv.revision)
 
         val schedEv = VectorJson.decodeFromString<CockpitWsEvent>(
-            """{"type":"schedule","schedule":{"enabled":true,"start_hour":22,"end_hour":7,"interval_mins":60,"max_run_mins":10},"dock_stats":{"attempts":3,"successes":3,"last_stage":"charging"}}""",
+            """{"type":"schedule","schedule":{"enabled":true,"start_hour":22,"end_hour":7,"interval_mins":60,"max_run_mins":10,"short_survey":true},"dock_stats":{"attempts":3,"successes":3,"last_stage":"charging"}}""",
         )
         assertEquals("schedule", schedEv.type)
         assertEquals(60, schedEv.schedule?.intervalMins)
+        assertEquals(true, schedEv.schedule?.shortSurvey)
+        assertTrue(schedEv.schedule?.supportsShortSurvey == true)
+        assertTrue(schedEv.schedule?.isShortSurveyEnabled == true)
         assertEquals(3, schedEv.dockStats?.successes)
+
+        val schedOffEv = VectorJson.decodeFromString<CockpitWsEvent>(
+            """{"type":"schedule","schedule":{"enabled":false,"start_hour":23,"end_hour":6,"interval_mins":90,"max_run_mins":8,"short_survey":false}}""",
+        )
+        assertEquals(false, schedOffEv.schedule?.shortSurvey)
+        assertTrue(schedOffEv.schedule?.supportsShortSurvey == true)
+        assertFalse(schedOffEv.schedule?.isShortSurveyEnabled == true)
     }
 
     @Test
