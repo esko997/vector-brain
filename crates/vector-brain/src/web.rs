@@ -566,8 +566,18 @@ async fn handle_body_socket(socket: WebSocket, state: Arc<BrainState>) {
                     None => break,
                 },
             };
+            // Keep just a reference to a control frame while sending it.
+            // A failed write never appears in the motion record.
+            let control = match &msg {
+                Message::Binary(b) if b.first() == Some(&frame_tag::BODY_CMD_JSON) => Some(b.clone()),
+                _ => None,
+            };
             match tokio::time::timeout(BODY_WRITE_TIMEOUT, ws_tx.send(msg)).await {
-                Ok(Ok(())) => {}
+                Ok(Ok(())) => {
+                    if let Some(b) = control {
+                        writer_state.dock_trace.sent(generation, &b);
+                    }
+                }
                 _ => break,
             }
         }
@@ -603,7 +613,7 @@ async fn handle_body_socket(socket: WebSocket, state: Arc<BrainState>) {
                 match data[0] {
                     frame_tag::BODY_EVENT_JSON => {
                         if let Ok(ev) = serde_json::from_slice::<BodyEvent>(&data[1..]) {
-                            handle_body_event(&state, ev).await;
+                            handle_body_event(&state, generation, ev).await;
                         }
                     }
                     frame_tag::MIC_PCM_16K => {
@@ -659,7 +669,7 @@ async fn handle_body_socket(socket: WebSocket, state: Arc<BrainState>) {
     }
 }
 
-async fn handle_body_event(state: &Arc<BrainState>, ev: BodyEvent) {
+async fn handle_body_event(state: &Arc<BrainState>, generation: u64, ev: BodyEvent) {
     match ev {
         BodyEvent::Hello {
             esn,
@@ -697,6 +707,7 @@ async fn handle_body_event(state: &Arc<BrainState>, ev: BodyEvent) {
         BodyEvent::Telemetry(t) => {
             let received = std::time::Instant::now();
             let mode = *state.mode.read().await;
+            state.dock_trace.sample(generation, mode, &t);
             let loss = state.schedule.write().await.observe_station(
                 received, now_ms(), state.journal.stop_count.load(Ordering::SeqCst), mode, &t,
             );

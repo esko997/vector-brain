@@ -5,6 +5,7 @@ mod charger_outline;
 pub mod charger_pose;
 pub mod config;
 pub mod dock_evidence;
+mod dock_trace;
 pub mod familiar;
 mod journal;
 pub use journal::import_journey;

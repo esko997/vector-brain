@@ -12,6 +12,7 @@ pub(crate) fn router() -> Router<Shared> {
         .route("/map", get(|| async { Html(include_str!("../map.html")) }))
         .route("/api/journal", get(journal))
         .route("/api/survey", get(survey))
+        .route("/api/dock-trace", get(dock_trace))
         .route("/api/journal/anchor", post(anchor))
         .route("/api/routes/save", post(save))
         .route("/api/routes/preview", post(preview))
@@ -20,6 +21,19 @@ pub(crate) fn router() -> Router<Shared> {
         .route("/api/routes/delete", post(delete))
         .route("/metrics", get(metrics))
         .layer(DefaultBodyLimit::max(16 * 1024))
+}
+
+#[derive(serde::Deserialize)]
+struct TraceQuery {
+    after: Option<u64>,
+    until: Option<u64>,
+}
+
+async fn dock_trace(
+    State(state): State<Shared>,
+    Query(q): Query<TraceQuery>,
+) -> Json<crate::dock_trace::Page> {
+    Json(state.dock_trace.page(q.after.unwrap_or(0), q.until.unwrap_or(u64::MAX)))
 }
 
 fn reply(r: Result<Value, String>) -> Json<Value> {

@@ -1321,6 +1321,10 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                         latest_fp.as_ref(),
                         &mut map,
                     );
+                    state.dock_trace.decision(
+                        state.body_generation.load(std::sync::atomic::Ordering::SeqCst),
+                        &telem, &vis, vision_fresh, before, &action,
+                    );
                     // Opt-in at 10 Hz. Retain sensor provenance and the exact
                     // decision inputs without recording camera or microphone data.
                     tracing::debug!(
