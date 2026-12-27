@@ -614,8 +614,8 @@ pub fn render_camera_with_options(
                                     && hz >= sheet_z_bot
                                     && hz <= sheet_z_top
                                 {
-                                    // Image +X (right) corresponds to decreasing world Y when facing -X.
-                                    let u_mm = (tag_cy - hy) + tag_half;
+                                    // Image +X (right) corresponds to increasing world Y when facing -X.
+                                    let u_mm = (hy - tag_cy) + tag_half;
                                     let v_mm = (tag_cz + tag_half) - hz;
                                     let val = if (0.0..PAIRED_TAG_BLACK_MM).contains(&u_mm)
                                         && (0.0..PAIRED_TAG_BLACK_MM).contains(&v_mm)
@@ -1026,12 +1026,44 @@ mod tests {
                 let pose = vres
                     .charger_pose_3d
                     .unwrap_or_else(|| panic!("{name}[{ci}] missing 3D pose"));
+                let rx_w = world.dock.backplate_x - lx;
+                let ry_w = 0.0 - ly;
+                let tz_truth = rx_w * yaw.cos() + ry_w * yaw.sin();
+                let tx_truth = rx_w * yaw.sin() - ry_w * yaw.cos();
+                let dist_truth = tx_truth.hypot(tz_truth);
                 assert!(
-                    (pose.lateral_mm - ly).abs() < 12.0,
-                    "{name}[{ci}] lat={:+.1}mm vs truth {:+.1}mm",
-                    pose.lateral_mm,
-                    ly
+                    (pose.tx_mm - tx_truth).abs() < 6.0 && (pose.dist_mm - dist_truth).abs() < 8.0,
+                    "{name}[{ci}] pose (tx={:+.1}, dist={:.1}) vs truth (tx={:+.1}, dist={:.1})",
+                    pose.tx_mm,
+                    pose.dist_mm,
+                    tx_truth,
+                    dist_truth
                 );
+                if tray.is_some_and(|t| t.contrast_scale > 0.5) {
+                    let vt = vres
+                        .tray
+                        .unwrap_or_else(|| panic!("{name}[{ci}] expected tray estimate below paired house"));
+                    assert!(
+                        (vt.lateral_mm - ly).abs() < 6.0,
+                        "{name}[{ci}] tray lat={:+.1}mm vs truth {:+.1}mm",
+                        vt.lateral_mm,
+                        ly
+                    );
+                    let overlay = VisionOverlay {
+                        charger_pose_3d: vres.charger_pose_3d,
+                        tray: vres.tray,
+                        ..Default::default()
+                    };
+                    assert!(
+                        tray_pose(&overlay).is_some(),
+                        "{name}[{ci}] tray_pose gate rejected paired house + stripe"
+                    );
+                } else {
+                    assert!(
+                        vres.tray.is_none(),
+                        "{name}[{ci}] washed-out tray should not produce tray estimate"
+                    );
+                }
             }
         }
     }

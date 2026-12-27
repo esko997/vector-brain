@@ -1176,6 +1176,23 @@ impl HardwareContactTracker {
     }
 }
 
+fn charger_detection_eligible(
+    charger_detected: bool,
+    charger_source: &str,
+    cam_luma: f32,
+    flashlight: FlashlightMode,
+    requires_tag: bool,
+) -> (bool, bool, bool) {
+    let dark_noisy = if charger_source == "apriltag" {
+        false
+    } else {
+        cam_luma < 10.0 && flashlight == FlashlightMode::Off
+    };
+    let tag_gated = requires_tag && charger_source != "apriltag";
+    let eligible = charger_detected && !dark_noisy && !tag_gated;
+    (eligible, dark_noisy, tag_gated)
+}
+
 fn should_score_docked(
     hardware_mode: bool,
     docked_success_ms: Option<u64>,
@@ -1724,18 +1741,18 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
                 frame_pitch,
                 &map.charger_keyframes,
             );
-            let dark_noisy = if vres.charger_source == "apriltag" {
-                false
-            } else {
-                cam_luma < 10.0 && flashlight == FlashlightMode::Off
-            };
-            let tag_gated = docking.requires_tag() && vres.charger_source != "apriltag";
+            let (eligible, dark_noisy, tag_gated) = charger_detection_eligible(
+                vres.charger_detected,
+                vres.charger_source,
+                cam_luma,
+                flashlight,
+                docking.requires_tag(),
+            );
             if tag_gated && vres.charger_detected && !dark_noisy {
                 if let Some(pd) = hw_diag.as_mut().and_then(|d| d.paired_diag.as_mut()) {
                     pd.non_tag_blocked_by_requires_tag += 1;
                 }
             }
-            let eligible = vres.charger_detected && !dark_noisy && !tag_gated;
             let confirmed = if !eligible {
                 charger_confirm = None;
                 false
@@ -3148,5 +3165,108 @@ mod tests {
             cl_snag[2] < 85,
             "lifted left rear corner should drop below 85 air-gap threshold: {cl_snag:?}"
         );
+    }
+
+    #[test]
+    fn paired_requires_tag_gate_blocks_non_tag_fallback_after_id0_lock() {
+        let w = World::alcove_4leg_table(8.0);
+        let tray_on = Some(TrayStripeRender {
+            enabled: true,
+            contrast_scale: 1.0,
+        });
+        let yaw = std::f32::consts::PI;
+
+        // 1. Real detector sees paired ID 0 above factory house.
+        let mut rng_ok = SimpleRng::new(9201);
+        let (rgb_ok, gray_ok, luma_ok) = render_camera_with_options(
+            &w,
+            208.0 - 34.0,
+            0.0,
+            yaw,
+            0.0,
+            0.0,
+            0.0,
+            FlashlightMode::FullWhite,
+            Some(11.0),
+            tray_on,
+            Some(PairedTagRender::id0_dim_mount()),
+            &mut rng_ok,
+        );
+        let v_ok = vision::analyze_rgb_gray(&rgb_ok, &gray_ok, SIM_W, SIM_H, 0.0, &[]);
+        assert_eq!(v_ok.charger_source, "apriltag");
+        let ui_tags: Vec<_> = v_ok.tags.iter().map(|t| t.to_ui()).collect();
+        assert!(ui_tags.iter().any(|t| t.id == 0 && t.paired && t.bit_errors == 0));
+
+        // Walk real PrePosture -> Searching -> Approaching to activate `requires_tag()`.
+        let mut ctrl = DockingController::default();
+        let mut map = SpatialMap::default();
+        let mut vis = VisionOverlay {
+            frame_seq: 1,
+            frame_ms: 1000,
+            charger_detected: true,
+            charger_glimpse: true,
+            charger_cx_norm: v_ok.charger_cx_norm,
+            charger_size_norm: v_ok.charger_size_norm,
+            charger_dist_mm: v_ok.charger_dist_mm,
+            charger_source: v_ok.charger_source.to_string(),
+            charger_pose_3d: v_ok.charger_pose_3d,
+            tray: v_ok.tray,
+            detected_tags: ui_tags,
+            ..Default::default()
+        };
+        let mut telem = TelemetryFrame::default();
+        telem.battery_volts = 3.9;
+        telem.cliffs = [700, 835, 650, 695];
+        telem.imu.accel_g = [-0.98, 0.0, 0.20];
+        for (seq_i, t_ms) in [(1u32, 1000u64), (2, 1500), (3, 1600)] {
+            telem.seq = seq_i;
+            telem.timestamp_ms = t_ms;
+            vis.frame_seq = seq_i as u64;
+            vis.frame_ms = t_ms;
+            let _ = ctrl.step(t_ms, &telem, &vis, true, 0.20, None, &mut map);
+        }
+        assert!(ctrl.requires_tag(), "ID 0 lock must set docking.requires_tag()");
+
+        // 2. Subsequent frame with wrong ID 1 (falls back to native_chevron on house):
+        //    `requires_tag` gate MUST reject non-apriltag detection.
+        let mut rng_id1 = SimpleRng::new(9202);
+        let fake_id1 = PairedTagRender {
+            payload_word: vision::TAG36H11_CODES[1],
+            ..PairedTagRender::id0_dim_mount()
+        };
+        let (rgb_1, gray_1, luma_1) = render_camera_with_options(
+            &w,
+            208.0 - 34.0,
+            0.0,
+            yaw,
+            0.0,
+            0.0,
+            0.0,
+            FlashlightMode::FullWhite,
+            Some(11.0),
+            tray_on,
+            Some(fake_id1),
+            &mut rng_id1,
+        );
+        let v_1 = vision::analyze_rgb_gray(&rgb_1, &gray_1, SIM_W, SIM_H, 0.0, &[]);
+        assert!(v_1.charger_detected && v_1.charger_source != "apriltag");
+        let (elig_1, _, gated_1) = charger_detection_eligible(
+            v_1.charger_detected,
+            v_1.charger_source,
+            luma_1,
+            FlashlightMode::FullWhite,
+            ctrl.requires_tag(),
+        );
+        assert!(!elig_1 && gated_1, "non-apriltag fallback must be gated once requires_tag is true");
+
+        // 3. Valid apriltag frame passes even with flashlight Off & low luma (matching autonomy.rs).
+        let (elig_ok, dark_ok, gated_ok) = charger_detection_eligible(
+            v_ok.charger_detected,
+            v_ok.charger_source,
+            luma_ok.min(5.0),
+            FlashlightMode::Off,
+            ctrl.requires_tag(),
+        );
+        assert!(elig_ok && !dark_ok && !gated_ok);
     }
 }
