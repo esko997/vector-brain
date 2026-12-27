@@ -19,14 +19,15 @@ const powerCheck = options.includes('--power-check');
 const short = options.includes('--short-survey');
 const cutoff = options.includes('--cutoff');
 const cancel = options.includes('--cancel-recharge');
+const field = options.includes('--field-tray');
 const stopExit = options.includes('--stop-on-exit');
 if(cutoff && !(short && two))throw Error('--cutoff needs --short-survey --two-cycles');
 if(cancel && !cutoff)throw Error('--cancel-recharge needs --cutoff');
 if(stopExit && (!short || two))throw Error('--stop-on-exit needs a single --short-survey');
 const firstReadyMs = powerCheck ? 13500 : 5000;
 if (!simPath || typeof WebSocket === 'undefined' ||
-    options.some(o => !['--two-cycles', '--trace', '--no-stripe', '--power-check', '--short-survey', '--cutoff', '--cancel-recharge', '--stop-on-exit'].includes(o))) {
-  throw Error('node scripts/test-dock-cycles.mjs BRAIN SIM [--two-cycles] [--no-stripe] [--power-check] [--short-survey] [--cutoff [--cancel-recharge]] [--stop-on-exit] [--trace]');
+    options.some(o => !['--two-cycles', '--trace', '--no-stripe', '--power-check', '--short-survey', '--cutoff', '--cancel-recharge', '--stop-on-exit', '--field-tray'].includes(o))) {
+  throw Error('node scripts/test-dock-cycles.mjs BRAIN SIM [--two-cycles] [--no-stripe] [--power-check] [--short-survey] [--cutoff [--cancel-recharge]] [--stop-on-exit] [--field-tray] [--trace]');
 }
 
 for (const path of [brainPath, simPath]) accessSync(resolve(path), constants.X_OK);
@@ -78,6 +79,8 @@ const t = {
   cam_luma:7,flashlight:'off',cliff_gray_mask:0,cliff_mask:0
 };
 let stopping=false, brakeAt=0, cancelled=false;
+let pulse, pulseCount=0;
+const padX = field ? 5 : 26;
 let mode = 'idle', last, frame=0, now, cmd={}, until=0, nextFrame=0;
 let departures=0, onSince=started, launches=[], completed=0, chargeConfirmed=0;
 let x=0,y=0,yaw=0,pitch=-.082,omega=0, left=0,right=0, turnBack=false;
@@ -104,6 +107,15 @@ function command({data}) {
     if(stopping && !brakeAt && c.type==='emergency_stop')brakeAt=Date.now();
     if(c.left||c.right) {
       if(brakeAt || cancelled)fail(Error('Motion after stop'));
+      // Approximate the whole encoder response to an isolated tray pulse.
+      // The two treads trade the lead while crossing the upper lip. The
+      // simulated settling tail never sends or renews a motor command.
+      if(field && c.left<0 && c.right<0 && c.ttl_ms<=110 && x<95) {
+        if(pulse)fail(Error('Overlapping tray pulses'));
+        const [vl,vr]=x>58?[120,144]:x>28?[120,96]:[108,114];
+        pulse={start:Date.now(),dl:c.left*vl*c.ttl_ms/1000,dr:c.right*vr*c.ttl_ms/1000,part:0};
+        pulseCount++;
+      }
       if(t.on_charger && Date.now()-onSince < (departures ? 30000 : firstReadyMs)) {
         fault=Error('Drive before verified launch');
       }
@@ -119,8 +131,16 @@ function sample() {
   last=now;
   if(!dt)return;
   // 84 mm effective wheelbase, a small right lead, stationary head stops.
-  const dl=(cmd.left||0)*185*.973*active;
-  const dr=(cmd.right||0)*185*1.027*active;
+  let dl=(cmd.left||0)*185*.973*active;
+  let dr=(cmd.right||0)*185*1.027*active;
+  if (pulse) {
+    const age=Math.max(0,now-pulse.start);
+    const part=1-(1-Math.min(1,age/275))**2;
+    dl=pulse.dl*(part-pulse.part);
+    dr=pulse.dr*(part-pulse.part);
+    pulse.part=part;
+    if(part===1)pulse=undefined;
+  }
   const dyaw=(dr-dl)/84;
   const dist=(dr+dl)*.5;
   x+=dist*Math.cos(yaw+dyaw*.5);
@@ -141,14 +161,16 @@ function sample() {
     e.timestamp=now>>>0;
   }
   if(x < -20 || x>(short ? 510 : 610) || Math.abs(y)>105) fault=Error('Left the test corridor at '+pos());
-  const contact=x<=26 && Math.abs(y)<=10 && Math.abs(yaw)<.24;
+  const contact=x<=padX && Math.abs(y)<=10 && Math.abs(yaw)<.24;
   if(contact!==t.on_charger) {
     if(contact){
       log('Contact',pos());
+      if(field) log('Measured tray model, pulses to contact',pulseCount);
       onSince=now; turnBack=false;
     }else{
       assert.ok(now-onSince>5000);
       if (departures) assert.equal(chargeConfirmed, departures);
+      pulseCount=0;
       launches.push(now); departures++;
       log('Departure',departures,pos());
     }
@@ -188,6 +210,12 @@ function sample() {
     const side=i%2?-22:22;
     const a=x+d*c-side*s,b=y+d*s+side*c;
     if(a>60||Math.abs(b)>38)return [690,822,648,698][i];
+    if(field) {
+      // In encoder space the bright strip ends before the front lip.
+      if(a>50)return 145;
+      if(a<=14)return i===2?135:225;
+      return Math.abs(b)<18?(i<2?375:415):135;
+    }
     if(a>34)return 145;
     if(a<=22 && i>=2)return i===2?135:225;
     return Math.abs(b)<18?415:135;
