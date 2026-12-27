@@ -1,8 +1,9 @@
 //! Headless differential-drive physics + sensor simulation driving the real `vector-brain` code.
 
 use crate::render::{render_camera, SimpleRng, SIM_H, SIM_W};
-use crate::world::{DockContact, World};
+use crate::world::{DockContact, RailSide, World, PROVISIONAL_NOMINAL_CLEARANCE_MM};
 use std::collections::VecDeque;
+use vector_brain::dock_evidence::DWELL_MS;
 use vector_brain::map::{normalize_angle, Pose2D, SpatialMap};
 use vector_brain::nav_core::{DockingController, HomingController};
 use vector_brain::state::{AutonomyMode, VisionOverlay};
@@ -52,6 +53,90 @@ pub struct SimConfig {
     /// Optional diagnostic tick trace printed to stdout
     pub direct_dock: bool,
     pub trace: bool,
+    /// Opt-in hardware stress physics profile (`None` for all legacy & `--direct-alcove` suites).
+    pub hardware: Option<HardwareProfile>,
+}
+
+/// Opt-in hardware fidelity parameters for `--hardware-alcove` stress tests.
+#[derive(Debug, Clone)]
+pub struct HardwareProfile {
+    /// Short seed-role identifier for per-seed diagnostic output.
+    pub label: &'static str,
+    /// Effective skid-steer wheelbase (mm) measured on live hardwood (~81-88 mm vs legacy 90 mm).
+    pub wheelbase_mm: f32,
+    /// Provisional lateral half-clearance between raised dock side rails (mm, nominal ±10 mm).
+    pub rail_clearance_mm: f32,
+    /// Provisional lateral half-window for partial grazed contact (~2.2V, mm).
+    pub partial_clearance_mm: f32,
+    /// Dim alcove camera luma ceiling (measured ~6-11 facing dock).
+    pub luma_cap: f32,
+    /// Deterministic camera inter-frame intervals in 100ms ticks (3..6 => 300..600ms, ~3-4 Hz with repeats).
+    pub frame_intervals_ticks: [u64; 8],
+    /// Flat-hardwood cliff baseline [FL, FR, RL, RR] (live median ~[705, 815, 655, 660]).
+    pub floor_cliffs: [u16; 4],
+    /// Matte-black charger ramp cliff readings [FL, FR, RL, RR] when sensor is over the dock base.
+    pub ramp_cliffs: [u16; 4],
+    /// Static lateral IMU bias (g) on level floor (live median ~ -0.028 g).
+    pub static_roll_g: f32,
+    /// Period (in 100ms ticks) of isolated flat-floor lateral IMU shocks while wheels move (0 = off).
+    pub floor_shock_period_ticks: u64,
+    /// Phase offset (in 100ms ticks) for flat-floor shock injection.
+    pub floor_shock_phase_ticks: u64,
+    /// Peak magnitude (g) of isolated flat-floor lateral vibration shocks (live ~0.21-0.31 g).
+    pub floor_shock_g: f32,
+    /// Enable asymmetric one-wheel rail-snag physics (pinned tread encoder, free tread slip, sustained roll).
+    pub one_wheel_rail_snag: bool,
+    /// Provisional braking momentum coast on first contact (mm, live ~4-5 mm).
+    pub brake_coast_mm: f32,
+    /// Optional momentary full-contact duration (in 100ms ticks) before braking recoil bounces off pins.
+    pub momentary_bounce_ticks: Option<u32>,
+    /// When `momentary_bounce_ticks` fires, settle into Partial (2.2V) graze instead of None (0V).
+    pub bounce_to_partial: bool,
+}
+
+impl Default for HardwareProfile {
+    fn default() -> Self {
+        Self {
+            label: "hardware_default",
+            wheelbase_mm: 84.0,
+            rail_clearance_mm: PROVISIONAL_NOMINAL_CLEARANCE_MM,
+            partial_clearance_mm: 15.0,
+            luma_cap: 11.0,
+            frame_intervals_ticks: [3, 3, 3, 4, 3, 5, 3, 4],
+            floor_cliffs: [705, 815, 655, 660],
+            ramp_cliffs: [235, 585, 130, 260],
+            static_roll_g: -0.028,
+            floor_shock_period_ticks: 17,
+            floor_shock_phase_ticks: 6,
+            floor_shock_g: 0.25,
+            one_wheel_rail_snag: true,
+            brake_coast_mm: 4.5,
+            momentary_bounce_ticks: None,
+            bounce_to_partial: false,
+        }
+    }
+}
+
+/// Per-seed diagnostics emitted only when `SimConfig.hardware` is `Some(...)`.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct HardwareDiagnostics {
+    pub label: String,
+    pub wheel_ratio_r_over_l: f32,
+    pub wheelbase_mm: f32,
+    pub provisional_clearance_mm: f32,
+    pub frames_delivered: u32,
+    pub repeated_frame_ticks: u32,
+    pub max_frame_gap_ms: u64,
+    pub floor_imu_shocks: u32,
+    pub roll_brakes_seen: u32,
+    pub ramp_entries: u32,
+    pub one_wheel_rail_snags: u32,
+    pub left_rail_snags: u32,
+    pub right_rail_snags: u32,
+    pub momentary_contact_bounces: u32,
+    pub partial_contact_ticks: u32,
+    pub failed_reason: Option<String>,
+    pub within_provisional_10mm: bool,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -73,8 +158,178 @@ pub struct TrialResult {
     pub final_y_mm: f32,
     pub final_yaw_deg: f32,
     pub last_log: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hw_diag: Option<HardwareDiagnostics>,
     #[serde(skip_serializing)]
     pub trajectory: Vec<(f32, f32)>,
+}
+
+fn compute_hardware_cliffs(
+    world: &World,
+    hw: &HardwareProfile,
+    x: f32,
+    y: f32,
+    yaw_rad: f32,
+    rng: &mut SimpleRng,
+) -> ([u16; 4], u8, bool) {
+    let cos = yaw_rad.cos();
+    let sin = yaw_rad.sin();
+    let pts = [
+        (x + 28.0 * cos - 22.0 * sin, y + 28.0 * sin + 22.0 * cos),
+        (x + 28.0 * cos + 22.0 * sin, y + 28.0 * sin - 22.0 * cos),
+        (x - 28.0 * cos - 22.0 * sin, y - 28.0 * sin + 22.0 * cos),
+        (x - 28.0 * cos + 22.0 * sin, y - 28.0 * sin - 22.0 * cos),
+    ];
+    let mut cliffs = [0u16; 4];
+    let mut mask = 0u8;
+    for (i, &(sx, sy)) in pts.iter().enumerate() {
+        if world.is_cliff(sx, sy) {
+            cliffs[i] = 35;
+            mask |= 1u8 << i;
+        } else if world.dock.on_ramp_sensor(sx, sy) {
+            cliffs[i] = (hw.ramp_cliffs[i] as f32 + rng.signed() * 10.0).clamp(75.0, 950.0) as u16;
+        } else {
+            cliffs[i] =
+                (hw.floor_cliffs[i] as f32 + rng.signed() * 18.0).clamp(320.0, 960.0) as u16;
+        }
+    }
+    let on_ramp_rear =
+        world.dock.on_ramp_sensor(pts[2].0, pts[2].1) || world.dock.on_ramp_sensor(pts[3].0, pts[3].1);
+    (cliffs, mask, on_ramp_rear)
+}
+
+fn compute_hardware_imu(
+    hw: &HardwareProfile,
+    tick: u64,
+    last_yaw_dps: f32,
+    on_ramp_rear: bool,
+    wheels_moving: bool,
+    snagged_rail: Option<RailSide>,
+    rng: &mut SimpleRng,
+) -> (ImuSample, bool) {
+    let pitch_z: f32 = if on_ramp_rear { 0.085 } else { 0.205 };
+    let mut floor_shock = false;
+    let ay: f32 = if let Some(side) = snagged_rail {
+        // Propped on a raised side rail: sustained roll persists even after braking to rest.
+        match side {
+            RailSide::Left => -0.26,
+            RailSide::Right => 0.26,
+        }
+    } else if !on_ramp_rear
+        && wheels_moving
+        && hw.floor_shock_period_ticks > 0
+        && tick >= hw.floor_shock_phase_ticks
+        && (tick - hw.floor_shock_phase_ticks) % hw.floor_shock_period_ticks == 0
+    {
+        floor_shock = true;
+        let idx = (tick - hw.floor_shock_phase_ticks) / hw.floor_shock_period_ticks;
+        if idx % 2 == 0 {
+            -hw.floor_shock_g
+        } else {
+            hw.floor_shock_g
+        }
+    } else {
+        hw.static_roll_g + rng.signed() * 0.015
+    };
+    let ax = -(1.0 - ay * ay - pitch_z * pitch_z).max(0.25).sqrt();
+    let amag = (ax * ax + ay * ay + pitch_z * pitch_z).sqrt();
+    // Project yaw rate onto the unit gravity vector so `(gyro · accel) / |accel| == last_yaw_dps`.
+    let imu = ImuSample {
+        gyro_dps: [
+            last_yaw_dps * (ax / amag),
+            last_yaw_dps * (ay / amag),
+            last_yaw_dps * (pitch_z / amag),
+        ],
+        accel_g: [ax, ay, pitch_z],
+    };
+    (imu, floor_shock)
+}
+
+fn apply_one_wheel_snag_step(
+    side: RailSide,
+    vl: f32,
+    vr: f32,
+    wheelbase_mm: f32,
+    dt: f32,
+) -> (f32, f32, f32) {
+    match side {
+        RailSide::Left => (0.0, (vr * 0.75 * dt) / WHEEL_MM_PER_TICK, (vr * 0.45) / wheelbase_mm),
+        RailSide::Right => ((vl * 0.75 * dt) / WHEEL_MM_PER_TICK, 0.0, -(vl * 0.45) / wheelbase_mm),
+    }
+}
+
+#[derive(Debug, Default)]
+struct HardwareContactTracker {
+    first_contact_seen: bool,
+    bounce_armed: bool,
+    bounce_ticks_left: u32,
+    post_bounce_partial_ticks: u32,
+    sustained_full_ms: u64,
+}
+
+impl HardwareContactTracker {
+    fn step(
+        &mut self,
+        raw: DockContact,
+        hw: &HardwareProfile,
+        true_x: &mut f32,
+    ) -> (DockContact, bool) {
+        if !self.first_contact_seen && raw == DockContact::Full {
+            self.first_contact_seen = true;
+            if hw.brake_coast_mm > 0.0 {
+                *true_x = (*true_x - hw.brake_coast_mm).max(-22.0);
+            }
+            if let Some(bt) = hw.momentary_bounce_ticks {
+                self.bounce_ticks_left = bt;
+                self.bounce_armed = true;
+            }
+        }
+        if self.bounce_armed {
+            if self.bounce_ticks_left > 0 {
+                self.bounce_ticks_left -= 1;
+                self.sustained_full_ms += 100;
+                return (DockContact::Full, false);
+            }
+            self.bounce_armed = false;
+            *true_x += 12.0;
+            self.sustained_full_ms = 0;
+            if hw.bounce_to_partial {
+                self.post_bounce_partial_ticks = 8;
+                return (DockContact::Partial, true);
+            }
+            return (DockContact::None, true);
+        }
+        if self.post_bounce_partial_ticks > 0 {
+            self.post_bounce_partial_ticks -= 1;
+            self.sustained_full_ms = 0;
+            return (DockContact::Partial, false);
+        }
+        if raw == DockContact::Full {
+            self.sustained_full_ms += 100;
+        } else {
+            self.sustained_full_ms = 0;
+        }
+        (raw, false)
+    }
+}
+
+fn should_score_docked(
+    hardware_mode: bool,
+    docked_success_ms: Option<u64>,
+    dock_failed_reason: Option<&str>,
+    nav_failed: bool,
+    on_charger: bool,
+    contact: DockContact,
+    sustained_full_ms: u64,
+) -> bool {
+    if dock_failed_reason.is_some() || nav_failed || docked_success_ms.is_none() {
+        return false;
+    }
+    if hardware_mode {
+        on_charger && contact == DockContact::Full && sustained_full_ms >= DWELL_MS
+    } else {
+        true
+    }
 }
 
 /// Run one full headless Return-Home -> Visual-Docking trial against the real `vector-brain`
@@ -128,6 +383,22 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
     let mut trajectory = Vec::with_capacity(400);
     trajectory.push((true_x, true_y));
 
+    let hw = cfg.hardware.as_ref();
+    let wheelbase_mm = hw.map_or(WHEELBASE_MM, |h| h.wheelbase_mm);
+    let mut snagged_rail: Option<RailSide> = None;
+    let mut next_capture_tick: u64 = 0;
+    let mut capture_idx: usize = 0;
+    let mut last_frame_deliver_ms: Option<u64> = None;
+    let mut was_on_ramp = false;
+    let mut hw_contact = HardwareContactTracker::default();
+    let mut hw_diag = hw.map(|h| HardwareDiagnostics {
+        label: h.label.to_string(),
+        wheel_ratio_r_over_l: cfg.right_wheel_scale / cfg.left_wheel_scale.max(1e-4),
+        wheelbase_mm: h.wheelbase_mm,
+        provisional_clearance_mm: h.rail_clearance_mm,
+        ..Default::default()
+    });
+
     let total_ticks = (cfg.max_sim_secs * 10.0) as u64;
     let mut seq = 1u32;
     let mut elapsed_ms = 0;
@@ -140,6 +411,7 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
         let mut last_yaw_dps = 0.0f32;
         let mut collided_this_tick = false;
         let mut cliff_this_tick = false;
+        let mut wheels_moving_this_tick = false;
 
         for _ in 0..5 {
             let dt = 0.02f32;
@@ -177,18 +449,98 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
             let stic = if one_wheel_drag { cfg.one_wheel_stiction } else { 0.27 };
             let eff_l = if ml.abs() * batt_torque < stic { 0.0 } else { ml * batt_torque };
             let eff_r = if mr.abs() * batt_torque < stic { 0.0 } else { mr * batt_torque };
+            if eff_l.abs() > 0.05 || eff_r.abs() > 0.05 {
+                wheels_moving_this_tick = true;
+            }
             let vl = eff_l * MAX_WHEEL_MM_S * cfg.left_wheel_scale;
             let vr = eff_r * MAX_WHEEL_MM_S * cfg.right_wheel_scale;
             // Shag rug / slip zone attenuates true body motion while wheel encoders keep spinning!
             let slip = world.slip_factor(true_x, true_y);
             let traction = 1.0 - slip;
             let v_lin = 0.5 * (vl + vr) * traction;
-            let omega = ((vr - vl) / WHEELBASE_MM) * (1.0 - slip * 0.65);
+            let omega = ((vr - vl) / wheelbase_mm) * (1.0 - slip * 0.65);
             let nx = true_x + v_lin * dt * (true_yaw + 0.5 * omega * dt).cos();
             let ny = true_y + v_lin * dt * (true_yaw + 0.5 * omega * dt).sin();
             let nyaw = normalize_angle(true_yaw + omega * dt);
 
-            if !world.collides(nx, ny, nyaw) {
+            if let Some(h) = hw {
+                let collided = world.collides_hardware(nx, ny, nyaw, h.rail_clearance_mm);
+                if !collided {
+                    true_x = nx;
+                    true_y = ny;
+                    true_yaw = nyaw;
+                    if (ml + mr) > 0.15 {
+                        snagged_rail = None;
+                    }
+                    enc_l += (vl * dt) / WHEEL_MM_PER_TICK;
+                    enc_r += (vr * dt) / WHEEL_MM_PER_TICK;
+                    last_omega_rad_s = omega;
+                    last_yaw_dps = omega.to_degrees() + cfg.gyro_bias_dps + rng.signed() * 0.4;
+                } else {
+                    let hit_rail = if h.one_wheel_rail_snag {
+                        world.rail_collision_side(nx, ny, nyaw, h.rail_clearance_mm)
+                    } else {
+                        None
+                    };
+                    if let Some(side) = hit_rail {
+                        if (ml + mr) < -0.10 {
+                            if snagged_rail != Some(side) {
+                                snagged_rail = Some(side);
+                                if let Some(d) = hw_diag.as_mut() {
+                                    d.one_wheel_rail_snags += 1;
+                                    match side {
+                                        RailSide::Left => d.left_rail_snags += 1,
+                                        RailSide::Right => d.right_rail_snags += 1,
+                                    }
+                                }
+                            }
+                            let (dl, dr, snag_omega) =
+                                apply_one_wheel_snag_step(side, vl, vr, wheelbase_mm, dt);
+                            enc_l += dl;
+                            enc_r += dr;
+                            let nyaw_snag = normalize_angle(true_yaw + snag_omega * dt);
+                            if !world.collides_non_rail(true_x, true_y) {
+                                true_yaw = nyaw_snag;
+                            }
+                            last_omega_rad_s = snag_omega;
+                            last_yaw_dps = snag_omega.to_degrees() + cfg.gyro_bias_dps;
+                        } else {
+                            if !world.collides_hardware(true_x, true_y, nyaw, h.rail_clearance_mm) {
+                                true_yaw = nyaw;
+                                last_omega_rad_s = omega;
+                                last_yaw_dps = omega.to_degrees() + cfg.gyro_bias_dps;
+                            } else {
+                                last_omega_rad_s = 0.0;
+                                last_yaw_dps = cfg.gyro_bias_dps;
+                            }
+                            if (ml + mr) > 0.15 && !world.collides_non_rail(nx, ny) {
+                                // Pulling straight forward clears the rail snag.
+                                true_x = nx;
+                                true_y = ny;
+                                snagged_rail = None;
+                                enc_l += (vl * dt) / WHEEL_MM_PER_TICK;
+                                enc_r += (vr * dt) / WHEEL_MM_PER_TICK;
+                            }
+                        }
+                    } else {
+                        if !world.collides_hardware(true_x, true_y, nyaw, h.rail_clearance_mm) {
+                            true_yaw = nyaw;
+                            last_omega_rad_s = omega;
+                            last_yaw_dps = omega.to_degrees() + cfg.gyro_bias_dps;
+                        } else {
+                            last_omega_rad_s = 0.0;
+                            last_yaw_dps = cfg.gyro_bias_dps;
+                        }
+                        if cfg.tread_slip_on_collision {
+                            enc_l += (vl * 0.65 * dt) / WHEEL_MM_PER_TICK;
+                            enc_r += (vr * 0.65 * dt) / WHEEL_MM_PER_TICK;
+                        }
+                    }
+                    if ml.abs().max(mr.abs()) > 0.15 {
+                        collided_this_tick = true;
+                    }
+                }
+            } else if !world.collides(nx, ny, nyaw) {
                 true_x = nx;
                 true_y = ny;
                 true_yaw = nyaw;
@@ -228,7 +580,29 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
         }
 
         // 2. Synthesize realistic sensors: ToF, cliffs, dock contacts, IMU, and 320x240 camera!
-        let contact = world.dock.contact_state(true_x, true_y, true_yaw);
+        let contact = if let Some(h) = hw {
+            let raw = world.dock.hardware_contact_state(
+                true_x,
+                true_y,
+                true_yaw,
+                h.rail_clearance_mm,
+                h.partial_clearance_mm,
+            );
+            let (eff, bounced) = hw_contact.step(raw, h, &mut true_x);
+            if bounced {
+                if let Some(d) = hw_diag.as_mut() {
+                    d.momentary_contact_bounces += 1;
+                }
+            }
+            if eff == DockContact::Partial {
+                if let Some(d) = hw_diag.as_mut() {
+                    d.partial_contact_ticks += 1;
+                }
+            }
+            eff
+        } else {
+            world.dock.contact_state(true_x, true_y, true_yaw)
+        };
         let on_charger = contact == DockContact::Full;
         let charger_volts = match contact {
             DockContact::Full => 5.0,
@@ -244,12 +618,25 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
             ((tof_raw + rng.signed() * 6.0).clamp(25.0, 1200.0) as u16, 4200u16)
         };
 
-        // Capture synthetic camera @ 5 Hz (every 2 ticks) into a latency ring buffer so frames
-        // arrive `camera_delay_ticks` (200-300ms) late — matching real Vector JPEG+WiFi+decode lag!
+        // Capture synthetic camera into a latency ring buffer:
+        // - Legacy suites: 5 Hz (every 2 ticks); `--direct-alcove` adds periodic gaps & 11.0 luma cap.
+        // - Hardware suite: 3-4 Hz with deterministic 300-600ms repeated-frame intervals.
         let cam_pitch = head_pitch - 0.20;
         let mut cam_luma = world.ambient_luma;
-        // Deterministic camera delivery gaps in the stress suite only.
-        if tick % 2 == 0 && !(cfg.direct_dock && (40..=46).contains(&(tick % 110))) {
+        let should_capture = if let Some(h) = hw {
+            if tick == next_capture_tick {
+                let step = h.frame_intervals_ticks[capture_idx % h.frame_intervals_ticks.len()].max(1);
+                capture_idx += 1;
+                next_capture_tick = tick + step;
+                true
+            } else {
+                false
+            }
+        } else {
+            tick % 2 == 0 && !(cfg.direct_dock && (40..=46).contains(&(tick % 110)))
+        };
+        if should_capture {
+            let luma_cap = hw.map(|h| h.luma_cap).or_else(|| cfg.direct_dock.then_some(11.0));
             let (rgb, gray, luma) = render_camera(
                 world,
                 true_x,
@@ -259,7 +646,7 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
                 lift,
                 last_omega_rad_s,
                 flashlight,
-                cfg.direct_dock.then_some(11.0),
+                luma_cap,
                 &mut rng,
             );
             cam_queue.push_back((tick + cfg.camera_delay_ticks as u64, rgb, gray, luma, cam_pitch));
@@ -269,6 +656,13 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
             let (delivery, rgb, gray, luma, frame_pitch) = cam_queue.pop_front().unwrap();
             vis.frame_seq += 1;
             vis.frame_ms = (delivery - cfg.camera_delay_ticks as u64) * 100;
+            if let Some(d) = hw_diag.as_mut() {
+                d.frames_delivered += 1;
+                if let Some(prev_ms) = last_frame_deliver_ms {
+                    d.max_frame_gap_ms = d.max_frame_gap_ms.max(now_ms.saturating_sub(prev_ms));
+                }
+                last_frame_deliver_ms = Some(now_ms);
+            }
             cam_luma = luma;
             let vres = vision::analyze_rgb_gray(
                 &rgb,
@@ -318,6 +712,10 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
                 "none".to_string()
             };
             latest_fp = Some(vres.fingerprint);
+        } else if vis.frame_seq != 0 {
+            if let Some(d) = hw_diag.as_mut() {
+                d.repeated_frame_ticks += 1;
+            }
         }
 
         // Auto-flashlight matches `autonomy.rs`: VisualDocking gets FullWhite in dim light (< 38 luma)!
@@ -333,6 +731,42 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
             FlashlightMode::Off
         };
 
+        let (cliffs, cliff_mask, imu) = if let Some(h) = hw {
+            let (cl, mask, on_ramp_rear) =
+                compute_hardware_cliffs(world, h, true_x, true_y, true_yaw, &mut rng);
+            if on_ramp_rear && !was_on_ramp {
+                if let Some(d) = hw_diag.as_mut() {
+                    d.ramp_entries += 1;
+                }
+            }
+            was_on_ramp = on_ramp_rear;
+            let (sample, shock) = compute_hardware_imu(
+                h,
+                tick,
+                last_yaw_dps,
+                on_ramp_rear,
+                wheels_moving_this_tick,
+                snagged_rail,
+                &mut rng,
+            );
+            if shock {
+                if let Some(d) = hw_diag.as_mut() {
+                    d.floor_imu_shocks += 1;
+                }
+            }
+            (cl, mask, sample)
+        } else {
+            let cl = if cliff_this_tick { [35, 35, 500, 500] } else { [550, 550, 550, 550] };
+            let mask = if cliff_this_tick { 0b0011 } else { 0 };
+            let sample = ImuSample {
+                // Real Vector 2.0 BMI160: accel along -X when level; CCW (+yaw) produces -gyro along -X
+                // so `(gyro · accel) / |accel| = +last_yaw_dps`!
+                gyro_dps: [-last_yaw_dps, 0.0, 0.0],
+                accel_g: [-head_pitch.cos(), 0.0, head_pitch.sin()],
+            };
+            (cl, mask, sample)
+        };
+
         let telem = TelemetryFrame {
             seq,
             timestamp_ms: now_ms,
@@ -343,7 +777,7 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
                 MotorEncoder { pos: (lift * 300.0) as i32, delta: 0, timestamp: now_ms as u32 },
                 MotorEncoder { pos: (head_pitch * 500.0) as i32, delta: 0, timestamp: now_ms as u32 },
             ],
-            cliffs: if cliff_this_tick { [35, 35, 500, 500] } else { [550, 550, 550, 550] },
+            cliffs,
             battery_volts: cfg.battery_volts,
             charger_volts,
             on_charger,
@@ -359,15 +793,10 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
                 ambient: 1000,
                 spad_count: 1280,
             },
-            imu: ImuSample {
-                // Real Vector 2.0 BMI160: accel along -X when level; CCW (+yaw) produces -gyro along -X
-                // so `(gyro · accel) / |accel| = +last_yaw_dps`!
-                gyro_dps: [-last_yaw_dps, 0.0, 0.0],
-                accel_g: [-head_pitch.cos(), 0.0, head_pitch.sin()],
-            },
+            imu,
             safety_trip: if cliff_this_tick {
                 SafetyTrip::Cliff
-            } else if collided_this_tick && stall_trips % 6 == 0 {
+            } else if collided_this_tick && snagged_rail.is_none() && stall_trips % 6 == 0 {
                 SafetyTrip::Stall
             } else {
                 SafetyTrip::None
@@ -375,7 +804,7 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
             emotion: vector_proto::Emotion::Docking,
             cam_luma,
             flashlight,
-            cliff_mask: if cliff_this_tick { 0b0011 } else { 0 },
+            cliff_mask,
             cliff_gray_mask: 0,
         };
         seq += 1;
@@ -420,10 +849,21 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
                 a
             }
             AutonomyMode::Charging => {
+                if hw.is_some() {
+                    // Never score `already_on_power` or unverified Charging transitions as docked!
+                    if let Some(d) = hw_diag.as_mut() {
+                        d.failed_reason
+                            .get_or_insert_with(|| final_stage.clone());
+                    }
+                    break;
+                }
                 trajectory.push((true_x, true_y));
                 return TrialResult {
                     scenario: cfg.scenario.clone(),
-                initial_search_ms, reacquisition_ms, spins, approach_losses,
+                    initial_search_ms,
+                    reacquisition_ms,
+                    spins,
+                    approach_losses,
                     seed: cfg.seed,
                     docked: true,
                     sim_secs: now_ms as f32 / 1000.0,
@@ -435,6 +875,7 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
                     final_y_mm: true_y,
                     final_yaw_deg: true_yaw.to_degrees(),
                     last_log,
+                    hw_diag,
                     trajectory,
                 };
             }
@@ -468,6 +909,11 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
             last_log = msg;
         }
         if let Some(st) = act.dock_stage {
+            if st == "checking_roll" {
+                if let Some(d) = hw_diag.as_mut() {
+                    d.roll_brakes_seen += 1;
+                }
+            }
             final_stage = st.to_string();
         }
         if let Some((l, r, lf, hd, ttl)) = act.motors {
@@ -483,11 +929,34 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
                 mode = next;
             }
         }
-        if act.docked_success_ms.is_some() {
+        if act.dock_failed_reason.is_some() || act.nav_failed_reason.is_some() {
+            if let Some(d) = hw_diag.as_mut() {
+                d.failed_reason = act
+                    .dock_failed_reason
+                    .map(str::to_string)
+                    .or_else(|| act.nav_failed_reason.as_ref().map(|r| r.2.to_string()));
+            }
+            break;
+        }
+        if should_score_docked(
+            hw.is_some(),
+            act.docked_success_ms,
+            act.dock_failed_reason,
+            act.nav_failed_reason.is_some(),
+            on_charger,
+            contact,
+            hw_contact.sustained_full_ms,
+        ) {
+            if let Some(d) = hw_diag.as_mut() {
+                d.within_provisional_10mm = true_y.abs() <= PROVISIONAL_NOMINAL_CLEARANCE_MM;
+            }
             trajectory.push((true_x, true_y));
             return TrialResult {
                 scenario: cfg.scenario.clone(),
-                initial_search_ms, reacquisition_ms, spins, approach_losses,
+                initial_search_ms,
+                reacquisition_ms,
+                spins,
+                approach_losses,
                 seed: cfg.seed,
                 docked: true,
                 sim_secs: now_ms as f32 / 1000.0,
@@ -499,18 +968,25 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
                 final_y_mm: true_y,
                 final_yaw_deg: true_yaw.to_degrees(),
                 last_log,
+                hw_diag,
                 trajectory,
             };
         }
-        if act.dock_failed_reason.is_some() || act.nav_failed_reason.is_some() {
-            break;
-        }
     }
 
+    if let Some(d) = hw_diag.as_mut() {
+        d.within_provisional_10mm = true_y.abs() <= PROVISIONAL_NOMINAL_CLEARANCE_MM;
+        if d.failed_reason.is_none() && final_stage != "docked" {
+            d.failed_reason = Some(final_stage.clone());
+        }
+    }
     trajectory.push((true_x, true_y));
     TrialResult {
         scenario: cfg.scenario.clone(),
-                initial_search_ms, reacquisition_ms, spins, approach_losses,
+        initial_search_ms,
+        reacquisition_ms,
+        spins,
+        approach_losses,
         seed: cfg.seed,
         docked: false,
         sim_secs: elapsed_ms as f32 / 1000.0,
@@ -522,6 +998,179 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
         final_y_mm: true_y,
         final_yaw_deg: true_yaw.to_degrees(),
         last_log,
+        hw_diag,
         trajectory,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_hardware_cfg(seed: u64, x: f32, y: f32, yaw_deg: f32, hw: HardwareProfile) -> SimConfig {
+        SimConfig {
+            scenario: "hardware_alcove".to_string(),
+            seed,
+            start_x_mm: x,
+            start_y_mm: y,
+            start_yaw_rad: yaw_deg.to_radians(),
+            odom_err_x_mm: 0.0,
+            odom_err_y_mm: 0.0,
+            odom_err_yaw_rad: 0.0,
+            left_wheel_scale: 0.91,
+            right_wheel_scale: 1.09,
+            gyro_bias_dps: 0.35,
+            start_head_pitch_rad: -0.25,
+            start_lift: 0.10,
+            breadcrumbs: Vec::new(),
+            max_sim_secs: 15.0,
+            camera_delay_ticks: 2,
+            battery_volts: 3.84,
+            one_wheel_stiction: 0.36,
+            tof_lift_crosstalk: true,
+            tread_slip_on_collision: true,
+            direct_dock: true,
+            trace: false,
+            hardware: Some(hw),
+        }
+    }
+
+    #[test]
+    fn hardware_cliffs_are_high_on_floor_and_drop_on_ramp() {
+        let w = World::alcove_4leg_table(8.0);
+        let hw = HardwareProfile::default();
+        let mut rng = SimpleRng::new(42);
+
+        let (floor_cl, floor_mask, floor_ramp) =
+            compute_hardware_cliffs(&w, &hw, 210.0, 0.0, 0.0, &mut rng);
+        assert_eq!(floor_mask, 0);
+        assert!(!floor_ramp);
+        assert!(floor_cl[2] > 550 && floor_cl[3] > 550);
+
+        let (ramp_cl, ramp_mask, on_ramp) =
+            compute_hardware_cliffs(&w, &hw, 65.0, 0.0, 0.0, &mut rng);
+        assert_eq!(ramp_mask, 0);
+        assert!(on_ramp);
+        assert!(ramp_cl[2] < 200 && ramp_cl[3] < 300);
+    }
+
+    #[test]
+    fn hardware_imu_floor_shock_clears_at_rest_but_rail_snag_persists() {
+        let hw = HardwareProfile {
+            floor_shock_period_ticks: 10,
+            floor_shock_phase_ticks: 5,
+            floor_shock_g: 0.25,
+            ..HardwareProfile::default()
+        };
+        let mut rng = SimpleRng::new(7);
+
+        // Moving on flat floor at shock tick -> isolated lateral spike > 0.20g
+        let (shock_imu, is_shock) =
+            compute_hardware_imu(&hw, 15, 40.0, false, true, None, &mut rng);
+        assert!(is_shock);
+        assert!(shock_imu.accel_g[1].abs() > 0.20);
+        // Gravity-projected gyro preserves exact yaw rate
+        let amag = (shock_imu.accel_g[0].powi(2)
+            + shock_imu.accel_g[1].powi(2)
+            + shock_imu.accel_g[2].powi(2))
+        .sqrt();
+        let proj = (shock_imu.gyro_dps[0] * shock_imu.accel_g[0]
+            + shock_imu.gyro_dps[1] * shock_imu.accel_g[1]
+            + shock_imu.gyro_dps[2] * shock_imu.accel_g[2])
+            / amag;
+        assert!((proj - 40.0).abs() < 1e-3);
+
+        // Braked at rest on flat floor -> settles below 0.12g so nav_core continues reverse
+        let (rest_imu, rest_shock) =
+            compute_hardware_imu(&hw, 15, 0.0, false, false, None, &mut rng);
+        assert!(!rest_shock);
+        assert!(rest_imu.accel_g[1].abs() < 0.12);
+
+        // Snagged on left/right rail -> sustained roll persists even when braked at rest
+        let (left_imu, _) =
+            compute_hardware_imu(&hw, 16, 0.0, true, false, Some(RailSide::Left), &mut rng);
+        let (right_imu, _) =
+            compute_hardware_imu(&hw, 16, 0.0, true, false, Some(RailSide::Right), &mut rng);
+        assert!(left_imu.accel_g[1] < -0.20);
+        assert!(right_imu.accel_g[1] > 0.20);
+        assert!(left_imu.accel_g[2] < 0.12); // ramp pitch shift
+    }
+
+    #[test]
+    fn one_wheel_rail_snag_pins_snagged_encoder_and_twists_free_tread() {
+        let (dl_l, dr_l, omega_l) =
+            apply_one_wheel_snag_step(RailSide::Left, -100.0, -100.0, 84.0, 0.02);
+        assert_eq!(dl_l, 0.0);
+        assert!(dr_l < 0.0);
+        assert!(omega_l < 0.0);
+
+        let (dl_r, dr_r, omega_r) =
+            apply_one_wheel_snag_step(RailSide::Right, -100.0, -100.0, 84.0, 0.02);
+        assert!(dl_r < 0.0);
+        assert_eq!(dr_r, 0.0);
+        assert!(omega_r > 0.0);
+    }
+
+    #[test]
+    fn momentary_contact_bounce_and_failed_limits_never_score_docked() {
+        let hw = HardwareProfile {
+            momentary_bounce_ticks: Some(2),
+            bounce_to_partial: true,
+            brake_coast_mm: 4.0,
+            ..HardwareProfile::default()
+        };
+        let mut tracker = HardwareContactTracker::default();
+        let mut x = 10.0f32;
+
+        // 2 ticks (200ms) of momentary full contact, then bounce recoil to Partial (2.2V)
+        let (c1, b1) = tracker.step(DockContact::Full, &hw, &mut x);
+        assert_eq!(c1, DockContact::Full);
+        assert!(!b1);
+        assert!((x - 6.0).abs() < 1e-4);
+
+        let (c2, b2) = tracker.step(DockContact::Full, &hw, &mut x);
+        assert_eq!(c2, DockContact::Full);
+        assert!(!b2);
+
+        let (c3, b3) = tracker.step(DockContact::Full, &hw, &mut x);
+        assert_eq!(c3, DockContact::Partial);
+        assert!(b3);
+        assert_eq!(tracker.sustained_full_ms, 0);
+        assert!(x > 15.0);
+
+        // Guard rejects failed limits, partial contacts, and sub-dwell touches
+        assert!(!should_score_docked(true, Some(200), Some("partial_contact_limit"), false, true, DockContact::Full, 6000));
+        assert!(!should_score_docked(true, Some(200), None, true, true, DockContact::Full, 6000));
+        assert!(!should_score_docked(true, Some(200), None, false, true, DockContact::Full, 200));
+        assert!(!should_score_docked(true, None, None, false, true, DockContact::Full, 6000));
+        assert!(should_score_docked(true, Some(5200), None, false, true, DockContact::Full, DWELL_MS));
+    }
+
+    #[test]
+    fn already_on_power_and_repeated_frame_cadence_in_hardware_trial() {
+        let w = World::alcove_4leg_table(8.0);
+        // Starting on power must never score `docked = true` in hardware mode.
+        let on_power_cfg = test_hardware_cfg(9901, 0.0, 0.0, 0.0, HardwareProfile::default());
+        let r_power = run_homing_dock_trial(&w, &on_power_cfg);
+        assert!(!r_power.docked);
+        assert_eq!(r_power.final_stage, "already_on_power");
+
+        // Short near-dock hardware run verifies 3-4 Hz cadence and 300-600ms repeated-frame gaps.
+        let mut cam_cfg = test_hardware_cfg(
+            9902,
+            195.0,
+            0.0,
+            180.0,
+            HardwareProfile {
+                frame_intervals_ticks: [3, 3, 4, 3, 5, 3, 4, 6],
+                ..HardwareProfile::default()
+            },
+        );
+        cam_cfg.max_sim_secs = 6.0;
+        let r_cam = run_homing_dock_trial(&w, &cam_cfg);
+        let d = r_cam.hw_diag.expect("hardware diagnostics present");
+        assert!(d.frames_delivered > 0);
+        assert!(d.repeated_frame_ticks > 0);
+        assert!(d.max_frame_gap_ms >= 300 && d.max_frame_gap_ms <= 600);
     }
 }
