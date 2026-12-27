@@ -235,7 +235,13 @@ impl HomingController {
                 if rem_ms > 550 {
                     act.motors = Some((0.42 * self.detour_dir, -0.42 * self.detour_dir, 0.0, 0.0, 220));
                 } else {
-                    let clear = !telem.prox.filtered_range_mm().map_or(false, |d| d < 115);
+                    let clear = !telem.prox.filtered_range_mm().map_or(false, |d| d < 115)
+                        && !map.is_near_keepout_line(
+                            pose.x_mm + 130.0 * pose.yaw_rad.cos(),
+                            pose.y_mm + 130.0 * pose.yaw_rad.sin(),
+                        )
+                        && !matches!(telem.safety_trip, SafetyTrip::Cliff | SafetyTrip::Stall)
+                        && !vis.visual_slip;
                     if clear {
                         act.motors = Some((0.40, 0.40, 0.0, 0.0, 220));
                     } else {
@@ -309,7 +315,15 @@ impl HomingController {
                             } else {
                                 -1.0
                             };
-                            self.detour_dir = if self.replans % 3 == 0 { -pref } else { pref };
+                            // Positive yaw needs a slower left wheel. Follow a
+                            // reroute around the obstruction on its chosen side.
+                            let turn = waypoints.iter().find_map(|&(x, y)| {
+                                let (dx, dy) = (x - pose.x_mm, y - pose.y_mm);
+                                (dx.hypot(dy) >= 95.).then(|| normalize_angle(dy.atan2(dx) - pose.yaw_rad))
+                            });
+                            self.detour_dir = if let Some(err) = turn.filter(|d| d.abs() > 0.35) {
+                                -err.signum()
+                            } else if self.replans % 3 == 0 { -pref } else { pref };
                             self.detour_until_ms = Some(now_ms + 1150);
                         }
                         act.log = Some((
