@@ -516,18 +516,28 @@ impl BrainState {
             *self.resume_mode.write().await = None;
         }
         let old = std::mem::replace(&mut *self.mode.write().await, new_mode);
-        if old != new_mode && matches!(old, AutonomyMode::VisualDocking | AutonomyMode::ReturningHome) {
-            let interrupted = {
+        if old != new_mode {
+            let (interrupted, canceled) = {
                 let mut ds = self.dock_stats.write().await;
-                let open = ds.last_result == "in_progress";
+                let open = matches!(old, AutonomyMode::VisualDocking | AutonomyMode::ReturningHome)
+                    && ds.last_result == "in_progress";
                 if open {
                     ds.last_result = "interrupted".into();
+                }
+                let canceled = ds.active_run_scheduled && (open || !matches!(new_mode,
+                    AutonomyMode::CuriousRoam | AutonomyMode::ReturningHome | AutonomyMode::VisualDocking));
+                if canceled {
                     ds.active_run_scheduled = false;
                 }
-                open
+                (open, canceled)
             };
             if interrupted {
                 self.journal.event("dock_interrupted", &format!("Control changed to {new_mode:?}")).await;
+            }
+            if canceled {
+                self.journal.event("schedule_interrupted", &format!("Control changed to {new_mode:?}")).await;
+            }
+            if interrupted || canceled {
                 self.broadcast_schedule().await;
             }
         }
@@ -614,7 +624,14 @@ impl BrainState {
         }
         let cur = *self.mode.read().await;
         if !is_transient_mode(cur) {
-            *self.resume_mode.write().await = Some(cur);
+            // Resuming a canceled patrol from voice would bypass both
+            // the run deadline and the launch-time charge checks.
+            let resume = if self.dock_stats.read().await.active_run_scheduled {
+                AutonomyMode::Idle
+            } else {
+                cur
+            };
+            *self.resume_mode.write().await = Some(resume);
         }
         self.set_mode_locked(transient).await;
     }

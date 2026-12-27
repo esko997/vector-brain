@@ -763,6 +763,15 @@ impl BrainState {
         self.journal.stop_count.fetch_add(1, Ordering::SeqCst);
         let mut guard = self.journal.mission.lock().await;
         self.abort_locked(&mut guard, "Manual override").await;
+        // A wheel override must also end autonomous control when there
+        // is no explicit route. Do not let the next tick re-arm motion.
+        let mode = *self.mode.read().await;
+        if matches!(mode, AutonomyMode::CuriousRoam | AutonomyMode::ReturningHome
+            | AutonomyMode::VisualDocking | AutonomyMode::Navigating | AutonomyMode::Scan360)
+        {
+            self.nav_waypoints.write().await.clear();
+            self.set_mode_locked(AutonomyMode::Idle).await;
+        }
         self.send_body_cmd(cmd).await
     }
     pub(crate) async fn route_button(&self, released: bool) -> bool {

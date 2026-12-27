@@ -1,3 +1,4 @@
+mod departure;
 use crate::map::normalize_angle;
 use crate::nav_core::{DockingController, HomingController, NavAction};
 use crate::state::{now_ms, AutonomyMode, BrainState, FlashlightPolicy};
@@ -129,7 +130,8 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
     let mut corridor_yaw: Option<f32> = None;
     let mut next_sweep_at = Instant::now() + Duration::from_secs(14);
     let mut last_hazard_trip_at = Instant::now() - Duration::from_secs(10);
-    let mut charger_rollout_start: Option<Instant> = None;
+    let mut departure: Option<(Instant, departure::Departure)> = None;
+    let mut exploring = false;
     let mut active_flashlight = FlashlightMode::Off;
     let mut cliff_escape_fwd = false;
     let mut cliff_probe_dir = 1.0f32;
@@ -445,7 +447,19 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
         }
 
         let cfg = state.cfg.read().await.clone();
+        let mission_ticket = state.journal.stop_count.load(std::sync::atomic::Ordering::SeqCst);
         let mode = *state.mode.read().await;
+        // Even the early exits below (quiet hours, faults and new launches)
+        // must discard an interrupted departure and its schedule exemption.
+        if mode != AutonomyMode::CuriousRoam {
+            no_frontier_since = None;
+            exploring = false;
+            departure = None;
+        }
+        if scheduled_run_deadline.is_some() && !state.dock_stats.read().await.active_run_scheduled {
+            scheduled_run_deadline = None;
+            scheduled_silent = false;
+        }
         let quiet = cfg.is_quiet_hours_now();
         let fl_policy = *state.flashlight_policy.read().await;
 
@@ -622,12 +636,23 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                 .unwrap_or(12);
             let now_epoch = now_ms();
             let launch = {
+                // Serialize the decision and mode transition with manual stop.
+                // A completed schedule write must never restart a canceled exit.
+                let guard = state.journal.mission.lock().await;
                 let mut sched = state.schedule.write().await;
-                if crate::power::schedule_voltage(&telem).is_some_and(|v| {
-                    sched.due_to_launch(now_epoch, local_hour, power_verified, v)
-                }) {
+                if guard.is_none()
+                    && *state.mode.read().await == mode
+                    && state.journal.stop_count.load(std::sync::atomic::Ordering::SeqCst) == mission_ticket
+                    && crate::power::schedule_voltage(&telem).is_some_and(|v| {
+                        sched.due_to_launch(now_epoch, local_hour, power_verified, v)
+                    }) {
                     sched.last_run_ms = now_epoch;
-                    Some((sched.max_run_mins, sched.silent_night_mode))
+                    let timing = (sched.max_run_mins, sched.silent_night_mode);
+                    drop(sched);
+                    state.journal.stop_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    state.dock_stats.write().await.active_run_scheduled = true;
+                    state.set_mode_locked(AutonomyMode::CuriousRoam).await;
+                    Some(timing)
                 } else {
                     None
                 }
@@ -635,10 +660,6 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
             if let Some((max_mins, silent)) = launch {
                 scheduled_run_deadline = Some(Instant::now() + Duration::from_secs(max_mins as u64 * 60));
                 scheduled_silent = silent;
-                {
-                    let mut ds = state.dock_stats.write().await;
-                    ds.active_run_scheduled = true;
-                }
                 state.save_schedule().await;
                 state.broadcast_schedule().await;
                 state
@@ -653,7 +674,6 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                 state
                     .set_face(Emotion::Curious, Some("NIGHT MAP".to_string()), (0.0, 0.0))
                     .await;
-                state.set_mode(AutonomyMode::CuriousRoam).await;
                 continue;
             }
         }
@@ -771,9 +791,6 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
         if mode != AutonomyMode::VisualDocking {
             docking.reset();
         }
-        if mode != AutonomyMode::CuriousRoam {
-            no_frontier_since = None;
-        }
 
         // 7. Execute active autonomy state machine
         match mode {
@@ -784,7 +801,6 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
             | AutonomyMode::Speaking
             | AutonomyMode::Alerting => {
                 scan360_last_yaw = None;
-                charger_rollout_start = None;
             }
 
             AutonomyMode::FollowingRoute => state.tick_route().await,
@@ -843,24 +859,15 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
             }
 
             AutonomyMode::CuriousRoam => {
-                // Clean straight dock rollout: drive smoothly out ~450mm along dock exit heading
-                // so Vector clears narrow furniture/wicker alcoves before starting frontier planning!
-                if telem.on_charger {
-                    if charger_rollout_start.is_none() {
-                        charger_rollout_start = Some(Instant::now());
+                if !exploring {
+                    exploring = true;
+                    roam_sub = RoamSubState::Explore;
+                    if telem.on_charger {
                         roam_sub = RoamSubState::DockRollout;
+                        departure = Some((Instant::now(), departure::Departure::new(&telem)));
+                        state.set_face(Emotion::Happy, Some("ROLLING OUT!".to_string()), (0.0, 0.0)).await;
                     }
-                    state.set_face(Emotion::Happy, Some("ROLLING OUT!".to_string()), (0.0, 0.0)).await;
-                    state.send_body_cmd(BodyCommand::SetMotors {
-                        left: 0.50,
-                        right: 0.50,
-                        lift: -0.5,
-                        head: 0.0,
-                        ttl_ms: 400,
-                    }).await;
-                    continue;
                 }
-
                 let filtered_prox = telem.prox.filtered_range_mm();
                 let (visual_slip_now, center_floor_blocked) = {
                     let v = state.vision.read().await;
@@ -877,43 +884,52 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                 let look_y = pose.y_mm + 130.0 * pose.yaw_rad.sin();
                 let near_keepout = state.map.read().await.is_near_keepout_line(look_x, look_y);
 
-                if roam_sub == RoamSubState::DockRollout {
-                    let rollout_ms = charger_rollout_start.map_or(9999, |t| t.elapsed().as_millis() as u64);
-                    let dock_dist = {
-                        let m = state.map.read().await;
-                        (pose.x_mm - m.charger_pose.x_mm).hypot(pose.y_mm - m.charger_pose.y_mm)
-                    };
-                    let blocked = (rollout_ms > 1200 && (too_close || near_keepout))
-                        || (rollout_ms > 1400 && cliff_or_stall);
-                    if dock_dist >= 440.0 || rollout_ms >= 5200 || blocked {
-                        charger_rollout_start = None;
-                        let need_charger_tpl = state.map.read().await.charger_keyframes.is_empty();
-                        if need_charger_tpl && !blocked {
-                            sweep_anchor_yaw = normalize_angle(pose.yaw_rad + std::f32::consts::PI);
-                            roam_sub = RoamSubState::CaptureChargerTurn;
-                            roam_state_until = Instant::now() + Duration::from_millis(2600);
-                            state.log("dock", "Cleared dock alcove -> learning visual charger memory").await;
-                            state.set_face(Emotion::Curious, Some("LEARNING DOCK".to_string()), (0.0, 0.0)).await;
-                        } else {
-                            roam_sub = RoamSubState::Explore;
-                            corridor_yaw = Some(state.map.read().await.charger_pose.yaw_rad);
-                            next_sweep_at = now + Duration::from_secs(18);
-                            state.log("map", format!("Cleared dock alcove ({:.0}mm) -> straight-corridor explore", dock_dist)).await;
+                // An unexpected contact during exploration is a stop, not
+                // an invitation to drive off the dock a second time.
+                if departure.is_some() || telem.on_charger {
+                    use departure::Decision;
+                    let base = state.map.read().await.charger_pose;
+                    let decision = match &mut departure {
+                        Some((start, control)) => {
+                            let age = start.elapsed().as_millis() as u64;
+                            let blocked = near_keepout || (age >= 1200 && center_floor_blocked);
+                            control.step(age, &telem, pose, base, visual_slip_now, blocked)
                         }
-                    } else {
-                        // Hold heading dead-straight along dock exit yaw while clearing the alcove
-                        let exit_yaw = state.map.read().await.charger_pose.yaw_rad;
-                        let yaw_err = normalize_angle(exit_yaw - pose.yaw_rad);
-                        let corr = (yaw_err * 0.45).clamp(-0.10, 0.10);
-                        state.send_body_cmd(BodyCommand::SetMotors {
-                            left: (0.48 - corr).clamp(0.32, 0.60),
-                            right: (0.48 + corr).clamp(0.32, 0.60),
-                            lift: -0.4,
-                            head: 0.0,
-                            ttl_ms: 280,
-                        }).await;
-                        continue;
+                        None => Decision::Stop("unexpected_power"),
+                    };
+                    let mut action = NavAction::default();
+                    match decision {
+                        Decision::Drive(left, right) => {
+                            // Keep lift and head unpowered through the initial
+                            // current spike. Never renew past a stale packet.
+                            action.motors = Some((left, right, 0., 0., 220));
+                        }
+                        Decision::Brake => action.stop_motors = true,
+                        Decision::Stop(reason) => {
+                            departure = None;
+                            action.stop_motors = true;
+                            action.dock_failed_reason = Some(reason);
+                            action.next_mode = Some(AutonomyMode::Idle);
+                            action.log = Some(("dock", format!("Departure stopped ({reason})")));
+                        }
+                        Decision::Clear(dist) => {
+                            departure = None;
+                            action.stop_motors = true;
+                            action.log = Some(("map", format!("Cleared charger after {dist:.0}mm")));
+                            if state.map.read().await.charger_keyframes.is_empty() {
+                                sweep_anchor_yaw = normalize_angle(pose.yaw_rad + std::f32::consts::PI);
+                                roam_sub = RoamSubState::CaptureChargerTurn;
+                                roam_state_until = Instant::now() + Duration::from_millis(2600);
+                            } else {
+                                roam_sub = RoamSubState::Explore;
+                                corridor_yaw = Some(base.yaw_rad);
+                                next_sweep_at = now + Duration::from_secs(18);
+                            }
+                        }
                     }
+                    apply_nav_action(&state, mode, action, &mut home_fail_count,
+                        &mut home_backoff_until, &mut scheduled_run_deadline, scheduled_silent).await;
+                    continue;
                 }
 
                 if (too_close || cliff_or_stall || near_keepout) && roam_sub == RoamSubState::Explore {
@@ -1421,8 +1437,15 @@ async fn apply_nav_action(
             }
         } else if let Some(reason) = act.dock_failed_reason {
             let mut ds = state.dock_stats.write().await;
-            let kind = if ds.last_result == "in_progress" { "dock_failed" } else { "navigation_failed" };
-            ds.last_result = reason.into();
+            let kind = if source == AutonomyMode::CuriousRoam {
+                // A blocked launch is not a failed return. Preserve the most
+                // recent real docking result and attempt count.
+                "departure_failed"
+            } else {
+                let started = ds.last_result == "in_progress";
+                ds.last_result = reason.into();
+                if started { "dock_failed" } else { "navigation_failed" }
+            };
             ds.active_run_scheduled = false;
             drop(ds);
             state.journal.event(kind, reason).await;
@@ -1487,8 +1510,10 @@ async fn apply_nav_action(
         if reason == "pullout_blocked" {
             state.journal.event("blocked", "Proximity stopped the forward pullout").await;
         }
-        *home_fail_count = home_fail_count.saturating_add(1);
-        *home_backoff_until = Instant::now() + home_backoff(*home_fail_count);
+        if is_home_flow {
+            *home_fail_count = home_fail_count.saturating_add(1);
+            *home_backoff_until = Instant::now() + home_backoff(*home_fail_count);
+        }
         if scheduled_run_deadline.take().is_some() {
             let mut sched = state.schedule.write().await;
             sched.consecutive_dock_failures = sched.consecutive_dock_failures.saturating_add(1);

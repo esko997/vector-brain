@@ -374,3 +374,28 @@ async fn canceled_dock_is_counted_once_and_does_not_become_a_failure() {
     drop(l);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[tokio::test]
+async fn canceled_patrol_cannot_resume_from_voice_or_manual_control() {
+    let dir = scratch();
+    let state = state(&dir);
+    for voice in [false, true] {
+        state.set_mode(AutonomyMode::CuriousRoam).await;
+        state.dock_stats.write().await.active_run_scheduled = true;
+        state.set_mode(AutonomyMode::ReturningHome).await;
+        assert!(state.dock_stats.read().await.active_run_scheduled);
+        state.set_mode(AutonomyMode::VisualDocking).await;
+        assert!(state.dock_stats.read().await.active_run_scheduled);
+        if voice {
+            state.enter_transient_mode(AutonomyMode::Listening).await;
+            state.restore_mode().await;
+        } else {
+            state.manual_command(BodyCommand::EmergencyStop).await;
+        }
+        assert_eq!(*state.mode.read().await, AutonomyMode::Idle);
+        assert!(!state.dock_stats.read().await.active_run_scheduled);
+        assert_eq!(state.schedule.read().await.completed_runs, 0);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
