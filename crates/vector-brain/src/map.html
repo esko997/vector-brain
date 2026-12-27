@@ -225,6 +225,11 @@ footer{font-size:12px;color:var(--sub);padding:16px 0}
     <p id="since" class="sub"></p>
     <small id="coverage"></small>
     <small>Distance comes from wheel movement and pose changes. Stuck counts include wheel stalls and blocked movement. Dock failures are shown separately.</small>
+    <div class="stack smallgap" id="tracePanel" hidden>
+     <div class="spread"><b>Recent motion</b><button id="traceSave" class="thin">Save JSON</button></div>
+     <small>Wheel commands, sensor readings and docking decisions from this session. Recordings stay in memory for up to 8,192 entries. No images or audio.</small>
+     <small id="traceStatus" role="status"></small>
+    </div>
     <div class="stack smallgap" id="events"></div>
    </div>
    <div class="stack" id="tourPanel" hidden>
@@ -973,6 +978,37 @@ function exportCsv(rows,name){
  const a=node('a','');a.href=URL.createObjectURL(new Blob([rows.map(r=>r.map(escape).join(',')).join('\r\n')],{type:'text/csv;charset=utf-8'}));
  a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),2000)
 }
+el('tracePanel').hidden=Boolean(offline);
+el('traceSave').onclick=async()=>{
+ if(offline||el('traceSave').disabled)return;
+ el('traceSave').disabled=true;
+ text('traceStatus','Reading recent motion…');
+ try{
+  const first=await request('dock-trace');
+  if(first.version!==1)throw Error('Unsupported recording format.');
+  const {start_ms,oldest,newest}=first;
+  if(!newest){text('traceStatus','No motion recorded since startup.');return}
+  let after=oldest-1,page=first;
+  const rows=[];
+  for(;;){
+   if(page.start_ms!==start_ms||page.oldest>after+1||!page.rows.length)
+    throw Error('Record changed during download. Try again.');
+   for(const row of page.rows){
+    if(row.id!==after+1||row.id>newest)throw Error('Missing motion data. Try again.');
+    rows.push(row);after=row.id
+   }
+   if(after===newest)break;
+   page=await request('dock-trace?after='+after+'&until='+newest)
+  }
+  const data={version:1,start_ms,oldest,newest,rows};
+  const a=node('a','');
+  a.href=URL.createObjectURL(new Blob([JSON.stringify(data)],{type:'application/json'}));
+  a.download='vector-motion-'+start_ms+'-'+newest+'.json';
+  a.click();setTimeout(()=>URL.revokeObjectURL(a.href),2000);
+  text('traceStatus',rows.length+' records exported.'+(oldest>1?' Older records expired.':''))
+ }catch(err){text('traceStatus','Could not export. '+err.message)}
+ finally{el('traceSave').disabled=false}
+};
 el('download').onclick=()=>{
  const j=S.j,rows=[['record','time_utc','x_mm','y_mm','kind','detail','travel_mm','visits','stuck','break_before']];
  for(const e of j.events)rows.push(['event',new Date(e.at_ms).toISOString(),e.x_mm,e.y_mm,e.kind,e.detail,'','','','']);

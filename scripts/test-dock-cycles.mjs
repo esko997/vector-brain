@@ -17,6 +17,8 @@ const two = options.includes('--two-cycles');
 // stress fixture available for one-packet interruptions between ticks.
 const packetMs = options.includes('--body-rate') ? 50 : 25;
 const trace = options.includes('--trace');
+const checkTrace = options.includes('--check-trace');
+if(checkTrace && two)throw Error('--check-trace checks one return within the recent motion buffer');
 const stripe = !options.includes('--no-stripe');
 const powerCheck = options.includes('--power-check');
 const short = options.includes('--short-survey');
@@ -49,8 +51,8 @@ const firstReadyMs = powerCheck ? 13500 : 5000;
 if (!simPath || typeof WebSocket === 'undefined' ||
     options.some(o => !/^--sensor=(full|half|third|quarter)$/.test(o)
       && !/^--block-save=(schedule|map|journal)$/.test(o)
-      && !['--body-rate', '--two-cycles', '--trace', '--no-stripe', '--power-check', '--short-survey', '--cutoff', '--cancel-recharge', '--interrupt-recharge', '--contact-flicker', '--stop-on-exit', '--field-tray', '--require-tag', '--hide-tag', '--weak-ir'].includes(o))) {
-  throw Error('node scripts/test-dock-cycles.mjs BRAIN SIM [--body-rate] [--two-cycles] [--no-stripe] [--power-check] [--short-survey] [--cutoff [--cancel-recharge|--interrupt-recharge]] [--contact-flicker] [--block-save=schedule|map|journal] [--stop-on-exit] [--field-tray] [--require-tag [--hide-tag [--weak-ir]]] [--sensor=full|half|third|quarter] [--trace]');
+      && !['--check-trace', '--body-rate', '--two-cycles', '--trace', '--no-stripe', '--power-check', '--short-survey', '--cutoff', '--cancel-recharge', '--interrupt-recharge', '--contact-flicker', '--stop-on-exit', '--field-tray', '--require-tag', '--hide-tag', '--weak-ir'].includes(o))) {
+  throw Error('node scripts/test-dock-cycles.mjs BRAIN SIM [--check-trace] [--body-rate] [--two-cycles] [--no-stripe] [--power-check] [--short-survey] [--cutoff [--cancel-recharge|--interrupt-recharge]] [--contact-flicker] [--block-save=schedule|map|journal] [--stop-on-exit] [--field-tray] [--require-tag [--hide-tag [--weak-ir]]] [--sensor=full|half|third|quarter] [--trace]');
 }
 
 for (const path of [brainPath, simPath]) accessSync(resolve(path), constants.X_OK);
@@ -122,6 +124,8 @@ const t = {
   imu:{accel_g:[-1,0,0],gyro_dps:[0,0,0]},safety_trip:'none',emotion:'happy',
   cam_luma:7,flashlight:'off',cliff_gray_mask:0,cliff_mask:0
 };
+const drives=[];
+let droppedSeq;
 let stopping=false, brakeAt=0, cancelled=false;
 let pulse, pulseCount=0;
 const padX = field ? 5 : 26;
@@ -186,6 +190,7 @@ function command({data}) {
     motor.set(issued,c);
     if(stopping && !brakeAt && c.type==='emergency_stop')brakeAt=Date.now();
     if(c.left||c.right) {
+      if(checkTrace)drives.push(c);
       if(block)fail(Error('Wheel command with a blocked '+block+' save'));
       if(hideTag && mode==='visual_docking' && Math.abs(c.left+c.right)>.01)
         fail(Error('Translated during printed tag search'));
@@ -316,7 +321,7 @@ function sample() {
   // subsequent telemetry intact. A 100 ms snapshot can miss this.
   if(!droppedAt && departures===1 && contact &&
       ((interrupt && now-onSince>=375000) || (flicker && now-onSince>=2475))) {
-    droppedAt=now;
+    droppedAt=now;droppedSeq=t.seq;
     log('One-packet power loss', t.seq);
     send({...t,on_charger:false,charger_volts:0,battery_flags:0,battery_volts:3.99});
   } else {
@@ -592,8 +597,55 @@ async function test() {
   if (cutoff) assert.deepEqual([...phases],['charging','high','settling','observed']);
   log('Passed',completed,'simulated cycle(s) with verified power.');
 }
+async function verifyTrace(){
+  const first=await api('dock-trace');
+  const {oldest,newest,start_ms}=first;
+  assert.equal(first.version,1);
+  if(block) {
+    assert.equal(drives.length,0);
+    assert.equal(newest,0);
+    return;
+  }
+  assert.equal(oldest,1);
+  const rows=[];
+  let last=0;
+  while(rows.length<newest){
+    const page=rows.length?await api('dock-trace?after='+rows.length+'&until='+newest):first;
+    assert.equal(page.start_ms,start_ms);
+    assert.ok(page.rows.length>0 && page.rows.length<=128);
+    for(const row of page.rows){
+      assert.equal(row.id,rows.length+1);
+      assert.ok(row.elapsed_us>=last);
+      last=row.elapsed_us;
+      assert.equal(row.link,1);
+      rows.push(row);
+    }
+  }
+  assert.equal(rows.length,newest);
+  const writes=rows.filter(r=>r.kind==='sent').map(r=>r.command);
+  const motors=writes.filter(c=>c.left||c.right);
+  assert.ok(motors.length>0);
+  assert.deepEqual(motors,drives);
+  const samples=new Map(rows.filter(r=>r.kind==='sample').map(r=>[r.data.seq,r.data]));
+  assert.ok(samples.size>10);
+  if(flicker){
+    assert.equal(samples.get(droppedSeq-1).on_charger,true);
+    assert.equal(samples.get(droppedSeq).on_charger,false);
+    assert.equal(samples.get(droppedSeq+1).on_charger,true);
+  }
+  const decisions=rows.filter(r=>r.kind==='decision');
+  if(stopExit)assert.ok(writes.some(c=>c.type==='emergency_stop'));
+  else {
+    assert.ok(decisions.length>0);
+    for(const d of decisions)assert.equal(samples.get(d.packet)?.timestamp_ms,d.body_ms);
+    if(hideTag)assert.ok(decisions.some(d=>d.failure==='dock_tag_not_found'));
+    if(marked && !hideTag)assert.ok(decisions.some(d=>d.fresh && d.marker?.paired));
+  }
+  log('Compared',motors.length,'wheel commands,',samples.size,'packets and',decisions.length,'decisions');
+}
 try {
   await test();
+  if(checkTrace)await verifyTrace();
 } finally {
   clearInterval(tick);ws?.close();camera.stdin.end();
   for (const p of [camera,brain]) {
