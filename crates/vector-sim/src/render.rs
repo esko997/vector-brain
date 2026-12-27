@@ -11,6 +11,19 @@ use vector_proto::FlashlightMode;
 pub const SIM_W: usize = 320;
 pub const SIM_H: usize = 240;
 
+/// Physical side length of the printed outer black square of the paired `tag36h11` ID 0 (mm).
+pub const PAIRED_TAG_BLACK_MM: f32 = 48.0;
+/// White quiet-zone margin directly below the 48 mm black square above the charger plaque (mm).
+pub const PAIRED_TAG_MARGIN_MM: f32 = 6.0;
+/// Nominal vertical center of the 48 mm paired tag above the floor (mm):
+/// sits flush above the 76 mm matte-black backplate (`z_top = 74 mm`) with a 6 mm white margin
+/// (`74 + 6 + 24 = 104 mm`), placing the tag centered directly above the 52 mm house icon (`z = 36 mm`)
+/// on the same upright backplate plane (`Δz = 68 mm`, `(cy - ty) / tw ≈ 1.49`).
+pub const PAIRED_TAG_CENTER_Z_MM: f32 = 104.0;
+/// Obsolete non-row-major family word previously printed by older tooling; must be rejected by
+/// the standard `tag36h11` decoder.
+pub const OBSOLETE_TAG_WORD: u64 = 0x0000_000d_7e00_984b;
+
 /// Opt-in synthetic dock tray and center-stripe rendering options (`--stripe-alcove`).
 /// Dimensions (ramp slope, tray extent, and `PROVISIONAL_STRIPE_WIDTH_MM`) are provisional
 /// approximations for simulator coverage and not measured hardware ground truth.
@@ -20,6 +33,60 @@ pub struct TrayStripeRender {
     /// Contrast multiplier for the gray center stripe relative to the matte-black tray
     /// (`1.0` = nominal matte-gray stripe; `<= 0.08` = washed-out negative control).
     pub contrast_scale: f32,
+}
+
+/// Opt-in printed `tag36h11` marker mounted above the factory charger plaque on the same
+/// upright plane (`--paired-alcove` / `--suite paired` only).
+#[derive(Debug, Clone, Copy)]
+pub struct PairedTagRender {
+    /// Row-major 36-bit inner 6×6 white-cell mask (bit 35 = top-left `(r=0,c=0)`, bit 0 = bottom-right).
+    pub payload_word: u64,
+    /// Lateral displacement (mm in world Y; `+Y` = left when facing dock) from plaque centerline.
+    pub offset_y_mm: f32,
+    /// Vertical displacement (mm in world Z) from `PAIRED_TAG_CENTER_Z_MM`.
+    pub offset_z_mm: f32,
+    /// Tag black-to-white contrast compression (`1.0` = nominal print; `< 1.0` = low-contrast dim print).
+    pub contrast_scale: f32,
+    /// Illumination multiplier applied to the backplate and printed tag (`1.0` = default flashlight
+    /// response; `0.24..0.36` emulates unlit dim low-contrast camera frames).
+    pub plaque_illum_scale: f32,
+    /// Minimum uniform per-pixel grayscale/RGB sensor noise amplitude (`0.0` = renderer default grain).
+    pub extra_noise_amp: f32,
+}
+
+impl PairedTagRender {
+    pub fn id0_bright() -> Self {
+        Self {
+            payload_word: vector_brain::vision::TAG36H11_CODES[0],
+            offset_y_mm: 0.0,
+            offset_z_mm: 0.0,
+            contrast_scale: 1.0,
+            plaque_illum_scale: 1.0,
+            extra_noise_amp: 0.0,
+        }
+    }
+
+    pub fn id0_dim_mount() -> Self {
+        Self {
+            payload_word: vector_brain::vision::TAG36H11_CODES[0],
+            offset_y_mm: 0.0,
+            offset_z_mm: 0.0,
+            contrast_scale: 0.85,
+            plaque_illum_scale: 0.36,
+            extra_noise_amp: 0.0,
+        }
+    }
+
+    pub fn id0_low_contrast_noise() -> Self {
+        Self {
+            payload_word: vector_brain::vision::TAG36H11_CODES[0],
+            offset_y_mm: 0.0,
+            offset_z_mm: 0.0,
+            contrast_scale: 0.68,
+            plaque_illum_scale: 0.24,
+            extra_noise_amp: 12.0,
+        }
+    }
 }
 
 pub struct SimpleRng(u64);
@@ -86,6 +153,39 @@ pub fn render_camera_with_tray(
     flashlight: FlashlightMode,
     luma_cap: Option<f32>,
     tray_stripe: Option<TrayStripeRender>,
+    rng: &mut SimpleRng,
+) -> (Vec<u8>, Vec<u8>, f32) {
+    render_camera_with_options(
+        world,
+        x_mm,
+        y_mm,
+        yaw_rad,
+        head_pitch_rad,
+        lift_height,
+        omega_rad_s,
+        flashlight,
+        luma_cap,
+        tray_stripe,
+        None,
+        rng,
+    )
+}
+
+/// Render a 320x240 synthetic camera frame with optional tray stripe and optional paired printed
+/// `tag36h11` marker above the charger backplate on the same upright plane (`--paired-alcove`).
+#[allow(clippy::too_many_arguments)]
+pub fn render_camera_with_options(
+    world: &World,
+    x_mm: f32,
+    y_mm: f32,
+    yaw_rad: f32,
+    head_pitch_rad: f32,
+    lift_height: f32,
+    omega_rad_s: f32,
+    flashlight: FlashlightMode,
+    luma_cap: Option<f32>,
+    tray_stripe: Option<TrayStripeRender>,
+    paired_tag: Option<PairedTagRender>,
     rng: &mut SimpleRng,
 ) -> (Vec<u8>, Vec<u8>, f32) {
     let w = SIM_W;
@@ -224,8 +324,11 @@ pub fn render_camera_with_tray(
             let py1 = (v_max.ceil() as isize + 1).clamp(0, h as isize - 1) as usize;
 
             let depth_m = (dist_c * rel_bear.cos()).max(60.0) / 1000.0;
-            let icon_illum = ((world.ambient_luma + fl_power / (depth_m * depth_m + 0.22)) / 72.0)
+            let raw_icon_illum = ((world.ambient_luma + fl_power / (depth_m * depth_m + 0.22)) / 72.0)
                 .clamp(0.09, 1.35);
+            let icon_illum = paired_tag.map_or(raw_icon_illum, |t| {
+                (raw_icon_illum * t.plaque_illum_scale).clamp(0.09, 1.35)
+            });
             let blk = (20.0 * icon_illum).clamp(5.0, 48.0) as u8;
             let wht = (228.0 * icon_illum).clamp(16.0, 246.0) as u8;
 
@@ -399,6 +502,162 @@ pub fn render_camera_with_tray(
         }
     }
 
+    // 2c. Opt-in 3D ray-plane projection of the printed 48x48 mm `tag36h11` marker on a wide
+    //     white paper backing mounted above the matte-black charger plaque on the same upright
+    //     plane (`x = world.dock.backplate_x`), with 2x2 subpixel anti-aliasing (`--paired-alcove`).
+    if let Some(tag_cfg) = paired_tag {
+        if x_mm > world.dock.backplate_x + 12.0
+            && dist_c > 80.0
+            && dist_c < 1400.0
+            && rel_bear.abs() < (POSE_HFOV_RAD * 0.56)
+            && view_ang < 1.18
+        {
+            let cos_y = yaw_rad.cos();
+            let sin_y = yaw_rad.sin();
+            let cos_p = head_pitch_rad.cos();
+            let sin_p = head_pitch_rad.sin();
+            let cam_z_mm = 38.0f32;
+            let icon_center_z_mm = 36.0f32;
+            let plaque_hw = 41.0f32;
+            let plaque_hh = 38.0f32;
+
+            let tag_cy = tag_cfg.offset_y_mm;
+            let tag_cz = PAIRED_TAG_CENTER_Z_MM + tag_cfg.offset_z_mm;
+            let tag_half = PAIRED_TAG_BLACK_MM * 0.5; // 24.0 mm
+            let sheet_hw = 48.0f32; // Wide white paper backing (96 mm wide)
+            let sheet_z_bot = tag_cz - tag_half - PAIRED_TAG_MARGIN_MM; // 74.0 mm nominal (flush above plaque)
+            let sheet_z_top = tag_cz + tag_half + 10.0; // 138.0 mm nominal
+
+            let mut u_min = w as f32;
+            let mut u_max = 0.0f32;
+            let mut v_min = h as f32;
+            let mut v_max = 0.0f32;
+            let mut any_in_front = false;
+            for &(wy, wz) in &[
+                (tag_cy - sheet_hw, sheet_z_bot),
+                (tag_cy + sheet_hw, sheet_z_bot),
+                (tag_cy + sheet_hw, sheet_z_top),
+                (tag_cy - sheet_hw, sheet_z_top),
+            ] {
+                let rx_w = world.dock.backplate_x - x_mm;
+                let ry_w = wy - y_mm;
+                let rz_w = wz - cam_z_mm;
+                let zr = rx_w * cos_y + ry_w * sin_y;
+                let xr = rx_w * sin_y - ry_w * cos_y;
+                let yr = -rz_w;
+                let xc = xr;
+                let yc = yr * cos_p + zr * sin_p;
+                let zc = -yr * sin_p + zr * cos_p;
+                if zc > 25.0 {
+                    any_in_front = true;
+                    let u = cx + fx * (xc / zc);
+                    let v = cy + fy * (yc / zc);
+                    u_min = u_min.min(u);
+                    u_max = u_max.max(u);
+                    v_min = v_min.min(v);
+                    v_max = v_max.max(v);
+                }
+            }
+
+            if any_in_front {
+                let px0 = (u_min.floor() as isize - 1).clamp(0, w as isize - 1) as usize;
+                let px1 = (u_max.ceil() as isize + 1).clamp(0, w as isize - 1) as usize;
+                let py0 = (v_min.floor() as isize - 1).clamp(0, h as isize - 1) as usize;
+                let py1 = (v_max.ceil() as isize + 1).clamp(0, h as isize - 1) as usize;
+
+                let depth_m = (dist_c * rel_bear.cos()).max(60.0) / 1000.0;
+                let raw_illum = ((world.ambient_luma + fl_power / (depth_m * depth_m + 0.22)) / 72.0)
+                    .clamp(0.09, 1.35);
+                let tag_illum = (raw_illum * tag_cfg.plaque_illum_scale).clamp(0.09, 1.35);
+                let base_blk = (20.0 * tag_illum).clamp(5.0, 48.0);
+                let base_wht = (236.0 * tag_illum).clamp(16.0, 248.0);
+                let mid = 0.5 * (base_blk + base_wht);
+                let half_span =
+                    0.5 * (base_wht - base_blk) * tag_cfg.contrast_scale.clamp(0.05, 1.2);
+                let tag_blk = (mid - half_span).clamp(4.0, 248.0);
+                let tag_wht = (mid + half_span).clamp(tag_blk, 250.0);
+                let mod_mm = PAIRED_TAG_BLACK_MM / 8.0; // 6.0 mm per module
+
+                const SUB: [f32; 2] = [0.25, 0.75];
+                for py in py0..=py1 {
+                    for px in px0..=px1 {
+                        let mut hit_count = 0u32;
+                        let mut fg_sum = 0.0f32;
+                        for &sv in &SUB {
+                            let yc_ray = (py as f32 + sv - cy) / fy;
+                            for &su in &SUB {
+                                let xc_ray = (px as f32 + su - cx) / fx;
+                                let xr = xc_ray;
+                                let yr = yc_ray * cos_p - sin_p;
+                                let zr = yc_ray * sin_p + cos_p;
+                                let rdx = zr * cos_y + xr * sin_y;
+                                let rdy = zr * sin_y - xr * cos_y;
+                                let rdz = -yr;
+                                if rdx >= -1e-4 {
+                                    continue;
+                                }
+                                let t = (world.dock.backplate_x - x_mm) / rdx;
+                                if t <= 20.0 {
+                                    continue;
+                                }
+                                let ray_xy_dist = t * rdx.hypot(rdy);
+                                if col_dists[px] + 35.0 < ray_xy_dist {
+                                    continue;
+                                }
+                                let hy = y_mm + t * rdy;
+                                let hz = cam_z_mm + t * rdz;
+                                // Keep the matte-black charger plaque in front of the paper backing.
+                                if hy.abs() <= plaque_hw && (hz - icon_center_z_mm).abs() <= plaque_hh {
+                                    continue;
+                                }
+                                if (hy - tag_cy).abs() <= sheet_hw
+                                    && hz >= sheet_z_bot
+                                    && hz <= sheet_z_top
+                                {
+                                    // Image +X (right) corresponds to decreasing world Y when facing -X.
+                                    let u_mm = (tag_cy - hy) + tag_half;
+                                    let v_mm = (tag_cz + tag_half) - hz;
+                                    let val = if (0.0..PAIRED_TAG_BLACK_MM).contains(&u_mm)
+                                        && (0.0..PAIRED_TAG_BLACK_MM).contains(&v_mm)
+                                    {
+                                        let col = ((u_mm / mod_mm).floor() as usize).min(7);
+                                        let row = ((v_mm / mod_mm).floor() as usize).min(7);
+                                        if row == 0 || row == 7 || col == 0 || col == 7 {
+                                            tag_blk
+                                        } else {
+                                            let bit_idx = 35 - ((row - 1) * 6 + (col - 1));
+                                            if ((tag_cfg.payload_word >> bit_idx) & 1) != 0 {
+                                                tag_wht
+                                            } else {
+                                                tag_blk
+                                            }
+                                        }
+                                    } else {
+                                        tag_wht
+                                    };
+                                    hit_count += 1;
+                                    fg_sum += val;
+                                }
+                            }
+                        }
+                        if hit_count > 0 {
+                            let cov = hit_count as f32 * 0.25;
+                            let fg = fg_sum / hit_count as f32;
+                            let idx = (py * w + px) * 3;
+                            for c in 0..3 {
+                                let bg = rgb[idx + c] as f32;
+                                rgb[idx + c] = (bg * (1.0 - cov) + fg * cov).clamp(0.0, 255.0) as u8;
+                            }
+                            let bg_g = gray[py * w + px] as f32;
+                            gray[py * w + px] =
+                                (bg_g * (1.0 - cov) + fg * cov).clamp(0.0, 255.0) as u8;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // 3. Raised lift occlusion (if lift_height > 0.35, Vector's black lift arm blocks bottom-middle view!)
     if lift_height > 0.35 {
         let bar_y = ((h as f32) * (0.85 - (lift_height - 0.35) * 0.5)).clamp(80.0, 210.0) as usize;
@@ -447,9 +706,14 @@ pub fn render_camera_with_tray(
         gray = g_blur;
     }
 
-    // 5. Realistic dark-room high-ISO grain when scene is dim
-    if raw_luma < 18.0 {
-        let noise_amp = (18.0 - raw_luma) * 1.4;
+    // 5. Realistic dark-room high-ISO grain when scene is dim (or opt-in paired noise floor)
+    let base_noise = if raw_luma < 18.0 {
+        (18.0 - raw_luma) * 1.4
+    } else {
+        0.0
+    };
+    let noise_amp = paired_tag.map_or(base_noise, |t| base_noise.max(t.extra_noise_amp));
+    if noise_amp > 0.0 {
         for p in 0..(w * h) {
             let n = (rng.signed() * noise_amp) as i32;
             let g = (gray[p] as i32 + n).clamp(0, 255) as u8;
@@ -699,5 +963,186 @@ mod tests {
         let vres_away = vision::analyze_rgb_gray(&rgb_away, &gray_away, SIM_W, SIM_H, 0.0, &[]);
         assert!(!vres_away.charger_detected);
         assert!(vres_away.tray.is_none());
+    }
+
+    #[test]
+    fn paired_tag_id0_renders_and_pairs_with_factory_house_across_lighting() {
+        let tray_on = Some(TrayStripeRender {
+            enabled: true,
+            contrast_scale: 1.0,
+        });
+        let lens_offset = 34.0f32;
+        let regimes = [
+            ("bright", World::alcove_4leg_table(55.0), Some(95.0), PairedTagRender::id0_bright(), tray_on),
+            ("dim_mount", World::alcove_4leg_table(8.0), Some(11.0), PairedTagRender::id0_dim_mount(), tray_on),
+            (
+                "low_contrast_noise",
+                World::alcove_4leg_table(6.0),
+                Some(9.0),
+                PairedTagRender::id0_low_contrast_noise(),
+                Some(TrayStripeRender {
+                    enabled: true,
+                    contrast_scale: 0.04,
+                }),
+            ),
+        ];
+
+        for (ri, (name, world, luma_cap, tag, tray)) in regimes.iter().enumerate() {
+            for (ci, &(cx_mm, cy_mm, yaw_deg)) in [
+                (208.0f32, 0.0f32, 180.0f32),
+                (212.0, -22.0, 175.0),
+                (212.0, 22.0, -175.0),
+            ]
+            .iter()
+            .enumerate()
+            {
+                let yaw = yaw_deg.to_radians();
+                let lx = cx_mm + lens_offset * yaw.cos();
+                let ly = cy_mm + lens_offset * yaw.sin();
+                let mut rng = SimpleRng::new(7300 + (ri * 10 + ci) as u64);
+                let (rgb, gray, _) = render_camera_with_options(
+                    world,
+                    lx,
+                    ly,
+                    yaw,
+                    0.0,
+                    0.0,
+                    0.0,
+                    FlashlightMode::FullWhite,
+                    *luma_cap,
+                    *tray,
+                    Some(*tag),
+                    &mut rng,
+                );
+                let vres = vision::analyze_rgb_gray(&rgb, &gray, SIM_W, SIM_H, 0.0, &[]);
+                assert!(vres.charger_detected, "{name}[{ci}] charger not detected");
+                assert_eq!(vres.charger_source, "apriltag", "{name}[{ci}] expected apriltag source");
+                let t0 = vres
+                    .tags
+                    .iter()
+                    .find(|t| t.id == 0)
+                    .unwrap_or_else(|| panic!("{name}[{ci}] missing decoded tag ID 0"));
+                assert!(t0.paired, "{name}[{ci}] valid ID 0 above plaque must pair with factory house");
+                let pose = vres
+                    .charger_pose_3d
+                    .unwrap_or_else(|| panic!("{name}[{ci}] missing 3D pose"));
+                assert!(
+                    (pose.lateral_mm - ly).abs() < 12.0,
+                    "{name}[{ci}] lat={:+.1}mm vs truth {:+.1}mm",
+                    pose.lateral_mm,
+                    ly
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn paired_tag_rejects_displaced_fake_id_and_obsolete_word() {
+        let world = World::alcove_4leg_table(8.0);
+        let tray_on = Some(TrayStripeRender {
+            enabled: true,
+            contrast_scale: 1.0,
+        });
+        let lens_offset = 34.0f32;
+        let yaw = std::f32::consts::PI;
+
+        // 1. Laterally displaced ID 0 (+34 mm): decodes ID 0, MUST NOT pair with factory house.
+        let mut rng1 = SimpleRng::new(7401);
+        let displaced_lat = PairedTagRender {
+            offset_y_mm: 34.0,
+            ..PairedTagRender::id0_dim_mount()
+        };
+        let (rgb1, gray1, _) = render_camera_with_options(
+            &world,
+            208.0 - lens_offset,
+            0.0,
+            yaw,
+            0.0,
+            0.0,
+            0.0,
+            FlashlightMode::FullWhite,
+            Some(11.0),
+            tray_on,
+            Some(displaced_lat),
+            &mut rng1,
+        );
+        let v1 = vision::analyze_rgb_gray(&rgb1, &gray1, SIM_W, SIM_H, 0.0, &[]);
+        let t1 = v1.tags.iter().find(|t| t.id == 0).expect("displaced lateral ID 0 still decodes");
+        assert!(!t1.paired, "laterally displaced ID 0 must not pair with factory house");
+        assert!(v1.tray.is_none(), "unpaired tag must not pass through house tray estimate");
+
+        // 2. Vertically displaced ID 0 (+32 mm too high): decodes ID 0, MUST NOT pair.
+        let mut rng2 = SimpleRng::new(7402);
+        let displaced_high = PairedTagRender {
+            offset_z_mm: 32.0,
+            ..PairedTagRender::id0_dim_mount()
+        };
+        let (rgb2, gray2, _) = render_camera_with_options(
+            &world,
+            232.0 - lens_offset,
+            0.0,
+            yaw,
+            0.0,
+            0.0,
+            0.0,
+            FlashlightMode::FullWhite,
+            Some(11.0),
+            tray_on,
+            Some(displaced_high),
+            &mut rng2,
+        );
+        let v2 = vision::analyze_rgb_gray(&rgb2, &gray2, SIM_W, SIM_H, 0.0, &[]);
+        let t2 = v2.tags.iter().find(|t| t.id == 0).expect("displaced high ID 0 still decodes");
+        assert!(!t2.paired, "vertically displaced ID 0 must not pair with factory house");
+        assert!(v2.tray.is_none(), "unpaired high tag must not expose tray estimate");
+
+        // 3. Wrong standard tag36h11 ID 1 in exact nominal position: must NOT produce ID 0 or apriltag lock.
+        let mut rng3 = SimpleRng::new(7403);
+        let fake_id1 = PairedTagRender {
+            payload_word: vector_brain::vision::TAG36H11_CODES[1],
+            ..PairedTagRender::id0_dim_mount()
+        };
+        let (rgb3, gray3, _) = render_camera_with_options(
+            &world,
+            208.0 - lens_offset,
+            0.0,
+            yaw,
+            0.0,
+            0.0,
+            0.0,
+            FlashlightMode::FullWhite,
+            Some(11.0),
+            tray_on,
+            Some(fake_id1),
+            &mut rng3,
+        );
+        let v3 = vision::analyze_rgb_gray(&rgb3, &gray3, SIM_W, SIM_H, 0.0, &[]);
+        assert_ne!(v3.charger_source, "apriltag", "ID 1 must never trigger apriltag charger lock");
+        assert!(v3.tags.iter().all(|t| t.id != 0), "ID 1 must not decode as ID 0");
+        assert!(v3.tags.iter().any(|t| t.id == 1), "ID 1 should decode as tag ID 1");
+
+        // 4. Obsolete non-row-major family word in exact nominal position: must decode zero tags.
+        let mut rng4 = SimpleRng::new(7404);
+        let obsolete = PairedTagRender {
+            payload_word: OBSOLETE_TAG_WORD,
+            ..PairedTagRender::id0_dim_mount()
+        };
+        let (rgb4, gray4, _) = render_camera_with_options(
+            &world,
+            208.0 - lens_offset,
+            0.0,
+            yaw,
+            0.0,
+            0.0,
+            0.0,
+            FlashlightMode::FullWhite,
+            Some(11.0),
+            tray_on,
+            Some(obsolete),
+            &mut rng4,
+        );
+        let v4 = vision::analyze_rgb_gray(&rgb4, &gray4, SIM_W, SIM_H, 0.0, &[]);
+        assert_ne!(v4.charger_source, "apriltag", "obsolete word must not trigger apriltag lock");
+        assert!(v4.tags.is_empty(), "obsolete word must decode zero tag36h11 IDs");
     }
 }

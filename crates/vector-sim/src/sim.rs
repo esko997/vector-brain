@@ -1,6 +1,9 @@
 //! Headless differential-drive physics + sensor simulation driving the real `vector-brain` code.
 
-use crate::render::{render_camera, render_camera_with_tray, SimpleRng, TrayStripeRender, SIM_H, SIM_W};
+use crate::render::{
+    render_camera, render_camera_with_options, PairedTagRender, SimpleRng, TrayStripeRender,
+    SIM_H, SIM_W,
+};
 use crate::world::{DockContact, RailSide, World, PROVISIONAL_NOMINAL_CLEARANCE_MM};
 use std::collections::VecDeque;
 use vector_brain::dock_evidence::{tray_pose, DWELL_MS};
@@ -105,6 +108,9 @@ pub struct HardwareProfile {
     /// Opt-in detailed ramp-transition IR, pitch, ToF, bump, and yaw-deflection model (`--ramp-alcove`).
     /// `None` for all legacy, `--direct-alcove`, `--hardware-alcove`, and `--stripe-alcove` suites.
     pub ramp_model: Option<RampProfile>,
+    /// Opt-in printed 48 mm `tag36h11` marker above the charger backplate (`--paired-alcove` /
+    /// `--suite paired` only). `None` for all prior suites.
+    pub paired_tag: Option<PairedTagRender>,
 }
 
 /// Opt-in ramp-transition sensor & dynamics profile for `--ramp-alcove` stress tests.
@@ -295,8 +301,23 @@ impl Default for HardwareProfile {
             head_speed_rad_s: 1.4,
             imu_follows_head_pitch: false,
             ramp_model: None,
+            paired_tag: None,
         }
     }
+}
+
+/// Per-seed paired-tag diagnostics emitted only when `HardwareProfile.paired_tag` is `Some(...)`
+/// (`--paired-alcove` / `--suite paired`).
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct PairedDiagnostics {
+    pub tag_id0_hits: u32,
+    pub paired_hits: u32,
+    pub unpaired_id0_hits: u32,
+    pub wrong_tag_id_hits: u32,
+    pub apriltag_lock_ticks: u32,
+    pub paired_turn_used: bool,
+    pub stripe_turn_used: bool,
+    pub max_tag_bit_errors: u32,
 }
 
 /// Per-seed diagnostics emitted only when `RampProfile.lip_model` is `Some(...)` (`--lip-alcove`).
@@ -363,6 +384,8 @@ pub struct HardwareDiagnostics {
     pub within_provisional_10mm: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lip_diag: Option<LipDiagnostics>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paired_diag: Option<PairedDiagnostics>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -1258,6 +1281,7 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
         wheel_ratio_r_over_l: cfg.right_wheel_scale / cfg.left_wheel_scale.max(1e-4),
         wheelbase_mm: h.wheelbase_mm,
         provisional_clearance_mm: h.rail_clearance_mm,
+        paired_diag: h.paired_tag.map(|_| PairedDiagnostics::default()),
         ..Default::default()
     });
 
@@ -1642,10 +1666,11 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
                 enabled: true,
                 contrast_scale: h.tray_contrast_scale,
             });
+            let paired_render = hw.and_then(|h| h.paired_tag);
             let cam_x = true_x + lens_offset * true_yaw.cos();
             let cam_y = true_y + lens_offset * true_yaw.sin();
-            let (rgb, gray, luma) = if tray_render.is_some() {
-                render_camera_with_tray(
+            let (rgb, gray, luma) = if tray_render.is_some() || paired_render.is_some() {
+                render_camera_with_options(
                     world,
                     cam_x,
                     cam_y,
@@ -1656,6 +1681,7 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
                     flashlight,
                     luma_cap,
                     tray_render,
+                    paired_render,
                     &mut rng,
                 )
             } else {
@@ -1747,6 +1773,31 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
             } else {
                 "none".to_string()
             };
+            vis.detected_tags = if dark_noisy {
+                Vec::new()
+            } else {
+                vres.tags.iter().map(|t| t.to_ui()).collect()
+            };
+            if let Some(pd) = hw_diag.as_mut().and_then(|d| d.paired_diag.as_mut()) {
+                if !dark_noisy {
+                    for t in &vres.tags {
+                        if t.id == 0 {
+                            pd.tag_id0_hits += 1;
+                            pd.max_tag_bit_errors = pd.max_tag_bit_errors.max(t.bit_errors);
+                            if t.paired {
+                                pd.paired_hits += 1;
+                            } else {
+                                pd.unpaired_id0_hits += 1;
+                            }
+                        } else {
+                            pd.wrong_tag_id_hits += 1;
+                        }
+                    }
+                    if confirmed && vres.charger_source == "apriltag" {
+                        pd.apriltag_lock_ticks += 1;
+                    }
+                }
+            }
             latest_fp = Some(vres.fingerprint);
         } else if vis.frame_seq != 0 {
             if let Some(d) = hw_diag.as_mut() {
@@ -2276,6 +2327,15 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
                 if before != DockStage::Spinning180 && docking.stage == DockStage::Spinning180 {
                     spins += 1;
                     spin_scrub_applied_mm = 0.0;
+                    if let Some(pd) = hw_diag.as_mut().and_then(|d| d.paired_diag.as_mut()) {
+                        if vis.charger_source == "apriltag" {
+                            if tray_pose(&vis).is_some() {
+                                pd.stripe_turn_used = true;
+                            } else if vis.detected_tags.iter().any(|t| t.id == 0 && t.paired) {
+                                pd.paired_turn_used = true;
+                            }
+                        }
+                    }
                 }
                 if before != DockStage::BackingOntoDock && docking.stage == DockStage::BackingOntoDock {
                     rev_start_true_yaw = Some(true_yaw);

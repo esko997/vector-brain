@@ -7,6 +7,7 @@ mod sim;
 mod train_cnn;
 mod world;
 
+use render::{PairedTagRender, OBSOLETE_TAG_WORD};
 use sim::{
     run_homing_dock_trial, HardwareProfile, LipExercise, LipProfile, RampProfile, SeatProfile,
     SimConfig, TrialResult,
@@ -1251,6 +1252,258 @@ fn lip_alcove_suite() -> Vec<(World, SimConfig)> {
         .collect()
 }
 
+/// Opt-in paired printed-tag (`tag36h11` ID 0 above factory house) alcove suite
+/// (`--paired-alcove` or `--suite paired`):
+/// 11 deterministic seeds (`1600..=1610`) rendering a faithful 48 mm outside-black-square
+/// standard `tag36h11` marker on a wide white sheet with a 6 mm bottom quiet zone directly
+/// above the 76 mm matte-black charger plaque on the same upright plane (`z_tag = 104 mm`,
+/// `z_house = 36 mm`).
+///
+/// Covers:
+/// - Lighting variants: bright (`1600`), dim mount-like contrast & grain (`1601`), and
+///   low-contrast high-ISO noise with washed-out tray (`1602`, exercises `Maneuver::PairedTurn`).
+/// - Approach & adverse rail/shock variants: off-axis centerline align (`1603`),
+///   double-shock transient roll settle (`1604`), adverse one-sided rail tilt negative (`1605`),
+///   and adverse rail pullout lip-probe recovery (`1606`).
+/// - Displaced & fake ID controls: laterally displaced ID 0 (`1607`, +34 mm), vertically
+///   displaced ID 0 (`1608`, +32 mm), wrong standard ID 1 (`1609`), and obsolete non-row-major
+///   family word (`1610`).
+///
+/// Opt-in only; leaves legacy 54, `--direct-alcove`, `--hardware-alcove`, `--stripe-alcove`,
+/// `--ramp-alcove`, `--seat-alcove`, and `--lip-alcove` suites unchanged.
+fn paired_alcove_suite() -> Vec<(World, SimConfig)> {
+    struct PairedSeed {
+        seed: u64,
+        label: &'static str,
+        ambient_luma: f32,
+        luma_cap: f32,
+        x_mm: f32,
+        y_mm: f32,
+        yaw_deg: f32,
+        tray_contrast_scale: f32,
+        tag: PairedTagRender,
+        ramp: RampProfile,
+        max_sim_secs: f32,
+    }
+
+    let specs = [
+        PairedSeed {
+            seed: 1600,
+            label: "paired_straight_bright",
+            ambient_luma: 55.0,
+            luma_cap: 95.0,
+            x_mm: 208.0,
+            y_mm: 0.0,
+            yaw_deg: 180.0,
+            tray_contrast_scale: 1.0,
+            tag: PairedTagRender::id0_bright(),
+            ramp: RampProfile::default(),
+            max_sim_secs: 60.0,
+        },
+        PairedSeed {
+            seed: 1601,
+            label: "paired_straight_dim_mount",
+            ambient_luma: 8.0,
+            luma_cap: 11.0,
+            x_mm: 208.0,
+            y_mm: 0.0,
+            yaw_deg: 180.0,
+            tray_contrast_scale: 1.0,
+            tag: PairedTagRender::id0_dim_mount(),
+            ramp: RampProfile::default(),
+            max_sim_secs: 60.0,
+        },
+        PairedSeed {
+            seed: 1602,
+            label: "paired_low_contrast_noise",
+            ambient_luma: 6.0,
+            luma_cap: 9.0,
+            x_mm: 210.0,
+            y_mm: -14.0,
+            yaw_deg: 177.0,
+            // Washed-out tray forces `Maneuver::PairedTurn` (paired house reference without stripe).
+            tray_contrast_scale: 0.04,
+            tag: PairedTagRender::id0_low_contrast_noise(),
+            ramp: RampProfile::default(),
+            max_sim_secs: 70.0,
+        },
+        PairedSeed {
+            seed: 1603,
+            label: "paired_offset_centerline",
+            ambient_luma: 8.0,
+            luma_cap: 11.0,
+            x_mm: 225.0,
+            y_mm: 38.0,
+            yaw_deg: -170.0,
+            tray_contrast_scale: 1.0,
+            tag: PairedTagRender::id0_dim_mount(),
+            ramp: RampProfile::default(),
+            max_sim_secs: 80.0,
+        },
+        PairedSeed {
+            seed: 1604,
+            label: "paired_double_shock_seat",
+            ambient_luma: 8.0,
+            luma_cap: 11.0,
+            x_mm: 208.0,
+            y_mm: 0.0,
+            yaw_deg: 180.0,
+            tray_contrast_scale: 1.0,
+            tag: PairedTagRender::id0_dim_mount(),
+            ramp: RampProfile {
+                lip_model: Some(LipProfile::for_exercise(LipExercise::DoubleShockSeat)),
+                ..RampProfile::default()
+            },
+            max_sim_secs: 75.0,
+        },
+        PairedSeed {
+            seed: 1605,
+            label: "paired_adverse_rail_tilt",
+            ambient_luma: 8.0,
+            luma_cap: 11.0,
+            x_mm: 205.0,
+            y_mm: 2.0,
+            yaw_deg: 180.0,
+            tray_contrast_scale: 1.0,
+            tag: PairedTagRender::id0_dim_mount(),
+            ramp: RampProfile {
+                // Pivot scrub carries reverse onto the raised +Y rail mouth with sustained roll
+                // and asymmetric rear IR, exercising adverse rail rejection without false docking.
+                spin_scrub_y_mm: 24.0,
+                rail_deflect_rad_s: 0.22,
+                ..RampProfile::default()
+            },
+            max_sim_secs: 95.0,
+        },
+        PairedSeed {
+            seed: 1606,
+            label: "paired_rail_lip_probe_recover",
+            ambient_luma: 8.0,
+            luma_cap: 11.0,
+            x_mm: 208.0,
+            y_mm: 0.0,
+            yaw_deg: 180.0,
+            tray_contrast_scale: 1.0,
+            tag: PairedTagRender::id0_dim_mount(),
+            ramp: RampProfile {
+                lip_model: Some(LipProfile::for_exercise(LipExercise::FloorProbeClear)),
+                ..RampProfile::default()
+            },
+            max_sim_secs: 85.0,
+        },
+        PairedSeed {
+            seed: 1607,
+            label: "paired_ctrl_displaced_lateral",
+            ambient_luma: 8.0,
+            luma_cap: 11.0,
+            x_mm: 208.0,
+            y_mm: 0.0,
+            yaw_deg: 180.0,
+            tray_contrast_scale: 1.0,
+            tag: PairedTagRender {
+                offset_y_mm: 34.0,
+                ..PairedTagRender::id0_dim_mount()
+            },
+            ramp: RampProfile::default(),
+            max_sim_secs: 85.0,
+        },
+        PairedSeed {
+            seed: 1608,
+            label: "paired_ctrl_displaced_high",
+            ambient_luma: 8.0,
+            luma_cap: 11.0,
+            x_mm: 232.0,
+            y_mm: 0.0,
+            yaw_deg: 180.0,
+            tray_contrast_scale: 1.0,
+            tag: PairedTagRender {
+                offset_z_mm: 32.0,
+                ..PairedTagRender::id0_dim_mount()
+            },
+            ramp: RampProfile::default(),
+            max_sim_secs: 70.0,
+        },
+        PairedSeed {
+            seed: 1609,
+            label: "paired_ctrl_fake_id1",
+            ambient_luma: 8.0,
+            luma_cap: 11.0,
+            x_mm: 208.0,
+            y_mm: 0.0,
+            yaw_deg: 180.0,
+            tray_contrast_scale: 1.0,
+            tag: PairedTagRender {
+                payload_word: vector_brain::vision::TAG36H11_CODES[1],
+                ..PairedTagRender::id0_dim_mount()
+            },
+            ramp: RampProfile::default(),
+            max_sim_secs: 60.0,
+        },
+        PairedSeed {
+            seed: 1610,
+            label: "paired_ctrl_obsolete_word",
+            ambient_luma: 8.0,
+            luma_cap: 11.0,
+            x_mm: 208.0,
+            y_mm: 0.0,
+            yaw_deg: 180.0,
+            tray_contrast_scale: 1.0,
+            tag: PairedTagRender {
+                payload_word: OBSOLETE_TAG_WORD,
+                ..PairedTagRender::id0_dim_mount()
+            },
+            ramp: RampProfile::default(),
+            max_sim_secs: 60.0,
+        },
+    ];
+
+    specs
+        .into_iter()
+        .map(|s| {
+            let hw = HardwareProfile {
+                label: s.label,
+                luma_cap: s.luma_cap,
+                frame_intervals_ticks: [3, 3, 3, 4, 3, 5, 3, 4],
+                floor_cliffs: [700, 835, 650, 695],
+                floor_shock_period_ticks: 0,
+                render_tray_stripe: true,
+                tray_contrast_scale: s.tray_contrast_scale,
+                head_speed_rad_s: 8.2,
+                imu_follows_head_pitch: true,
+                ramp_model: Some(s.ramp),
+                paired_tag: Some(s.tag),
+                ..HardwareProfile::default()
+            };
+            let cfg = SimConfig {
+                scenario: "paired_alcove".to_string(),
+                seed: s.seed,
+                start_x_mm: s.x_mm,
+                start_y_mm: s.y_mm,
+                start_yaw_rad: s.yaw_deg.to_radians(),
+                odom_err_x_mm: 0.0,
+                odom_err_y_mm: 0.0,
+                odom_err_yaw_rad: 0.0,
+                left_wheel_scale: 0.96,
+                right_wheel_scale: 1.04,
+                gyro_bias_dps: if s.seed % 2 == 0 { 0.25 } else { -0.25 },
+                start_head_pitch_rad: -0.082,
+                start_lift: 0.10,
+                breadcrumbs: Vec::new(),
+                max_sim_secs: s.max_sim_secs,
+                camera_delay_ticks: 2,
+                battery_volts: 3.84,
+                one_wheel_stiction: 0.36,
+                tof_lift_crosstalk: true,
+                tread_slip_on_collision: true,
+                direct_dock: true,
+                trace: false,
+                hardware: Some(hw),
+            };
+            (World::alcove_4leg_table(s.ambient_luma), cfg)
+        })
+        .collect()
+}
+
 fn format_hardware_diag(r: &TrialResult) -> Option<String> {
     let d = r.hw_diag.as_ref()?;
     let tray_str = if d.tray_recognized {
@@ -1267,9 +1520,26 @@ fn format_hardware_diag(r: &TrialResult) -> Option<String> {
     } else {
         "no(0)".to_string()
     };
-    let ramp_extra =
-        if r.scenario == "ramp_alcove" || r.scenario == "seat_alcove" || r.scenario == "lip_alcove"
-        {
+    let paired_extra = if let Some(pd) = d.paired_diag.as_ref() {
+        format!(
+            " tag0={}(paired={}/unp={}) wrong_id={} tag_lock={} turn={}/{} bit_err={}",
+            pd.tag_id0_hits,
+            pd.paired_hits,
+            pd.unpaired_id0_hits,
+            pd.wrong_tag_id_hits,
+            pd.apriltag_lock_ticks,
+            if pd.paired_turn_used { "paired" } else { "-" },
+            if pd.stripe_turn_used { "stripe" } else { "-" },
+            pd.max_tag_bit_errors,
+        )
+    } else {
+        String::new()
+    };
+    let ramp_extra = if r.scenario == "ramp_alcove"
+        || r.scenario == "seat_alcove"
+        || r.scenario == "lip_alcove"
+        || r.scenario == "paired_alcove"
+    {
             let min_az = d
                 .min_ramp_pitch_g
                 .map_or_else(|| "-".to_string(), |v| format!("{:+.2}g", v));
@@ -1356,7 +1626,7 @@ fn format_hardware_diag(r: &TrialResult) -> Option<String> {
         r.retries,
         r.approach_losses,
         d.failed_reason.as_deref().unwrap_or("-"),
-        ramp_extra,
+        format!("{}{}", paired_extra, ramp_extra),
     ))
 }
 
@@ -1450,7 +1720,16 @@ fn main() {
         .find(|w| w[0] == "--svg")
         .map(|w| w[1].clone());
 
-    let suite = if args.iter().any(|s| s == "--lip-alcove") {
+    let paired_opt_in = args
+        .iter()
+        .any(|s| s == "--paired-alcove" || s == "--suite=paired" || s == "--suite=paired-alcove")
+        || args
+            .windows(2)
+            .any(|w| w[0] == "--suite" && (w[1] == "paired" || w[1] == "paired-alcove"));
+
+    let suite = if paired_opt_in {
+        paired_alcove_suite()
+    } else if args.iter().any(|s| s == "--lip-alcove") {
         lip_alcove_suite()
     } else if args.iter().any(|s| s == "--seat-alcove") {
         seat_alcove_suite()
@@ -1555,6 +1834,7 @@ fn main() {
         "ramp_alcove",
         "seat_alcove",
         "lip_alcove",
+        "paired_alcove",
     ] {
         let sub: Vec<&TrialResult> = results.iter().filter(|r| r.scenario == name).collect();
         if sub.is_empty() { continue; }
@@ -1570,11 +1850,13 @@ fn main() {
             || name == "ramp_alcove"
             || name == "seat_alcove"
             || name == "lip_alcove"
+            || name == "paired_alcove"
         {
             if name == "stripe_alcove"
                 || name == "ramp_alcove"
                 || name == "seat_alcove"
                 || name == "lip_alcove"
+                || name == "paired_alcove"
             {
                 let tray_ok = sub
                     .iter()
@@ -1583,6 +1865,22 @@ fn main() {
                 println!(
                     "    tray recognized: {}/{} trials (tracked separately from controller docking)",
                     tray_ok,
+                    sub.len()
+                );
+            }
+            if name == "paired_alcove" {
+                let paired_ok = sub
+                    .iter()
+                    .filter(|r| {
+                        r.hw_diag
+                            .as_ref()
+                            .and_then(|d| d.paired_diag.as_ref())
+                            .is_some_and(|p| p.paired_hits > 0)
+                    })
+                    .count();
+                println!(
+                    "    paired ID 0 recognized: {}/{} trials (positive mounts vs displaced/fake controls)",
+                    paired_ok,
                     sub.len()
                 );
             }
@@ -2054,6 +2352,197 @@ mod tests {
                     assert_eq!(ld.probe_bursts, 0, "1504 flat-floor obstacle must not probe");
                 }
                 other => panic!("unexpected lip_alcove seed {}", other),
+            }
+        }
+    }
+
+    #[test]
+    fn paired_alcove_cases_are_separate_deterministic_and_start_clear() {
+        let suite = paired_alcove_suite();
+        assert_eq!(suite.len(), 11);
+        let mut seeds = std::collections::HashSet::new();
+        let mut saw_low_contrast = false;
+        let mut saw_displaced_lat = false;
+        let mut saw_displaced_high = false;
+        let mut saw_fake_id = false;
+        let mut saw_obsolete = false;
+
+        for (world, cfg) in &suite {
+            assert_eq!(cfg.scenario, "paired_alcove");
+            assert!(cfg.direct_dock && cfg.breadcrumbs.is_empty());
+            assert!(seeds.insert(cfg.seed), "duplicate seed {}", cfg.seed);
+            let hw = cfg.hardware.as_ref().expect("paired hardware profile set");
+            let tag = hw.paired_tag.expect("paired_tag set");
+            assert!(hw.imu_follows_head_pitch);
+            assert!(hw.ramp_model.is_some());
+            if tag.contrast_scale < 0.75 && tag.extra_noise_amp >= 10.0 {
+                saw_low_contrast = true;
+            }
+            if tag.offset_y_mm.abs() > 25.0 {
+                saw_displaced_lat = true;
+            }
+            if tag.offset_z_mm > 25.0 {
+                saw_displaced_high = true;
+            }
+            if tag.payload_word == vector_brain::vision::TAG36H11_CODES[1] {
+                saw_fake_id = true;
+            }
+            if tag.payload_word == OBSOLETE_TAG_WORD {
+                saw_obsolete = true;
+            }
+            assert!(!world.collides_hardware(
+                cfg.start_x_mm,
+                cfg.start_y_mm,
+                cfg.start_yaw_rad,
+                hw.rail_clearance_mm,
+            ));
+            assert_eq!(
+                world.dock.hardware_contact_state(
+                    cfg.start_x_mm,
+                    cfg.start_y_mm,
+                    cfg.start_yaw_rad,
+                    hw.rail_clearance_mm,
+                    hw.partial_clearance_mm,
+                ),
+                world::DockContact::None
+            );
+        }
+        assert!(
+            saw_low_contrast
+                && saw_displaced_lat
+                && saw_displaced_high
+                && saw_fake_id
+                && saw_obsolete
+        );
+
+        // Ensure all prior opt-in suites keep `paired_tag` disabled.
+        for (_, cfg) in hardware_alcove_suite()
+            .into_iter()
+            .chain(stripe_alcove_suite())
+            .chain(ramp_alcove_suite())
+            .chain(seat_alcove_suite())
+            .chain(lip_alcove_suite())
+        {
+            assert!(
+                cfg.hardware.as_ref().is_some_and(|h| h.paired_tag.is_none()),
+                "prior suite seed {} must keep paired_tag disabled",
+                cfg.seed
+            );
+        }
+    }
+
+    #[test]
+    fn paired_alcove_seeds_exercise_mount_controls_and_adverse_rails() {
+        let suite = paired_alcove_suite();
+        let n_threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(suite.len().max(1));
+        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        let results_mu = std::sync::Mutex::new(vec![None; suite.len()]);
+        std::thread::scope(|s| {
+            for _ in 0..n_threads {
+                s.spawn(|| loop {
+                    let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= suite.len() {
+                        break;
+                    }
+                    let r = run_homing_dock_trial(&suite[i].0, &suite[i].1);
+                    results_mu.lock().unwrap()[i] = Some(r);
+                });
+            }
+        });
+        let results: Vec<TrialResult> = results_mu
+            .into_inner()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.unwrap())
+            .collect();
+
+        for r in &results {
+            let d = r.hw_diag.as_ref().expect("hardware diagnostics present");
+            let pd = d.paired_diag.as_ref().expect("paired diagnostics present");
+            match r.seed {
+                1600 | 1601 => {
+                    assert!(
+                        r.docked,
+                        "seed {} ({}) should dock cleanly: stage={} log={}",
+                        r.seed, d.label, r.final_stage, r.last_log
+                    );
+                    assert!(pd.tag_id0_hits > 0 && pd.paired_hits > 0 && pd.apriltag_lock_ticks > 0);
+                    assert_eq!(pd.wrong_tag_id_hits, 0);
+                    assert_eq!(r.retries, 0);
+                }
+                1602 => {
+                    assert!(
+                        r.docked,
+                        "1602 low-contrast noise should dock via PairedTurn: stage={} log={}",
+                        r.final_stage, r.last_log
+                    );
+                    assert!(pd.tag_id0_hits > 0 && pd.paired_hits > 0 && pd.apriltag_lock_ticks > 0);
+                    assert!(!d.tray_recognized, "1602 washed-out tray should stay unrecognized");
+                    assert!(pd.paired_turn_used, "1602 should exercise Maneuver::PairedTurn");
+                }
+                1603 => {
+                    assert!(
+                        r.docked,
+                        "1603 off-axis paired centerline should dock: stage={} log={}",
+                        r.final_stage, r.last_log
+                    );
+                    assert!(pd.tag_id0_hits > 0 && pd.paired_hits > 0 && pd.apriltag_lock_ticks > 0);
+                }
+                1604 => {
+                    let ld = d.lip_diag.as_ref().expect("1604 lip_diag present");
+                    assert!(ld.reached && ld.lower_ramp_resumed && ld.second_shock_reached);
+                    assert!(pd.paired_hits > 0 && pd.apriltag_lock_ticks > 0);
+                    assert!(
+                        r.docked && ld.second_shock_resumed && r.retries == 0,
+                        "1604 double-shock paired seat should dock on attempt 1: stage={} log={}",
+                        r.final_stage, r.last_log
+                    );
+                }
+                1605 => {
+                    assert!(pd.paired_hits > 0 && pd.apriltag_lock_ticks > 0);
+                    assert!(!r.docked, "1605 adverse sustained rail tilt must not false-dock");
+                    assert!(
+                        d.one_wheel_rail_snags >= 1 && d.left_rail_snags >= 1 && r.retries >= 1,
+                        "1605 should snag +Y rail and retry: snags={} L={} retries={}",
+                        d.one_wheel_rail_snags, d.left_rail_snags, r.retries
+                    );
+                }
+                1606 => {
+                    let ld = d.lip_diag.as_ref().expect("1606 lip_diag present");
+                    assert!(pd.paired_hits > 0 && pd.apriltag_lock_ticks > 0);
+                    assert!(
+                        r.docked && ld.reached && ld.floor_tof_cleared && ld.probe_bursts >= 1 && r.retries == 1,
+                        "1606 paired rail lip-probe should recover and dock on attempt 2: docked={} stage={} bursts={} retries={} log={}",
+                        r.docked, r.final_stage, ld.probe_bursts, r.retries, r.last_log
+                    );
+                }
+                1607 => {
+                    assert!(pd.tag_id0_hits > 0, "1607 laterally displaced ID 0 should decode");
+                    assert_eq!(pd.paired_hits, 0, "1607 laterally displaced ID 0 must never pair with house");
+                    assert!(!d.tray_recognized, "1607 unpaired displaced tag must not expose tray");
+                    assert!(!r.docked, "1607 +34mm displaced tag must not dock cleanly");
+                }
+                1608 => {
+                    assert!(pd.tag_id0_hits > 0, "1608 vertically displaced ID 0 should decode");
+                    assert_eq!(pd.paired_hits, 0, "1608 vertically displaced ID 0 must never pair with house");
+                    assert!(!d.tray_recognized, "1608 unpaired high tag must not expose tray");
+                }
+                1609 => {
+                    assert_eq!(pd.tag_id0_hits, 0, "1609 fake ID 1 must never decode as ID 0");
+                    assert_eq!(pd.paired_hits, 0, "1609 fake ID 1 must never pair");
+                    assert_eq!(pd.apriltag_lock_ticks, 0, "1609 fake ID 1 must never lock via apriltag");
+                    assert!(pd.wrong_tag_id_hits > 0, "1609 should decode wrong tag ID 1");
+                }
+                1610 => {
+                    assert_eq!(pd.tag_id0_hits, 0, "1610 obsolete word must never decode as ID 0");
+                    assert_eq!(pd.paired_hits, 0, "1610 obsolete word must never pair");
+                    assert_eq!(pd.wrong_tag_id_hits, 0, "1610 obsolete word must decode zero tag36h11 IDs");
+                    assert_eq!(pd.apriltag_lock_ticks, 0, "1610 obsolete word must never lock via apriltag");
+                }
+                other => panic!("unexpected paired_alcove seed {}", other),
             }
         }
     }
