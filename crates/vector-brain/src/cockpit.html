@@ -116,10 +116,18 @@ input[type="range"] { flex: 1; accent-color: var(--accent); }
   <!-- Center Column: 2D Floorplan & Autonomy -->
   <section class="card">
     <h2>
-      <span id="mapHeading">2D World Model (click to navigate)</span>
+      <span id="mapHeading">2D World Model · Select a target</span>
       <span id="dimBadge" class="pill">0.0 × 0.0 m</span>
     </h2>
     <canvas id="mapCanvas" width="400" height="400"></canvas>
+    <div id="gotoPanel" hidden>
+      <div class="btn-row" style="align-items:center">
+        <span id="gotoTarget" style="flex:1;min-width:120px;font-size:12px"></span>
+        <button type="button" id="cancelGoto" onclick="clearGoto()">Cancel</button>
+        <button type="button" id="confirmGoto" class="primary" disabled onclick="confirmGotoTarget()">Go to point</button>
+      </div>
+    </div>
+    <div id="gotoStatus" role="status" style="font-size:12px;color:var(--muted)"></div>
     <div id="worldBadge" style="font-size:11px;color:var(--muted);display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;align-items:center">
       <span>Keyframes: <b id="wfKf">0</b></span>
       <span>Objects: <b id="wfObj">0</b></span>
@@ -229,11 +237,13 @@ function driveSend(left, right, lift=0, head=0, ttl_ms=320) {
   postJson('/api/command', { type: 'set_motors', left, right, lift, head, ttl_ms });
 }
 function driveHold(l, r) {
+  clearGoto();
   driveStop();
   driveSend(l, r, 0, 0, 350);
   holdTimer = setInterval(() => driveSend(l, r, 0, 0, 350), 180);
 }
 function auxHold(lift, head) {
+  clearGoto();
   driveStop();
   driveSend(0, 0, lift, head, 350);
   holdTimer = setInterval(() => driveSend(0, 0, lift, head, 350), 180);
@@ -243,6 +253,7 @@ function driveStop() {
   driveSend(0, 0, 0, 0, 100);
 }
 function estop() {
+  clearGoto();
   if (holdTimer) { clearInterval(holdTimer); holdTimer = null; }
   postJson('/api/command', { type: 'emergency_stop' });
   postJson('/api/mode', { mode: 'idle' });
@@ -251,22 +262,24 @@ function emote(emotion, chirp) {
   postJson('/api/command', { type: 'set_face', emotion, gaze_x: 0, gaze_y: 0 });
   if (chirp) postJson('/api/command', { type: 'play_chirp', preset: chirp });
 }
-function setMode(mode) { postJson('/api/mode', { mode }); }
+function setMode(mode) { clearGoto(); postJson('/api/mode', { mode }); }
 function calibrateCliffs(stage='dark_floor') { postJson('/api/calibrate-cliffs', { stage }); }
 function clearHazards() { postJson('/api/hazards/clear', {}).then(pollMap); }
 function clearKeepouts() { postJson('/api/keepouts/clear', {}).then(pollMap); }
 function relocateCharger() {
+  clearGoto();
   if (!confirm('Place Vector on the charger in its new spot first.\nStart a new map and travel history here? Saved routes and pins stay in the previous archive. This clears the current keyframes and No-Go walls.')) return;
   postJson('/api/map/reset', { scope: 'full' }).then(pollMap);
 }
 function toggleDrawKeepout() {
+  clearGoto();
   drawKeepoutMode = !drawKeepoutMode;
   keepoutDragStart = null;
   keepoutDragCur = null;
   document.getElementById('drawKeepoutBtn').classList.toggle('active', drawKeepoutMode);
   document.getElementById('mapHeading').textContent = drawKeepoutMode
     ? '2D World Model (DRAG to draw virtual cliff/stair wall)'
-    : '2D World Model (click to navigate)';
+    : '2D World Model · Select a target';
 }
 function applyScheduleUi(sched, ds, forceInputs=false) {
   if (sched) {
@@ -333,6 +346,7 @@ async function sayVector() {
 // WASD keyboard drive
 const keys = new Set();
 window.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') { clearGoto(); return; }
   if (document.activeElement.tagName === 'INPUT') return;
   if (['w','a','s','d',' '].includes(e.key.toLowerCase())) {
     e.preventDefault();
@@ -363,7 +377,55 @@ function canvasEventToWorld(e) {
   return [wx, wy];
 }
 
-// Click on 2D floorplan -> navigate there! (Or click-drag in Draw No-Go Wall mode to add virtual cliff barrier)
+// A tap previews a destination. Only the separate button may request motion.
+let pendingGoto = null;
+let mapReceived = -Infinity;
+let mapPoll = 0;
+let gotoRequest = 0;
+let submittingGoto = false;
+function clearGoto(message = '') {
+  gotoRequest++;
+  const redraw = pendingGoto && lastMap;
+  pendingGoto = null;
+  document.getElementById('gotoPanel').hidden = true;
+  document.getElementById('gotoStatus').textContent = message;
+  if (redraw) drawMap(lastMap);
+}
+function syncGoto() {
+  if (!pendingGoto) return;
+  const p = pendingGoto, m = lastMap;
+  if (m.epoch !== p.epoch) { clearGoto('Map changed. Select a new point.'); return; }
+  let reason = m.goto_blocked;
+  if (performance.now() - mapReceived > 2800 || reason === undefined || !Number.isInteger(p.epoch))
+    reason = 'Waiting for a current map and status.';
+  const distance = Math.hypot(p.x_mm - m.pose.x_mm, p.y_mm - m.pose.y_mm);
+  document.getElementById('gotoTarget').textContent =
+    '(' + p.x_mm + ', ' + p.y_mm + ') mm · ' + (distance/1000).toFixed(2) + ' m away';
+  document.getElementById('gotoPanel').hidden = false;
+  document.getElementById('gotoStatus').textContent = reason || 'Check the floor ahead before starting.';
+  document.getElementById('confirmGoto').disabled = !!reason || submittingGoto || drawKeepoutMode;
+}
+async function confirmGotoTarget() {
+  syncGoto();
+  if (!pendingGoto || submittingGoto || document.getElementById('confirmGoto').disabled) return;
+  const target = pendingGoto;
+  submittingGoto = true;
+  clearGoto('Checking the path…');
+  const id = gotoRequest;
+  try {
+    const result = await postJson('/api/goto', target);
+    if (id === gotoRequest) clearGoto(result.ok === true ? 'Go To started.' : (result.error || 'Go To was not accepted.'));
+  } catch (_) {
+    if (id === gotoRequest) clearGoto('No reply. Check Vector before trying again.');
+  } finally {
+    submittingGoto = false;
+    pollMap();
+  }
+}
+setInterval(syncGoto, 500);
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden && pendingGoto) clearGoto();
+});
 const mapCanvasEl = document.getElementById('mapCanvas');
 mapCanvasEl.addEventListener('pointerdown', (e) => {
   if (!lastMap || !drawKeepoutMode) return;
@@ -390,9 +452,11 @@ mapCanvasEl.addEventListener('pointerup', (e) => {
   keepoutDragCur = null;
 });
 mapCanvasEl.addEventListener('click', (e) => {
-  if (!lastMap || drawKeepoutMode) return;
+  if (!lastMap || drawKeepoutMode || submittingGoto) return;
   const [gx, gy] = canvasEventToWorld(e);
-  postJson('/api/goto', { x_mm: gx, y_mm: gy });
+  pendingGoto = {x_mm: Math.round(gx), y_mm: Math.round(gy), epoch: lastMap.epoch};
+  drawMap(lastMap);
+  syncGoto();
 });
 
 function appendLog(entry) {
@@ -558,6 +622,17 @@ function drawMap(m) {
     ctx.font = 'bold 11px sans-serif';
     ctx.fillText(rm.name, rx + 4, ry - 6);
   }
+  if (pendingGoto && m.epoch === pendingGoto.epoch) {
+    const [tx, ty] = toPx(pendingGoto.x_mm, pendingGoto.y_mm);
+    ctx.save();
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = '#fbbf24';
+    ctx.beginPath();
+    ctx.arc(tx, ty, 8, 0, Math.PI * 2);
+    ctx.moveTo(tx - 12, ty); ctx.lineTo(tx + 12, ty);
+    ctx.moveTo(tx, ty - 12); ctx.lineTo(tx, ty + 12);
+    ctx.stroke(); ctx.restore();
+  }
   // Vector pose arrow
   const [vx, vy] = toPx(m.pose.x_mm, m.pose.y_mm);
   ctx.save();
@@ -648,10 +723,18 @@ async function pollStatus() {
 }
 
 async function pollMap() {
+  const request = ++mapPoll, started = performance.now();
   try {
-    const r = await fetch('/api/map');
-    drawMap(await r.json());
-  } catch (_) {}
+    const r = await fetch('/api/map', {cache:'no-store'});
+    if (!r.ok) throw Error();
+    const m = await r.json();
+    if (request !== mapPoll) return;
+    mapReceived = started;
+    drawMap(m);
+  } catch (_) {
+    if (request === mapPoll) mapReceived = -Infinity;
+  }
+  syncGoto();
 }
 
 function refreshCam() {
