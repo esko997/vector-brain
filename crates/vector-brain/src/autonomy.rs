@@ -359,14 +359,14 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                 let charger_tpls = state.map.read().await.charger_keyframes.clone();
                 let stacker = Arc::clone(&frame_stacker);
                 let dim_retry = docking.dim_retry(now_ms());
-                let exposure = if stationary && dim_retry == vision::DimRetry::FindPrint {
-                    let history = state.capture_history.read().await;
-                    stamp.map(|s| (history.clone(), s.acquired_ms))
+                let marked = short_require_tag && scheduled_run_deadline.is_some();
+                let exposure = if stationary && (marked || dim_retry == vision::DimRetry::FindPrint) {
+                    Some(state.capture_history.read().await.clone())
                 } else { None };
                 let handle = tokio::task::spawn_blocking(move || {
                     let mut guard = stacker.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some((history, ms)) = exposure {
-                        guard.check_native_pair(&history, ms);
+                    if let Some(history) = exposure {
+                        guard.check_exposures(&history, stamp);
                     }
                     vision::analyze_docking_jpeg(
                         &jpg_bytes,

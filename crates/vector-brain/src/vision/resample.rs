@@ -350,10 +350,6 @@ impl PrintFrame {
         Self { raw, pitch, stamp }
     }
 
-    pub(super) fn acquired_ms(&self) -> u64 {
-        self.stamp.acquired_ms
-    }
-
     // An external light change, moving foreground or long exposure
     // can escape the encoder and lamp checks. Compare 40 x 30 block
     // means to avoid treating individual noisy photosites as motion.

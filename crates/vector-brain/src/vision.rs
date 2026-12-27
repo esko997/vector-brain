@@ -452,11 +452,25 @@ pub struct FrameStacker {
 impl FrameStacker {
     /// Check the interval when the pixels were exposed. An offline
     /// stationary replay supplies this guarantee by construction.
-    /// Returns true when a saved exposure was discarded.
-    pub fn check_native_pair(&mut self, history: &CaptureHistory, acquired_ms: u64) -> bool {
-        if self.print_frame.as_ref().is_some_and(|prev| !history.permits(prev.acquired_ms(), acquired_ms)) {
-            self.print_frame = None;
-            return true;
+    /// Apply the same motion veto to adjacent frames of the ordinary
+    /// 320 px stack and to the single saved native exposure. A legacy
+    /// unclocked stream still gets single-image checks. Return whether
+    /// a native image was discarded, for simulator diagnostics.
+    pub fn check_exposures(
+        &mut self,
+        history: &CaptureHistory,
+        stamp: Option<vector_proto::camera_stamp::CameraStamp>,
+    ) -> bool {
+        let eligible = self.last_stamp.zip(stamp).is_some_and(|(prev, now)| {
+            let step = now.frame_id.wrapping_sub(prev.frame_id);
+            (1..=i32::MAX as u32).contains(&step)
+                && now.sensor_timestamp > prev.sensor_timestamp
+                && history.permits(prev.acquired_ms, now.acquired_ms)
+        });
+        if !eligible {
+            self.buf.clear();
+            // Keep last_stamp for duplicate suppression in begin_exposure.
+            return self.print_frame.take().is_some();
         }
         false
     }
@@ -2076,6 +2090,34 @@ mod tests {
         assert!(frame(code, 32, 0., stamp(2)).combine(previous()).is_none());
         for wrong in [TAG36H11_CODES[1], code ^ 3] {
             assert!(frame(wrong, 0, 0., stamp(2)).combine(frame(wrong, 0, 0., stamp(1))).is_none());
+        }
+    }
+
+    #[test]
+    fn motion_or_missing_stamps_clear_the_resized_burst_too() {
+        use vector_proto::{camera_stamp::CameraStamp, FlashlightMode::FullWhite};
+        let first = CameraStamp { frame_id: 10, sensor_timestamp: 200, acquired_ms: 600 };
+        let second = CameraStamp { frame_id: 11, sensor_timestamp: 220, acquired_ms: 800 };
+        for case in 0..6 {
+            let mut history = CaptureHistory::default();
+            for ms in (0..=850).step_by(50) {
+                let moved = case == 1 && ms == 550;
+                history.record(ms, [0; 4], 0., if moved { 9. } else { 0. }, FullWhite, true);
+            }
+            let mut st = FrameStacker::default();
+            assert!(st.begin_exposure((case != 5).then_some(first)));
+            st.push_and_stack(vec![2; 12], vec![2; 4], 2, 2, true);
+            let next = match case {
+                2 => None,
+                3 => Some(CameraStamp { frame_id: 9, ..second }),
+                4 => Some(CameraStamp { sensor_timestamp: 200, ..second }),
+                _ => Some(second),
+            };
+            st.check_exposures(&history, next);
+            assert_eq!(st.buf.len(), usize::from(case == 0));
+            if case != 5 {
+                assert!(!st.begin_exposure(Some(first)));
+            }
         }
     }
 

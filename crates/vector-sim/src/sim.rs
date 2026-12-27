@@ -1871,7 +1871,10 @@ pub fn run_trial(world: &World, cfg: &SimConfig, wheels: WheelModel) -> TrialRes
                 let quiet = !wheels_moving_this_tick && last_yaw_dps.abs() < 4.5;
                 let stationary = if camera.stack {
                     crate::stream::stamp(&mut jpeg, vis.frame_seq, vis.frame_ms);
-                    if burst.stack.check_native_pair(&burst.capture, vis.frame_ms) {
+                    if marked && burst.stack.check_exposures(
+                        &burst.capture,
+                        vector_proto::camera_stamp::CameraStamp::from_jpeg(&jpeg),
+                    ) {
                         if let Some(d) = hw_diag.as_mut() {
                             d.native_pair_discards += 1;
                         }
