@@ -24,8 +24,23 @@ pub(super) fn estimate(v: &VisionOverlay, p: ChargerPose3D, pitch: f32) -> Optio
         (u / (v * s + c), (v * c - s) / (v * s + c))
     };
     let mut samples = [(0., 0.); 4];
+    let mut lean = [0.; 2];
     for (i, quad) in [paper, house].into_iter().enumerate() {
         let q = quad.map(project);
+        // A tilted sheet changes the slope of both of its horizontal
+        // edges. Its two vertical edges give an independent, opposite
+        // signed roll estimate in the same pitch-corrected frame.
+        for (top, bottom) in [(0, 3), (1, 2)] {
+            let (x, y) = q[top];
+            let (u, v) = q[bottom];
+            if !(0.115..0.65).contains(&(v - y)) {
+                return None;
+            }
+            lean[i] += 0.5 * (u - x) / (v - y);
+        }
+        if !(-0.065..=0.065).contains(&lean[i]) {
+            return None;
+        }
         for (j, (left, right)) in [(0, 1), (3, 2)].into_iter().enumerate() {
             let (u, v) = q[left];
             let (x, y) = q[right];
@@ -51,8 +66,18 @@ pub(super) fn estimate(v: &VisionOverlay, p: ChargerPose3D, pitch: f32) -> Optio
         .iter()
         .map(|(b, m)| (m - roll - slope * b).powi(2))
         .sum::<f32>();
-    let phi = (-slope).atan();
+    // Keep the four-line fit as a consistency check. Shrink each
+    // vertical-edge correction toward zero because a pixel of corner
+    // noise on a small tag can resemble the slope of a tilted sheet.
+    let moment = samples
+        .iter()
+        .enumerate()
+        .map(|(i, (b, m))| b * (m + 0.75 * lean[i / 2]))
+        .sum::<f32>();
+    let lever = samples.iter().map(|(b, _)| b * b).sum::<f32>();
+    let phi = (-moment / lever).atan();
     (phi.abs() <= 0.45
+        && (phi + slope.atan()).abs() <= 0.15
         && roll.abs() <= 0.045
         && error <= 0.0036
         && (phi - p.normal_yaw_rad).abs() <= 0.23)
