@@ -1947,6 +1947,46 @@ mod tests {
     }
 
     #[test]
+    fn native_pixels_can_supply_only_a_complete_independent_house() {
+        // Present a clean ID in the 320x240 pass but leave the house
+        // absent so this tests the second raster unconditionally.
+        let tag = synthesize_tag_gray(320, 240, TAG36H11_CODES[0], 140, 48, 5, 0);
+        let rgb: Vec<u8> = tag.iter().flat_map(|&v| [v; 3]).collect();
+        for defect in 0..9 {
+            let mut v = analyze_rgb_gray(&rgb, &tag, 320, 240, 0., &[]);
+            assert_eq!(v.charger_source, "apriltag");
+            assert!(!v.tags[0].paired);
+            let mut src = image::GrayImage::from_pixel(400, 300, image::Luma([12]));
+            for y in 0..55u32 {
+                for x in 0..55u32 {
+                    let rim = x < 5 || x >= 50 || y < 5 || y >= 50;
+                    let post = (27..39).contains(&y)
+                        && ((defect != 1 && (17..23).contains(&x))
+                            || (defect != 2 && (32..38).contains(&x)));
+                    let roof = defect != 3 && (15..27).contains(&y) && x.abs_diff(27) <= y - 12;
+                    if rim && (defect != 4 || x > 5) || (defect != 5 && (post || roof)) {
+                        let x0 = if defect == 6 { 203 } else { 172 };
+                        src.put_pixel(x0+x, 120+y, image::Luma([56]));
+                    }
+                }
+            }
+            if defect == 7 { v.tags[0].bit_errors = 1; }
+            if defect == 8 { v.tags[0].id = 3; }
+            let before = v.charger_pose_3d;
+            retry_house(&mut v, &DynamicImage::ImageLuma8(src), &tag, 0.);
+            assert_eq!(v.tags[0].paired, defect == 0, "defect {defect}");
+            if defect == 0 {
+                let p = v.charger_pose_3d.unwrap();
+                assert!(v.charger_cx_norm.abs() < 0.012 && p.tx_mm.abs() < 2.);
+                assert!((p.tz_mm - 189.).abs() < 6., "{p:?}");
+                assert!((p.corners_px[0].0 - 137.).abs() < 2.);
+            } else {
+                assert_eq!(v.charger_pose_3d.map(|p| p.corners_px), before.map(|p| p.corners_px));
+            }
+        }
+    }
+
+    #[test]
     fn a_tag_consumes_the_burst_and_frame_gaps_break_it() {
         use vector_proto::camera_stamp::CameraStamp;
         let mut st = FrameStacker::default();
