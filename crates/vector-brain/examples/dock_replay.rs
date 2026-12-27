@@ -1,7 +1,8 @@
 //! Replay one camera view, with or without the optional model.
-//! Usage: dock_replay MODEL_OR_DASH [--stationary] [--dim-plate] [--pitch RADIANS] JPEG...
+//! Usage: dock_replay MODEL_OR_DASH [--stationary] [--dim-plate|--dim-search] [--pitch RADIANS] JPEG...
 //! Use --stationary only on one fixed, ordered burst. Restart after movement
 //! or a change of illumination. By default every image is decoded separately.
+//! --dim-search models a pause in a marked sweep.
 //! --dim-plate models a stopped check after a close unpaired ID.
 //! No saved templates, motion or confirmation filter is simulated.
 use anyhow::{ensure, Context, Result};
@@ -22,7 +23,7 @@ fn main() -> Result<()> {
         );
     }
     let mut stack = None;
-    let mut dim_plate = false;
+    let mut retry = vision::DimRetry::None;
     let mut pitch = 0.2f32;
     let mut args = args.peekable();
     loop {
@@ -31,9 +32,14 @@ fn main() -> Result<()> {
                 args.next();
                 stack = Some(vision::FrameStacker::default());
             }
-            Some("--dim-plate") => {
+            Some(mode @ ("--dim-plate" | "--dim-search")) => {
+                ensure!(retry == vision::DimRetry::None, "choose one retry mode");
+                retry = if mode == "--dim-search" {
+                    vision::DimRetry::FindPrint
+                } else {
+                    vision::DimRetry::CheckPlate
+                };
                 args.next();
-                dim_plate = true;
             }
             Some("--pitch") => {
                 args.next();
@@ -58,7 +64,7 @@ fn main() -> Result<()> {
         }
         last = identity;
         let start = Instant::now();
-        let v = vision::analyze_docking_jpeg(&bytes, pitch, &[], stack.as_mut(), true, dim_plate)
+        let v = vision::analyze_docking_jpeg(&bytes, pitch, &[], stack.as_mut(), true, retry)
             .with_context(|| format!("decoding {path:?}"))?;
         let us = start.elapsed().as_micros() as u64;
         println!(

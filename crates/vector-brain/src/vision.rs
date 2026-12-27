@@ -578,6 +578,15 @@ pub fn decode_jpeg_320x240(jpeg: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     Some(downscale_rgb_gray(&img, 320, 240))
 }
 
+/// Extra computation is limited to a stopped, marked return.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DimRetry {
+    #[default]
+    None,
+    FindPrint,
+    CheckPlate,
+}
+
 /// Analyze a JPEG frame from Vector with optional stationary multi-frame burst stacking ("Night Sight").
 pub fn analyze_jpeg_stacked(
     jpeg: &[u8],
@@ -586,7 +595,7 @@ pub fn analyze_jpeg_stacked(
     stacker: Option<&mut FrameStacker>,
     stationary: bool,
 ) -> Option<VisionResult> {
-    analyze_docking_jpeg(jpeg, head_pitch_rad, charger_templates, stacker, stationary, false)
+    analyze_docking_jpeg(jpeg, head_pitch_rad, charger_templates, stacker, stationary, DimRetry::None)
 }
 
 /// The printed border can serve as a local white reference during a
@@ -597,13 +606,15 @@ pub fn analyze_docking_jpeg(
     charger_templates: &[VisualFingerprint],
     stacker: Option<&mut FrameStacker>,
     stationary: bool,
-    dim_plate: bool,
+    retry: DimRetry,
 ) -> Option<VisionResult> {
     let img = image::load_from_memory(jpeg).ok()?;
     let (rgb, gray) = downscale_rgb_gray(&img, 320, 240);
+    let retry = if stationary { retry } else { DimRetry::None };
     let Some(st) = stacker else {
         let mut view = analyze_rgb_gray(&rgb, &gray, 320, 240, head_pitch_rad, charger_templates);
-        retry_house(&mut view, &img, &gray, head_pitch_rad, dim_plate && stationary);
+        retry_house(&mut view, &img, &gray, head_pitch_rad, retry == DimRetry::CheckPlate);
+        retry_print(&mut view, &img, head_pitch_rad, retry);
         return Some(view);
     };
     if !st.begin_exposure(vector_proto::camera_stamp::CameraStamp::from_jpeg(jpeg)) {
@@ -613,17 +624,35 @@ pub fn analyze_docking_jpeg(
     st.depth = n;
     let mut view = analyze_rgb_gray(&rgb, &gray, 320, 240, head_pitch_rad, charger_templates);
     if n == 1 {
-        retry_house(&mut view, &img, &gray, head_pitch_rad, dim_plate && stationary);
+        retry_house(&mut view, &img, &gray, head_pitch_rad, retry == DimRetry::CheckPlate);
     }
     for tag in &mut view.tags {
         tag.exposures = n as u8;
     }
+    // A stack may have been too blurry. Read the latest exposure alone
+    // for a search cue. No pose or tray pixels from a different view.
+    retry_print(&mut view, &img, head_pitch_rad, retry);
     // A rolling average may not present the same cells or the
     // same backplate as evidence for two independent observations.
     if view.charger_detected {
         st.buf.clear();
     }
     Some(view)
+}
+
+fn retry_print(view: &mut VisionResult, img: &DynamicImage, pitch: f32, retry: DimRetry) {
+    if retry != DimRetry::FindPrint || !view.tags.is_empty() {
+        return;
+    }
+    let Some(t) = resample::small_print(img, pitch) else { return; };
+    view.charger_detected = true;
+    view.charger_source = "apriltag";
+    view.charger_size_norm = t.width_norm;
+    view.charger_cx_norm = t.cx_norm;
+    view.charger_dist_mm = t.dist_mm;
+    view.charger_pose_3d = None;
+    view.tray = None;
+    view.tags.push(t);
 }
 
 /// The 400 x 300 camera stream has 36% of its pixels discarded by
@@ -1930,6 +1959,32 @@ mod tests {
             }
         }
         gray
+    }
+
+    #[test]
+    fn only_a_small_dim_print_can_supply_a_search_cue() {
+        let image = |code, cell, scale| {
+            let mut g = synthesize_tag_gray(400, 300, code, 188, 138, cell, 0);
+            for v in &mut g { *v /= scale; }
+            DynamicImage::ImageLuma8(image::GrayImage::from_raw(400, 300, g).unwrap())
+        };
+        let code = TAG36H11_CODES[0];
+        let img = image(code, 3, 9);
+        let t = resample::small_print(&img, 0.).expect("small print");
+        assert_eq!((t.id, t.paired, t.exposures), (0, false, 1));
+        assert!(t.contrast_recovered && t.cx_norm.abs() < 0.02);
+        assert!(resample::small_print(&image(code, 6, 9), 0.).is_none());
+        assert!(resample::small_print(&image(code, 3, 1), 0.).is_none());
+        assert!(resample::small_print(&image(TAG36H11_CODES[1], 3, 9), 0.).is_none());
+        assert!(resample::small_print(&image(code ^ 3, 3, 9), 0.).is_none());
+        let gray = vec![0; 320*240];
+        let mut view = analyze_rgb_gray(&vec![0; 3*320*240], &gray, 320, 240, 0., &[]);
+        retry_print(&mut view, &img, 0., DimRetry::None);
+        retry_print(&mut view, &img, 0., DimRetry::CheckPlate);
+        assert!(!view.charger_detected);
+        retry_print(&mut view, &img, 0., DimRetry::FindPrint);
+        assert!(view.charger_detected && view.charger_source == "apriltag");
+        assert!(view.charger_pose_3d.is_none() && view.tray.is_none());
     }
 
     #[test]

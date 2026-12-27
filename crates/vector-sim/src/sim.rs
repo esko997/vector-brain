@@ -1854,7 +1854,7 @@ pub fn run_trial(world: &World, cfg: &SimConfig, wheels: WheelModel) -> TrialRes
                 vision::analyze_docking_jpeg(
                     &jpeg, frame_pitch, &map.charger_keyframes, None,
                     !wheels_moving_this_tick && last_yaw_dps.abs() < 4.5,
-                    docking.check_dim_plate(now_ms),
+                    docking.dim_retry(now_ms),
                 )
                     .expect("synthetic JPEG should decode")
             } else {

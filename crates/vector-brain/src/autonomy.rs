@@ -359,7 +359,7 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                     && telem.encoders.iter().all(|e| e.delta == 0);
                 let charger_tpls = state.map.read().await.charger_keyframes.clone();
                 let stacker = Arc::clone(&frame_stacker);
-                let check_plate = docking.check_dim_plate(now_ms());
+                let dim_retry = docking.dim_retry(now_ms());
                 let handle = tokio::task::spawn_blocking(move || {
                     let mut guard = stacker.lock().unwrap_or_else(|e| e.into_inner());
                     vision::analyze_docking_jpeg(
@@ -368,7 +368,7 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                         &charger_tpls,
                         Some(&mut *guard),
                         stationary,
-                        check_plate,
+                        dim_retry,
                     )
                 });
                 vision_task = Some((handle, captured, head_pitch_rad));

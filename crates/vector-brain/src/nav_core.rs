@@ -605,6 +605,17 @@ impl DockingController {
         self.printed_id_required = true;
     }
 
+    pub fn dim_retry(&self, now_ms: u64) -> crate::vision::DimRetry {
+        use crate::vision::DimRetry;
+        if self.printed_id_required && self.stage == DockStage::Searching {
+            DimRetry::FindPrint
+        } else if self.check_dim_plate(now_ms) {
+            DimRetry::CheckPlate
+        } else {
+            DimRetry::None
+        }
+    }
+
     /// Allow a different exposure analysis only during a stopped,
     /// close-range check of an already identified, marked charger.
     /// Leave time for unmodified frames to arrive after braking.

@@ -1959,3 +1959,17 @@ fn a_midrange_review_ignores_other_aisles_and_checks_only_the_next_650_mm() {
         m.grid[cy * crate::map::GRID_W + cx] = 0;
     }
 }
+
+#[test]
+fn a_distant_dim_print_is_only_checked_during_a_marked_sweep() {
+    use crate::vision::DimRetry;
+    let mut c = DockingController::default();
+    c.stage = DockStage::Searching;
+    assert_eq!(c.dim_retry(0), DimRetry::None);
+    c.require_printed_id();
+    assert_eq!(c.dim_retry(400), DimRetry::FindPrint);
+    for stage in [DockStage::Approaching, DockStage::Spinning180, DockStage::BackingOntoDock] {
+        c.stage = stage;
+        assert_eq!(c.dim_retry(700), DimRetry::None);
+    }
+}

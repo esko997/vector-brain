@@ -267,3 +267,65 @@ pub(super) fn shadow_pair(
     t.paired = true;
     Some((t, p))
 }
+
+/// At long range a cell can cover barely two pixels in the body JPEG.
+/// Locate a candidate before shrinking. The proposal and the original
+/// pixels must both read ID 0, and at least one read must be exact.
+pub(super) fn small_print(img: &DynamicImage, pitch: f32) -> Option<DetectedTag> {
+    if (img.width(), img.height()) != (400, 300) {
+        return None;
+    }
+    let raw = img.to_luma8();
+    if raw.iter().step_by(17).filter(|&&v| v > 64).count() * 20 * 17 > raw.len() {
+        return None;
+    }
+    let mut soft = imageops::blur(&raw, 0.77);
+    for v in soft.as_mut() {
+        *v = v.saturating_mul(4);
+    }
+    let mut t = detect_apriltags(&soft, 400, 300)
+        .into_iter()
+        .find(|t| t.id == 0 && t.bit_errors <= 1)?;
+    if !(18.0..=34.0).contains(&(t.width_norm * 400.)) {
+        return None;
+    }
+    tag::paper_gain(&raw, 400, 300, t.corners_px)?;
+    let mut raised = raw;
+    for v in raised.as_mut() {
+        *v = v.saturating_mul(4);
+    }
+    let (0, q, err) = tag::decode(&raised, 400, 300, t.corners_px)? else {
+        return None;
+    };
+    if err + t.bit_errors > 1
+        || t.corners_px
+            .iter()
+            .zip(q)
+            .any(|(&(x, y), (u, v))| (x - u).abs() > 2. || (y - v).abs() > 2.)
+    {
+        return None;
+    }
+    t.corners_px = t
+        .corners_px
+        .map(|(u, v)| ((u + 0.5) * 0.8 - 0.5, (v + 0.5) * 0.8 - 0.5));
+    let p = crate::charger_pose::solve_upright_square_pose(
+        t.corners_px,
+        320,
+        240,
+        pitch,
+        super::TAG_PHYSICAL_MM,
+    )
+    .filter(|p| {
+        p.reproj_err_px <= 1.35
+            && p.normal_yaw_rad.abs() < 0.93
+            && (300.0..=650.0).contains(&p.dist_mm)
+    })?;
+    t.quad = t.corners_px.map(|(x, y)| (x / 320., y / 240.));
+    t.cx_norm = t.quad.iter().map(|p| p.0).sum::<f32>() * 0.5 - 1.;
+    t.cy_norm = t.quad.iter().map(|p| p.1).sum::<f32>() * 0.5 - 1.;
+    t.dist_mm = p.dist_mm;
+    t.bearing_rad = -p.tx_mm.atan2(p.tz_mm);
+    t.contrast_recovered = true;
+    t.bit_errors = t.bit_errors.max(err);
+    Some(t)
+}
