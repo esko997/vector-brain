@@ -839,7 +839,17 @@ impl DockingController {
                     // Hold DEAD STILL while crisp frames flush the 300ms camera pipeline; if the
                     // charger was near the edge (`|last_seen_cx| > 0.42`) and still missing after
                     // 1000ms, fire one gentle nudge toward `last_seen_cx` to pull it back in view!
-                    if vision_fresh && (!source_ok || !vis.charger_glimpse) && !self.loss_nudged
+                    if self.tagged && self.rejected_since.is_some() {
+                        // Do not fall back to a blind search nudge when a close
+                        // ID-only observation vanishes or becomes stale.
+                        if self.rejected_since.is_some_and(|ms| now_ms.saturating_sub(ms)>1200) {
+                            self.reset();
+                            return failed_stop("tag_pose_missing");
+                        }
+                        act.stop_motors = true;
+                        return act;
+                    }
+                    if !self.tagged && vision_fresh && (!source_ok || !vis.charger_glimpse) && !self.loss_nudged
                         && self.last_seen_cx.abs() > 0.42
                         && (1000..1500).contains(&lost_ms)
                     {
@@ -848,6 +858,8 @@ impl DockingController {
                         let s = self.last_seen_cx.signum();
                         let p = (0.42 * batt_boost).min(0.56);
                         act.motors = Some((p * s, -p * s, 0.0, head_level_cmd, 120));
+                    } else if self.tagged {
+                        act.stop_motors = true;
                     } else {
                         act.motors = Some((0.0, 0.0, 0.0, head_level_cmd, 220));
                     }
