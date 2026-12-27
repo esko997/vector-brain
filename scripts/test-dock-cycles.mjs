@@ -18,6 +18,10 @@ const two = options.includes('--two-cycles');
 const packetMs = options.includes('--body-rate') ? 50 : 25;
 const trace = options.includes('--trace');
 const checkTrace = options.includes('--check-trace');
+const outFiles = options.filter(o=>o.startsWith('--trace-file='));
+const traceFile = outFiles[0]?.slice('--trace-file='.length);
+if(outFiles.length && (!checkTrace || outFiles.length!==1 || !traceFile || options.some(o=>o.startsWith('--block-save='))))
+  throw Error('A single new --trace-file=PATH requires --check-trace and an unblocked run');
 
 const stripe = !options.includes('--no-stripe');
 const powerCheck = options.includes('--power-check');
@@ -52,9 +56,10 @@ if(blocks.length>1 || (blocks.length && (!short || two || stopExit || hideTag ||
 const firstReadyMs = powerCheck ? 13500 : 5000;
 if (!simPath || typeof WebSocket === 'undefined' ||
     options.some(o => !/^--sensor=(full|half|third|quarter)$/.test(o)
+      && !o.startsWith('--trace-file=')
       && !/^--block-save=(schedule|map|journal)$/.test(o)
       && !['--check-trace', '--body-rate', '--two-cycles', '--trace', '--no-stripe', '--power-check', '--short-survey', '--cutoff', '--cancel-recharge', '--interrupt-recharge', '--contact-flicker', '--stop-on-exit', '--field-tray', '--require-tag', '--hide-tag', '--weak-ir'].includes(o))) {
-  throw Error('node scripts/test-dock-cycles.mjs BRAIN SIM [--check-trace] [--body-rate] [--two-cycles] [--no-stripe] [--power-check] [--short-survey] [--cutoff [--cancel-recharge|--interrupt-recharge]] [--contact-flicker] [--block-save=schedule|map|journal] [--stop-on-exit] [--field-tray] [--require-tag [--hide-tag [--weak-ir]]] [--sensor=full|half|third|quarter] [--trace]');
+  throw Error('node scripts/test-dock-cycles.mjs BRAIN SIM [--check-trace [--trace-file=PATH]] [--body-rate] [--two-cycles] [--no-stripe] [--power-check] [--short-survey] [--cutoff [--cancel-recharge|--interrupt-recharge]] [--contact-flicker] [--block-save=schedule|map|journal] [--stop-on-exit] [--field-tray] [--require-tag [--hide-tag [--weak-ir]]] [--sensor=full|half|third|quarter] [--trace]');
 }
 
 for (const path of [brainPath, simPath]) accessSync(resolve(path), constants.X_OK);
@@ -481,6 +486,15 @@ async function test() {
         assert.equal(departures,1);
         assert.equal(d.attempts,1);
         assert.equal(p,null);
+        // If this tick saw the dropped packet, failure can be
+        // published before the very next (powered) packet even exists.
+        // Wait for the receiver to observe it before pinning the trace.
+        if(status.telemetry.seq<=droppedSeq){
+          if(now-droppedAt>1000)throw Error('No telemetry after contact loss');
+          await pause(20);
+          continue;
+        }
+        assert.equal(status.telemetry.on_charger,true);
         log('Passed brief contact loss',d.last_result);
         return;
       }
@@ -566,7 +580,10 @@ async function test() {
       assert.equal(d.last_result,'docked');assert.equal(d.active_run_scheduled,false);
       assert.ok(t.on_charger && Date.now()-onSince>=4900);
     }
-    if(t.on_charger && completed>chargeConfirmed && Date.now()-onSince>=30000){
+    // The wall timer can fire just before the next packet arrives.
+    // Leave a few more samples in the recorder to demonstrate the full
+    // 30 seconds independently on both clocks.
+    if(t.on_charger && completed>chargeConfirmed && Date.now()-onSince>=30250){
       chargeConfirmed=completed;
       const j=await api('journal');
       log('Verified 30 seconds, cumulative travel mm',Math.round(j.stats.travel_mm));
@@ -642,6 +659,27 @@ async function verifyTrace(){
     assert.equal(samples.get(droppedSeq).on_charger,false);
     assert.equal(samples.get(droppedSeq+1).on_charger,true);
   }
+  if(!stopExit && !hideTag && !flicker){
+    const telemetry=rows.filter(r=>r.kind==='sample');
+    const leftBase=telemetry.findIndex(r=>!r.data.on_charger);
+    const contact=telemetry.findIndex((r,i)=>i>leftBase && r.data.on_charger);
+    assert.ok(leftBase>=0 && contact>leftBase);
+    let duration=0;
+    const first=telemetry[contact];
+    for(let i=contact;i<telemetry.length && duration<30000;i++){
+      const packet=telemetry[i], t=packet.data;
+      assert.ok(t.on_charger && t.charger_volts>4 && t.safety_trip==='none');
+      if(i>contact){
+        const prev=telemetry[i-1];
+        const gap=t.timestamp_ms-prev.data.timestamp_ms;
+        assert.ok(gap>0 && gap<=350 && packet.elapsed_us-prev.elapsed_us<=350000);
+      }
+      duration=Math.min(t.timestamp_ms-first.data.timestamp_ms,
+                        (packet.elapsed_us-first.elapsed_us)/1000);
+    }
+    assert.ok(duration>=30000,'Expected a full 30 seconds of recorded external power');
+    log('Measured on both packet clocks',duration,'ms');
+  }
   const decisions=rows.filter(r=>r.kind==='decision');
   if(stopExit)assert.ok(writes.some(c=>c.type==='emergency_stop'));
   else {
@@ -661,6 +699,9 @@ async function verifyTrace(){
         assert.ok(Math.abs(delta)<0.0001,'settled target must agree with actual turn');
       }
     }
+  }
+  if(traceFile){
+    writeFileSync(traceFile,JSON.stringify({version:1,start_ms,oldest,newest,rows}),{flag:'wx',mode:0o600});
   }
   log('Compared',motors.length,'wheel commands,',samples.size,'packets and',decisions.length,'decisions');
 }

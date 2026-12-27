@@ -1,0 +1,306 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Vector · A return in detail</title>
+<style>
+:root{--paper:#f5f4ee;--ink:#193633;--line:#c8d0c5;--leaf:#006c60;--rust:#ae491d;--blue:#324c90;color:var(--ink);font:16px/1.5 system-ui,sans-serif;background:var(--paper)}
+*{box-sizing:border-box}body{margin:0}main{width:min(1200px,92%);margin:auto;padding-bottom:45px}
+header,.row,.legend{display:flex;align-items:center;gap:10px 24px;flex-wrap:wrap}
+header{border-bottom:2px solid;padding:20px 0;justify-content:space-between}
+.brand{font-weight:780;letter-spacing:.03em}.brand:before{content:"";display:inline-block;background:linear-gradient(90deg,#173633 24%,#9ee9ce 24% 39%,#173633 39% 61%,#9ee9ce 61% 76%,#173633 76%);border-block:6px solid #173633;border-radius:10px;width:39px;height:12px;margin-right:12px;vertical-align:middle}
+h1,h2{font:normal clamp(36px,5vw,58px)/1.08 Georgia,serif;letter-spacing:-.025em;margin:.35em 0}h2{font-size:29px}
+small,.cap{font:bold 12px/1.5 ui-monospace,monospace;letter-spacing:.06em;text-transform:uppercase;color:#456460}
+.intro{padding:32px 0 22px;max-width:780px}p{margin:9px 0 15px;max-width:80ch}
+button,.file,select{color:var(--leaf);background:white;border:1px solid #547970;border-radius:6px;padding:10px 14px;font:inherit;font-size:14px;font-weight:660;cursor:pointer}
+.file{background:var(--leaf);color:white;position:relative;display:inline-block}
+.file input{position:absolute;width:1px;height:1px;opacity:0}
+button:hover{background:#d4f0e5}a{color:var(--leaf)}:focus-visible,.file:focus-within{outline:3px solid #cd6810;outline-offset:3px}
+#notice{overflow-wrap:anywhere;color:#415951}#notice.bad,.bad{color:#9d370c}
+#stats{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;border-block:1px solid var(--ink);padding:17px 0;margin:4px 0 18px}
+#stats b{display:block;font:normal 30px Georgia,serif;font-variant-numeric:tabular-nums}
+select{max-width:100%}.spread{justify-content:space-between}.legend{font-size:14px;gap:10px 18px}.legend span:before{content:"";background:var(--c);display:inline-block;vertical-align:middle;width:17px;height:3px;margin-right:6px}
+.canvas{position:relative;margin:15px 0 6px}canvas{display:block;width:100%;height:298px;background:#fffef9;border-radius:6px;cursor:crosshair;touch-action:pan-y}
+#seek{width:100%;accent-color:var(--leaf);margin:8px 0}
+output{font:bold 18px ui-monospace,monospace}
+#details{margin:20px 0;display:grid;grid-template-columns:1fr 1fr 1fr;gap:14px}
+.item{min-width:0;border-top:1px solid var(--line);padding-top:10px;overflow-wrap:anywhere}
+.item b,.item span{display:block}.item b{margin-top:4px}.item span{color:#385550;margin-top:5px;font-size:14px}
+#events{display:flex;flex-wrap:wrap;gap:6px;margin-top:12px}#events button{font-size:13px;text-align:left;padding:7px 9px}
+#events button.active{background:var(--ink);color:white}details{border-top:1px solid var(--line);margin-top:26px;padding:15px 0}summary{cursor:pointer;color:var(--leaf);font-weight:700}
+#events button,code{overflow-wrap:anywhere;max-width:100%}
+@media(max-width:750px){#stats,#details{grid-template-columns:1fr 1fr}#stats b{font-size:25px}.intro{padding:18px 0 6px}#arrows{gap:8px}button{padding:8px 10px}}
+@media(max-width:440px){#details{grid-template-columns:1fr}header{padding:14px 0}.brand{width:100%}main{width:91%}#events button{font-size:12px}}
+</style>
+</head>
+<body>
+<main>
+<header>
+ <div class="brand">Vector &nbsp;/&nbsp; Motion</div>
+ <label class="file">Open motion JSON<input id="open" type="file" accept="application/json,.json"></label>
+</header>
+<section class="intro">
+ <div class="cap">Charger approach &nbsp;·&nbsp; Offline inspection</div>
+ <h1>A return in detail</h1>
+ <p>Compare the planned turn with what the treads and sensors recorded. On the live map, choose <b>Activity → Recent motion → Save JSON</b>. Open that file here. It stays in this browser.</p>
+ <p id="notice" role="status" aria-live="polite">Waiting for a recording. This page cannot move Vector.</p>
+</section>
+<section id="dashboard" hidden>
+ <div id="stats"></div>
+ <div class="row spread">
+   <label><span class="cap">Recording section</span><br><select id="section"></select></label>
+   <div class="legend"><span style="--c:var(--leaf)">Left</span><span style="--c:var(--blue)">Right</span><span style="--c:var(--rust)">External power</span></div>
+ </div>
+ <div class="canvas"><canvas id="chart" aria-label="Recorded external voltage, rear floor sensor readings and tread travel. Use the sample slider and readout for exact values."></canvas></div>
+ <input id="seek" aria-label="Body sample" type="range" min="0" max="0" step="1" value="0">
+ <div class="row spread">
+   <output id="clock" for="seek"></output>
+   <div class="row" id="arrows"><button id="prev">← Previous</button><button id="next">Next →</button></div>
+ </div>
+ <div id="details" aria-live="polite"></div>
+ <h2>Jump to a change</h2>
+ <p>Times are relative to the first saved record. Turn and reverse labels mark the controller’s decisions. The other marks come from the body.</p>
+ <div id="events"></div>
+</section>
+<details id="guide" open>
+ <summary>How to read this recording</summary>
+ <p><b>Power.</b> A run of qualifying samples needs the charger flag and more than 4 V at the input. Pickup, link loss, stale data or a clock break interrupts the sequence. The duration uses the shorter of the host and body intervals. The longest hold starts only after a reading off the charger at 1 V or below in this section. A new hold after a dropout is shown separately and cannot restore an interrupted attempt. Five seconds is the controller check. Look for 30 uninterrupted seconds in a field trial. A person can also put Vector on power.</p>
+ <p><b>Rear reflectance.</b> The first reading in the 85–295 band on each side after a bright reading during a reverse is marked. A dark floor or an obstacle can cause a similar change. The controller has additional conditions before it permits seating pulses.</p>
+ <p><b>Treads.</b> Travel is measured from this section’s first packet using a nominal 0.1269 mm per tick. A blocked tread may spin without moving the chassis. The recording shows the most recent socket write in the preceding 350 ms, even if the command has expired.</p>
+ <p><b>Target.</b> The reported point is relative to the chassis. Positive forward is ahead, positive left is on Vector’s left. A small predicted miss can still accompany a real rail strike. The display uses the decision from the matching packet or a nearby earlier packet, with the age of that packet. A reused frame counts once per section.</p>
+ <p><b>Gaps.</b> Sections split at connection changes or breaks in the packet clocks. Recordings are bounded and can begin or end mid-trip. Each section is independent. No sample is added to bridge a gap.</p>
+</details>
+</main>
+<script>
+'use strict';
+const el=id=>document.getElementById(id);
+const fmt=(v,d=1)=>Number.isFinite(v)?v.toFixed(d):'—';
+const clean=v=>String(v??'').replaceAll('_',' ').slice(0,80);
+const safe=Number.isSafeInteger;
+const stamp=r=>r.elapsed_us*0.001;
+const powered=d=>d.on_charger && d.charger_volts>4 && !['picked_up','link_timeout'].includes(d.safety_trip);
+function check(ok,msg='This file does not contain a complete version 1 motion export.'){
+ if(!ok) throw Error(msg);
+}
+function openRecording(doc){
+ check(doc && doc.version===1 && Array.isArray(doc.rows) && doc.rows.length<=8192 && safe(doc.oldest) && doc.oldest>0 && safe(doc.newest) && doc.rows.length===doc.newest-doc.oldest+1);
+ let last=-1,previous=null,first=0,groups=[],g,drive,decision;
+ const known=new Map();
+ for(const [i,r] of doc.rows.entries()){
+  check(r && r.id===doc.oldest+i && safe(r.link) && safe(r.elapsed_us) && r.elapsed_us>=last);
+  if(!i) first=stamp(r);
+  last=r.elapsed_us;
+  if(r.kind==='sent'){
+   check(r.command && ['emergency_stop','set_motors'].includes(r.command.type));
+   drive=r;continue;
+  }
+  if(r.kind==='decision'){
+   check(safe(r.packet) && safe(r.body_ms) && typeof r.stage==='string' && typeof r.next==='string');
+   const s=known.get([r.link,r.packet,r.body_ms].join('/'));
+   if(s){s.actions.push(r);s.decision=r}
+   decision=r;continue;
+  }
+  const d=r.data;
+  check(r.kind==='sample' && d && safe(d.seq) && d.seq>=0 && d.seq<=4294967295 && safe(d.timestamp_ms) && typeof d.on_charger==='boolean'
+   && Number.isFinite(d.charger_volts) && Array.isArray(d.cliffs) && d.cliffs.length===4 && d.cliffs.every(Number.isFinite)
+   && Array.isArray(d.encoders) && d.encoders.length===4 && d.encoders.every(e=>safe(e?.pos)),'A body packet is missing sensor or timing data.');
+  const dt=previous?d.timestamp_ms-previous.d.timestamp_ms:0;
+  const gap=previous?stamp(r)-previous.ms:0;
+  const step=previous?(d.seq-previous.d.seq)>>>0:0;
+  if(!previous || r.link!==previous.link || gap>350 || dt>350 || dt<=0 || !step || step>2147483647){
+   g={link:r.link,samples:[]};groups.push(g);
+   known.clear();previous=null;decision=null;
+  }
+  const s={d,mode:r.mode,link:r.link,ms:stamp(r),t:stamp(r)-first,actions:[],
+   wheels:[0,1].map(k=>previous?previous.wheels[k]+((d.encoders[k].pos-previous.d.encoders[k].pos)|0)*(k?-0.1269:0.1269):0),
+   drive:drive?.link===r.link && stamp(r)-stamp(drive)<=350?drive.command:null,
+   decision:previous && decision?.link===r.link && stamp(r)-stamp(decision)<=350 && d.timestamp_ms>=decision.body_ms && d.timestamp_ms-decision.body_ms<=350?decision:null};
+  known.set([r.link,d.seq,d.timestamp_ms].join('/'),s);
+  g.samples.push(s);previous=s;
+ }
+ check(groups.length,'This recording has no body telemetry. Save it again after a drive.');
+ return groups;
+}
+// Never round a sub-threshold interval up to a pass.
+const seconds=ms=>(Math.floor(ms/10)/100).toFixed(2)+' s';
+function analyze(g){
+ const list=g.samples;
+ let off=false,start=null,longest=0,turns=0;
+ const frames=new Set();
+ let seeking=null,events=[],flags=null,status=null;
+ const mark=(i,label)=>events.push({i,label});
+ for(const [i,s] of list.entries()){
+  const d=s.d,live=powered(d);
+  if(i===0 || flags!==live){
+   mark(i,live?'External power':i?'Power absent':'Off power');
+   flags=live;
+  }
+  if(!live){
+   off||=!d.on_charger && d.charger_volts<=1;
+   start=null;
+  }else if(off && !start)start=s;
+  s.hold=start?Math.min(s.ms-start.ms,d.timestamp_ms-start.d.timestamp_ms):0;
+  longest=Math.max(longest,s.hold);
+  for(const a of s.actions){
+   if(a.marker && a.fresh)frames.add(a.frame);
+   if(a.failure){mark(i,clean(a.failure));seeking=null}
+   else if(a.next!==status){
+    status=a.next;
+    if(a.next==='backing_in' && a.stage==='spinning_180'){
+     seeking={bright:[false,false],found:[false,false]};turns++;
+     mark(i,'Reverse '+turns);
+    }else if(['spinning_180','searching','retry_pullout','docked','approaching','verifying_contact'].includes(a.next)){
+     mark(i,clean(a.next));seeking=null;
+    }
+   }
+  }
+  if(live)seeking=null;
+  if(seeking){
+   for(let k=0;k<2;k++){
+    const v=d.cliffs[2+k];
+    if(v>360)seeking.bright[k]=true;
+    if(seeking.bright[k] && v>=85 && v<=295 && !seeking.found[k]){
+     mark(i,k?'Right rear dark':'Left rear dark');seeking.found[k]=true;
+    }
+   }
+  }
+ }
+ return {events,longest,markers:frames.size,turns};
+}
+let groups=[],list=[],selected=0,events=[],loadId=0;
+function node(name,txt,style){
+ const v=document.createElement(name);v.textContent=txt;
+ if(style)v.className=style;
+ return v;
+}
+function stat(txt,value){
+ const v=node('div','');
+ v.append(node('small',txt),node('b',value));return v;
+}
+function showSection(which){
+ const g=groups[which];list=g.samples;
+ const a=analyze(g);events=a.events;
+ el('stats').replaceChildren(stat('Body packets',list.length),stat('ID 0 frames',a.markers),stat('Reverses',a.turns),stat('Longest hold',a.longest?seconds(a.longest):'—'));
+ el('events').replaceChildren(...events.slice(0,240).map(({i,label})=>{
+  const b=node('button',fmt(list[i].t/1000,2)+' s · '+label);
+  b.onclick=()=>display(i);b.dataset.index=i;return b;
+ }));
+ if(events.length>240)el('events').append(node('p','Showing the first 240 changes. All samples remain available on the slider.'));
+ el('seek').max=list.length-1;
+ display(events.find(e=>e.label.startsWith('Reverse '))?.i??0);
+}
+function display(i){
+ if(!list.length)return;
+ selected=Math.min(Math.max(0,Math.round(i)),list.length-1);
+ const s=list[selected],d=s.d,a=s.decision,m=s.drive;
+ el('seek').value=selected;
+ el('clock').textContent=fmt(s.t/1000,2)+' s · packet '+d.seq;
+ for(const b of el('events').querySelectorAll('button'))b.classList.toggle('active',Number(b.dataset.index)===selected);
+ const unit=(v,u,d=1)=>Number.isFinite(v)?fmt(v,d)+' '+u:'—';
+ function item(k,main,detail){
+  const v=node('div','','item');
+  v.append(node('small',k),node('b',main),node('span',detail));return v;
+ }
+ const age=a?d.timestamp_ms-a.body_ms:null;
+ const marker=a?.fresh && a.marker;
+ const detail=marker?'ID 0 · '+(marker.paired?'paired with house':'print only'):(a?.seen && a?.fresh?clean(a.source):'No confirmed ID 0');
+ const target=a?.aim;
+ const aimNote=target?clean(target.source)+' · '+(target.rail_midpoint?'rail midpoint':'backplate')+' · '+unit(target.turn_remaining_rad*180/Math.PI,'°',2)+' remaining':'Only shown during the pivot and reverse.';
+ el('details').replaceChildren(
+  item('Action',a?clean(a.failure||a.next):clean(s.mode||s.d.safety_trip),a?'Packet age '+fmt(age,0)+' ms · frame '+a.frame+(a.fresh?'':' · stale'):'No recent docking decision'),
+  item('External power',unit(d.charger_volts,'V',3)+(powered(d)?' · on':' · unconfirmed'),(s.hold>0?seconds(s.hold)+' on power · ':'')+'flags '+(safe(d.battery_flags)?'0x'+d.battery_flags.toString(16):'—')+' · '+clean(d.safety_trip)),
+  item('Observation',detail,'Camera luma '+fmt(d.cam_luma)+' · '+clean(d.flashlight)),
+  item('Target relative to Vector',target?fmt(target.forward_mm)+' mm forward · '+fmt(target.left_mm)+' mm left':'Unavailable',aimNote),
+  item('Left / right tread travel',fmt(s.wheels[0])+' / '+fmt(s.wheels[1])+' mm',m?.type==='set_motors'?'Last write '+fmt(m.left,2)+' / '+fmt(m.right,2)+' · '+fmt(m.ttl_ms,0)+' ms':m?'Emergency stop':'No recent motor write'),
+  item('Left / right reflectance',d.cliffs[2]+' / '+d.cliffs[3]+' rear',d.cliffs[0]+' / '+d.cliffs[1]+' front')
+ );
+ paint();
+}
+function paint(){
+ if(!list.length)return;
+ const c=el('chart'),w=c.clientWidth,h=c.clientHeight;
+ const res=Math.min(2,window.devicePixelRatio||1);
+ c.width=Math.round(w*res);c.height=Math.round(h*res);
+ const ctx=c.getContext('2d');
+ ctx.scale(res,res);ctx.font='12px system-ui';
+ const high=Math.max(1,list.at(-1).ms-list[0].ms);
+ const x=s=>14+(s.ms-list[0].ms)*(w-28)/high;
+ const green='#006c60',blue='#324c90',rust='#ae491d';
+ function band(y,title,series,lo,hi){
+  const ny=v=>y+74-48*((v-lo)/Math.max(1,hi-lo));
+  ctx.fillStyle='#193633';ctx.textAlign='left';ctx.fillText(title,14,y+15);
+  ctx.fillStyle='#506765';ctx.textAlign='right';
+  ctx.fillText(fmt(lo,0)+' to '+fmt(hi,0),w-14,y+15);
+  ctx.strokeStyle='#ccd4ce';ctx.lineWidth=1;
+  ctx.beginPath();ctx.moveTo(14,ny(lo));ctx.lineTo(w-14,ny(lo));ctx.stroke();
+  for(const [color,field] of series){
+   ctx.strokeStyle=color;ctx.lineWidth=1.55;ctx.beginPath();
+   for(const [i,s] of list.entries()){
+    const xx=x(s),yy=ny(field(s));if(i)ctx.lineTo(xx,yy);else ctx.moveTo(xx,yy);
+   }
+   ctx.stroke();
+   const s=list[selected];ctx.beginPath();ctx.fillStyle=color;ctx.arc(x(s),ny(field(s)),3.3,0,Math.PI*2);ctx.fill();
+  }
+ }
+ band(7,'External power · V',[[rust,s=>s.d.charger_volts]],0,Math.max(6,...list.map(s=>s.d.charger_volts)));
+ band(98,'Rear reflectance',[[green,s=>s.d.cliffs[2]],[blue,s=>s.d.cliffs[3]]],0,Math.max(400,...list.map(s=>Math.max(...s.d.cliffs.slice(2)))));
+ const wave=list.flatMap(s=>s.wheels);
+ band(189,'Tread travel · mm',[[green,s=>s.wheels[0]],[blue,s=>s.wheels[1]]],Math.min(0,...wave),Math.max(2,...wave));
+ ctx.strokeStyle='#193633';ctx.lineWidth=1;ctx.beginPath();
+ const cur=x(list[selected]);
+ ctx.moveTo(cur,23);ctx.lineTo(cur,269);ctx.stroke();
+ ctx.fillStyle='#456460';
+ for(const [s,align] of [[list[0],'left'],[list.at(-1),'right']]){
+  ctx.textAlign=align;ctx.fillText(fmt(s.t/1000,2)+' s',align==='left'?14:w-14,287);
+ }
+}
+function importDoc(doc,label){
+ groups=openRecording(doc);
+ el('section').replaceChildren(...groups.map((g,i)=>new Option((i+1)+' · link '+g.link+' · '+fmt(g.samples[0].t/1000)+'–'+fmt(g.samples.at(-1).t/1000)+' s',String(i))));
+ const best=groups.reduce((a,b)=>a.samples.length>=b.samples.length?a:b);
+ const start=groups.indexOf(best);
+ el('section').value=String(start);
+ el('dashboard').hidden=false;el('guide').open=false;
+ el('notice').textContent=label+' · '+doc.rows.length+' records · '+groups.length+(groups.length===1?' section':' sections')+(doc.oldest>1?' · earlier records expired':'');
+ showSection(start);
+}
+el('open').onchange=async e=>{
+ const f=e.target.files[0];if(!f)return;
+ const token=++loadId;
+ e.target.value='';
+ el('notice').className='';el('dashboard').hidden=true;
+ groups=[];list=[];
+ try{
+  check(f.size<=16*1024*1024,'Select one export of up to 16 MiB.');
+  const txt=await f.text();
+  if(token!==loadId)return;
+  importDoc(JSON.parse(txt),f.name);
+ }catch(err){
+  if(token!==loadId)return;
+  groups=[];list=[];el('dashboard').hidden=true;
+  el('notice').className='bad';
+  el('notice').textContent=err instanceof SyntaxError?'The selected file is not valid JSON.':String(err.message).slice(0,180);
+ }
+};
+el('section').onchange=e=>showSection(Number(e.target.value));
+el('seek').oninput=e=>display(Number(e.target.value));
+el('prev').onclick=()=>display(selected-1);
+el('next').onclick=()=>display(selected+1);
+el('chart').onpointerdown=e=>{
+ const rect=e.target.getBoundingClientRect();
+ const x=Math.max(0,Math.min(1,(e.clientX-rect.left-14)/(rect.width-28)));
+ const target=list[0].ms+x*(list.at(-1).ms-list[0].ms);
+ let low=0,high=list.length-1;
+ while(low<high){
+  const m=(low+high)>>1;
+  if(list[m].ms<target)low=m+1;else high=m;
+ }
+ if(low && target-list[low-1].ms<list[low].ms-target)low--;
+ display(low);
+};
+window.addEventListener('resize',paint);
+</script>
+</body>
+</html>

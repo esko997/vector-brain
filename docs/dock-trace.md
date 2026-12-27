@@ -6,6 +6,10 @@ The record covers navigation, exploration, turns, and wheel commands. It include
 
 ## Inspect the evidence
 
+Open the [offline inspector](dock-trace.html) locally, then select the exported motion JSON. It runs in a browser with no server and no network access. Select a recording section, jump to a reverse, or step between body samples. The voltage and sensor plots include the recorded samples. The two encoder curves start at zero for each continuous section. A new hold after a power interruption cannot undo that interruption. Validate the first return separately.
+
+The page counts distinct fresh ID 0 frames. It marks each rear sensor’s first bright-to-dark change during a reverse. A dark band can be unrelated to the tray, so those marks alone do not prove correct entry.
+
 - Start with `decision` records around the transition from searching to approach, the turn and the reverse. Match `packet` and `body_ms` to a `sample` on the same connection. A reused `frame` with the same `frame_ms` is one observation. Look for `fresh`, `marker.paired`, `plaque` and `stripe`. A missing value means the controller had no such observation. The angular measurements use radians.
 - During the pivot and before electrical contact on the reverse, `aim` gives the controller’s fixed point relative to the current chassis. Positive `forward_mm` is ahead, positive `left_mm` is to the robot’s left. At the start of the reverse the target should be behind. A positive `turn_remaining_rad` means a left turn is needed to reach the commanded heading. During reverse the commanded heading stays fixed as the relative point moves. Compare those quantities at the turn, the first dark rear channel and the last unpowered packet. They are predictions from the pose estimate. A slip the controller missed can move the real robot without changing the prediction.
 - `aim.source` distinguishes a tray stripe, a paired print and house, and a house alone. `rail_midpoint` distinguishes the modeled midpoint from a fallback point on the backplate. No absolute robot position or map heading is required. The `link` on a decision follows the telemetry packet actually used, even across a socket replacement.
@@ -30,5 +34,7 @@ node scripts/test-dock-cycles.mjs target/release/vector-brain target/release/vec
   --body-rate --short-survey --check-trace --require-tag --field-tray --no-stripe \
   --sensor=half --contact-flicker
 ```
+
+Add `--trace-file=simulated-loss.json` to create a new recording for the offline inspector. The fixture refuses to overwrite an existing file. Omit `--contact-flicker` and choose a different filename to inspect an uninterrupted hold. For the latter the fixture checks 30 seconds on both clocks in the exported packets.
 
 The missing sample must be bracketed by powered samples, the return counter must stay unchanged and the motion record must agree with the receiving side.
