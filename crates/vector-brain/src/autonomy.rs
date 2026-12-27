@@ -103,7 +103,7 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
     // Multi-signal optical-flow wheel-slip detector (catches table-leg/rug snags in < 1s!)
     let mut slip_detector = vision::VisualSlipDetector::default();
     // 2-frame temporal confirmation for native_chevron to kill 1-frame flicker false positives
-    let mut charger_confirm: Option<(f32, u8)> = None;
+    let mut charger_confirm = crate::dock_evidence::ChargerFilter::default();
 
     // Frontier bookkeeping
     let mut frontier_blacklist: Vec<(f32, f32, Instant)> = Vec::new();
@@ -267,38 +267,12 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                     vision_frame_at = frame_at;
                     vision_stale_marked = false;
 
-                    // Gate charger detections by actual camera brightness:
-                    // - `visual_memory` requires real room illumination (`cam_luma >= 12.0`) so pitch-black
-                    //   frames with `Visor` on can NEVER false-match a dark charger template!
-                    // - `native_chevron` works down to `cam_luma >= 1.5` when `FullWhite` headlamp +
-                    //   10-bit shadow boost illuminates the charger icon in dim corners, or `>= 8.0` passively.
-                    let dark_noisy = if vres.charger_source == "visual_memory" {
-                        telem.cam_luma < 12.0
-                    } else if vres.charger_source == "apriltag" {
-                        false
-                    } else {
-                        telem.cam_luma < 8.0
-                            && !(telem.flashlight == FlashlightMode::FullWhite && telem.cam_luma >= 1.5)
-                    };
-                    let eligible = vres.charger_detected && !dark_noisy && !points_away
-                        && (!docking.requires_tag() || vres.charger_source == "apriltag");
-                    let confirmed_charger = if !eligible {
-                        charger_confirm = None;
-                        false
-                    } else if vres.charger_source == "apriltag" {
-                        charger_confirm = None;
-                        true
-                    } else {
-                        let streak = match charger_confirm {
-                            // Allow up to 0.40 cx shift between 5 FPS frames while spinning slowly during Searching
-                            Some((prev_cx, n)) if (prev_cx - vres.charger_cx_norm).abs() < 0.40 => {
-                                n.saturating_add(1)
-                            }
-                            _ => 1,
-                        };
-                        charger_confirm = Some((vres.charger_cx_norm, streak));
-                        streak >= 2
-                    };
+                    let sample_ms = ts.saturating_sub(frame_at.elapsed().as_millis() as u64);
+                    let observation = charger_confirm.observe(
+                        &vres, sample_ms, telem.cam_luma, telem.flashlight, docking.requires_tag(),
+                        telem.on_charger || points_away || docking.using_outward_view(),
+                    );
+                    let confirmed_charger = observation.confirmed;
 
                     let active_drive_mode = matches!(
                         *state.mode.read().await,
@@ -324,9 +298,9 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
                     let mut vis = state.vision.write().await;
                     vis.frame_seq = last_jpeg_seq;
                     vis.frame_pitch_rad = Some(image_pitch);
-                    vis.frame_ms = ts.saturating_sub(frame_at.elapsed().as_millis() as u64);
+                    vis.frame_ms = sample_ms;
                     vis.charger_detected = confirmed_charger;
-                    vis.charger_glimpse = eligible;
+                    vis.charger_glimpse = observation.glimpse;
                     vis.charger_cx_norm = if confirmed_charger { vres.charger_cx_norm } else { 0.0 };
                     vis.charger_size_norm = if confirmed_charger { vres.charger_size_norm } else { 0.0 };
                     vis.charger_dist_mm = if confirmed_charger { vres.charger_dist_mm } else { 0.0 };
@@ -401,7 +375,7 @@ pub async fn run_autonomy_loop(state: Arc<BrainState>) {
         if !vision_fresh && !vision_stale_marked {
             vision_stale_marked = true;
             let mut vis = state.vision.write().await;
-            charger_confirm = None;
+            charger_confirm = crate::dock_evidence::ChargerFilter::default();
             vis.charger_detected = false;
             vis.charger_glimpse = false;
             vis.tray = None;

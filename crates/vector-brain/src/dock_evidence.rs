@@ -1,5 +1,7 @@
 //! Evidence is updated by sensor samples. Controller ticks may reuse a sample,
 //! but cannot turn it into a second observation.
+mod confirmation;
+pub use confirmation::ChargerFilter;
 mod edges;
 pub(crate) use edges::paired_direction;
 use crate::charger_pose::ChargerPose3D;

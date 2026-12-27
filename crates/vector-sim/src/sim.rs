@@ -1208,23 +1208,6 @@ impl HardwareContactTracker {
     }
 }
 
-fn charger_detection_eligible(
-    charger_detected: bool,
-    charger_source: &str,
-    cam_luma: f32,
-    flashlight: FlashlightMode,
-    requires_tag: bool,
-) -> (bool, bool, bool) {
-    let dark_noisy = if charger_source == "apriltag" {
-        false
-    } else {
-        cam_luma < 10.0 && flashlight == FlashlightMode::Off
-    };
-    let tag_gated = requires_tag && charger_source != "apriltag";
-    let eligible = charger_detected && !dark_noisy && !tag_gated;
-    (eligible, dark_noisy, tag_gated)
-}
-
 fn should_score_docked(
     hardware_mode: bool,
     docked_success_ms: Option<u64>,
@@ -1296,7 +1279,7 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
     let mut had_lock = false;
     let mut vis = VisionOverlay::default();
     let mut flashlight = FlashlightMode::Off;
-    let mut charger_confirm: Option<(f32, u8)> = None;
+    let mut charger_confirm = vector_brain::dock_evidence::ChargerFilter::default();
     let mut slip_detector = vision::VisualSlipDetector::default();
     let mut latest_fp = None;
     // Camera pipeline latency queue: `(deliver_tick, rgb, gray, luma, cam_pitch)`
@@ -1814,34 +1797,16 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
                     &rgb, &gray, SIM_W, SIM_H, frame_pitch, &map.charger_keyframes,
                 )
             };
-            let (eligible, dark_noisy, tag_gated) = charger_detection_eligible(
-                vres.charger_detected,
-                vres.charger_source,
-                cam_luma,
-                flashlight,
-                docking.requires_tag(),
+            let observation = charger_confirm.observe(
+                &vres, vis.frame_ms, cam_luma, flashlight, docking.requires_tag(),
+                on_charger || docking.using_outward_view(),
             );
-            if tag_gated && vres.charger_detected && !dark_noisy {
+            if observation.rejected_by_id {
                 if let Some(pd) = hw_diag.as_mut().and_then(|d| d.paired_diag.as_mut()) {
                     pd.non_tag_blocked_by_requires_tag += 1;
                 }
             }
-            let confirmed = if !eligible {
-                charger_confirm = None;
-                false
-            } else if vres.charger_source == "apriltag" {
-                charger_confirm = None;
-                true
-            } else {
-                let streak = match charger_confirm {
-                    Some((prev_cx, n)) if (prev_cx - vres.charger_cx_norm).abs() < 0.40 => {
-                        n.saturating_add(1)
-                    }
-                    _ => 1,
-                };
-                charger_confirm = Some((vres.charger_cx_norm, streak));
-                streak >= 2
-            };
+            let confirmed = observation.confirmed;
 
             let wheels_active = cmd.0.abs() + cmd.1.abs() >= 0.45 && now_ms <= cmd.4;
             let visual_slip = slip_detector.update(
@@ -1853,7 +1818,7 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
             );
 
             vis.charger_detected = confirmed;
-            vis.charger_glimpse = eligible;
+            vis.charger_glimpse = observation.glimpse;
             vis.charger_cx_norm = if confirmed { vres.charger_cx_norm } else { 0.0 };
             vis.charger_size_norm = if confirmed { vres.charger_size_norm } else { 0.0 };
             vis.charger_dist_mm = if confirmed { vres.charger_dist_mm } else { 0.0 };
@@ -3352,23 +3317,16 @@ mod tests {
         );
         let v_1 = vision::analyze_rgb_gray(&rgb_1, &gray_1, SIM_W, SIM_H, 0.0, &[]);
         assert!(v_1.charger_detected && v_1.charger_source != "apriltag");
-        let (elig_1, _, gated_1) = charger_detection_eligible(
-            v_1.charger_detected,
-            v_1.charger_source,
-            luma_1,
-            FlashlightMode::FullWhite,
-            ctrl.requires_tag(),
+        let mut filter = vector_brain::dock_evidence::ChargerFilter::default();
+        let wrong = filter.observe(
+            &v_1, 200, luma_1, FlashlightMode::FullWhite, ctrl.requires_tag(), false,
         );
-        assert!(!elig_1 && gated_1, "non-apriltag fallback must be gated once requires_tag is true");
+        assert!(!wrong.glimpse && wrong.rejected_by_id, "gated non-apriltag fallback");
 
-        // 3. Valid apriltag frame passes even with flashlight Off & low luma (matching autonomy.rs).
-        let (elig_ok, dark_ok, gated_ok) = charger_detection_eligible(
-            v_ok.charger_detected,
-            v_ok.charger_source,
-            luma_ok.min(5.0),
-            FlashlightMode::Off,
-            ctrl.requires_tag(),
+        // Valid ID 0 can still confirm a dim frame with the light off.
+        let valid = filter.observe(
+            &v_ok, 400, luma_ok.min(5.0), FlashlightMode::Off, ctrl.requires_tag(), false,
         );
-        assert!(elig_ok && !dark_ok && !gated_ok);
+        assert!(valid.confirmed && !valid.rejected_by_id);
     }
 }
