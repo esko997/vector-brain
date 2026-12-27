@@ -1370,7 +1370,7 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
             if eff_l.abs() > 0.05 || eff_r.abs() > 0.05 {
                 wheels_moving_this_tick = true;
             }
-            let seat_pulse_scale = if final_stage == "seating_apron" && (ml + mr) < -0.10 {
+            let seat_pulse_scale = if matches!(final_stage.as_str(), "seating_apron" | "seating_ramp") && (ml + mr) < -0.10 {
                 hw.and_then(|h| h.ramp_model.as_ref())
                     .and_then(|rp| rp.seat_model.as_ref())
                     .map_or(1.0, |sp| {
@@ -1598,7 +1598,7 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
             trajectory.push((true_x, true_y));
         }
 
-        if final_stage == "seating_apron" && wheels_moving_this_tick {
+        if matches!(final_stage.as_str(), "seating_apron" | "seating_ramp") && wheels_moving_this_tick {
             if let Some(sp) = hw
                 .and_then(|h| h.ramp_model.as_ref())
                 .and_then(|rp| rp.seat_model.as_ref())
@@ -2456,7 +2456,7 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
 
         if cfg.trace && (tick % 5 == 0 || act.log.is_some()) {
             println!(
-                "t={:4.1}s mode={:?} stg={} pos=({:.0},{:.0}) yaw={:+.0}deg det={} gl={} src={} cx={:+.2} d={:.0} p3={} slip={} cmd=({:+.2},{:+.2}) log={:?}",
+                "t={:4.1}s mode={:?} stg={} pos=({:.0},{:.0}) yaw={:+.0}deg det={} gl={} src={} cx={:+.2} d={:.0} p3={} slip={} ir={:?} power={:.2} cmd=({:+.2},{:+.2}) log={:?}",
                 now_ms as f32 / 1000.0,
                 mode,
                 final_stage,
@@ -2470,6 +2470,8 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
                 vis.charger_dist_mm,
                 vis.charger_pose_3d.map(|p| format!("({:.0},{:+.0})", p.forward_mm, p.lateral_mm)).unwrap_or_else(|| "-".into()),
                 vis.visual_slip,
+                telem.cliffs,
+                telem.charger_volts,
                 cmd.0,
                 cmd.1,
                 act.log.as_ref().map(|l| l.1.as_str()).unwrap_or("")

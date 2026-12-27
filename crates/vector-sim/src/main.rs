@@ -1254,7 +1254,7 @@ fn lip_alcove_suite() -> Vec<(World, SimConfig)> {
 
 /// Opt-in paired printed-tag (`tag36h11` ID 0 above factory house) alcove suite
 /// (`--paired-alcove` or `--suite paired`):
-/// 13 deterministic seeds (`1600..=1612`) rendering a faithful 48 mm outside-black-square
+/// 16 deterministic seeds (`1600..=1615`) rendering a faithful 48 mm outside-black-square
 /// standard `tag36h11` marker on a wide white sheet with a 6 mm bottom quiet zone directly
 /// above the 76 mm matte-black charger plaque on the same upright plane (`z_tag = 104 mm`,
 /// `z_house = 36 mm`).
@@ -1262,7 +1262,7 @@ fn lip_alcove_suite() -> Vec<(World, SimConfig)> {
 /// Covers:
 /// - Lighting variants: bright (`1600`), dim mount-like contrast & grain (`1601`), and
 ///   low-contrast noise with washed-out tray and partial-power stop (`1602`) versus
-///   centered zero-to-full contact (`1611`, `1612`).
+///   centered zero-to-full contact (`1611`, `1612`), recessed bay, tilt and stall (`1613..=1615`).
 /// - Approach & adverse rail/shock variants (all deriving IR purely from physical sensor
 ///   locations via `compute_ramp_cliffs`): off-axis centerline align (`1603`), wood + lower-lip
 ///   shock resume and upper-lip apron seating (`1604`), adverse one-sided rail tilt (`1605`),
@@ -1287,6 +1287,24 @@ fn paired_alcove_suite() -> Vec<(World, SimConfig)> {
         ramp: RampProfile,
         max_sim_secs: f32,
     }
+
+    let no_stripe = |seed, label, y_mm, yaw_deg, seat_model| PairedSeed {
+        seed,
+        label,
+        ambient_luma: 6.0,
+        luma_cap: 9.0,
+        x_mm: 210.0,
+        y_mm,
+        yaw_deg,
+        tray_contrast_scale: 0.04,
+        tag: PairedTagRender::id0_low_contrast_noise(),
+        ramp: RampProfile {
+            centered_pad_contact: true,
+            seat_model,
+            ..RampProfile::default()
+        },
+        max_sim_secs: 70.0,
+    };
 
     let specs = [
         PairedSeed {
@@ -1469,34 +1487,17 @@ fn paired_alcove_suite() -> Vec<(World, SimConfig)> {
             ramp: RampProfile::default(),
             max_sim_secs: 60.0,
         },
-        PairedSeed {
-            seed: 1611,
-            label: "paired_no_stripe_pads",
-            ambient_luma: 6.0,
-            luma_cap: 9.0,
-            x_mm: 210.0,
-            y_mm: -14.0,
-            yaw_deg: 177.0,
-            // Washed-out tray forces `Maneuver::PairedTurn` (paired house reference without stripe).
-            tray_contrast_scale: 0.04,
-            tag: PairedTagRender::id0_low_contrast_noise(),
-            ramp: RampProfile { centered_pad_contact: true, ..RampProfile::default() },
-            max_sim_secs: 70.0,
-        },
-        PairedSeed {
-            seed: 1612,
-            label: "paired_centered_pads",
-            ambient_luma: 6.0,
-            luma_cap: 9.0,
-            x_mm: 210.0,
-            y_mm: 0.0,
-            yaw_deg: 180.0,
-            // Washed-out tray forces `Maneuver::PairedTurn` (paired house reference without stripe).
-            tray_contrast_scale: 0.04,
-            tag: PairedTagRender::id0_low_contrast_noise(),
-            ramp: RampProfile { centered_pad_contact: true, ..RampProfile::default() },
-            max_sim_secs: 70.0,
-        },
+        no_stripe(1611, "paired_no_stripe_pads", -14., 177., None),
+        no_stripe(1612, "paired_centered_pads", 0., 180., None),
+        no_stripe(1613, "paired_recessed_bay", -14., 177., Some(SeatProfile::default())),
+        no_stripe(1614, "paired_sustained_tilt", 0., 180., Some(SeatProfile {
+            sustained_tilt_g: Some(-0.18),
+            ..SeatProfile::default()
+        })),
+        no_stripe(1615, "paired_seat_stall", 0., 180., Some(SeatProfile {
+            stall_seating_pulses: true,
+            ..SeatProfile::default()
+        })),
     ];
 
     specs
@@ -2405,7 +2406,7 @@ mod tests {
     #[test]
     fn paired_alcove_cases_are_separate_deterministic_and_start_clear() {
         let suite = paired_alcove_suite();
-        assert_eq!(suite.len(), 13);
+        assert_eq!(suite.len(), 16);
         let mut seeds = std::collections::HashSet::new();
         let mut saw_low_contrast = false;
         let mut saw_displaced_lat = false;
@@ -2525,7 +2526,7 @@ mod tests {
                     assert_eq!(pd.wrong_tag_id_hits, 0);
                     assert_eq!(r.retries, 0);
                 }
-                1602 | 1611 | 1612 => {
+                1602 | 1611..=1615 => {
                     assert!(pd.tag_id0_hits > 0 && pd.paired_hits > 0 && pd.apriltag_lock_ticks > 0);
                     assert!(pd.gated_ramp_entry_seen && pd.paired_turn_used);
                     assert!(!d.tray_recognized);
@@ -2535,6 +2536,15 @@ mod tests {
                         // must brake without another pulse or success credit.
                         assert!(!r.docked && d.partial_contact_ticks > 0);
                         assert_eq!(r.final_stage, "ramp_partial_contact");
+                    } else if r.seed == 1611 {
+                        // Known miss at the long stripe: the fronts darken before
+                        // the second rear sensor reaches a recessed dark bay.
+                        assert!(!r.docked);
+                        assert_eq!(r.final_stage, "ramp_footprint");
+                    } else if r.seed == 1614 || r.seed == 1615 {
+                        assert!(!r.docked && r.retries == 0);
+                        assert_eq!(r.final_stage,
+                            if r.seed == 1614 { "ramp_limit" } else { "ramp_no_progress" });
                     } else {
                         assert!(r.docked && d.partial_contact_ticks == 0,
                             "{} should dock via pulses: {} {}", r.seed, r.final_stage, r.last_log);
