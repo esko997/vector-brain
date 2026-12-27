@@ -4,7 +4,7 @@
 
 use crate::dock_evidence::{
     pivot_error, rail_aim, tray_pose, ContactDwell, Maneuver, PoseEvidence, StandoffViews,
-    TurnAim, LENS_AHEAD_MM, STAGING_LEAD_MM,
+    TurnAim, LENS_AHEAD_MM, STAGING_BAND_MM, STAGING_LEAD_MM,
 };
 use crate::map::{normalize_angle, SpatialMap};
 use crate::state::{AutonomyMode, VisionOverlay};
@@ -865,7 +865,7 @@ impl DockingController {
                 // opposite sides of the entry window on successive frames.
                 if let Some(p) = stripe.filter(|_| cx.abs() <= 0.21 && est_dist <= 246.0) {
                     let off = pivot_error(p);
-                    if off.abs() > 11.0 {
+                    if off.abs() > STAGING_BAND_MM {
                         if self.align_maneuvers >= 3 {
                             self.reset();
                             return failed_stop("tray_off_axis");

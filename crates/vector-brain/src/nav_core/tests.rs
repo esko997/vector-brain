@@ -815,6 +815,7 @@ fn agreeing_images_must_also_support_the_same_maneuver() {
 #[test]
 fn fitted_tray_at_real_standoffs_distinguishes_the_two_entries() {
     for (tx, tz, lat, phi, expected) in [
+        (0.0, 218.0, 0.0, 0.0, DockStage::Spinning180),
         (32.0, 218.6, -12.5, -0.10, DockStage::AlignCenterline),
         (24.9, 178.2, 10.9, -0.20, DockStage::Spinning180),
     ] {

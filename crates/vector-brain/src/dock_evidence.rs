@@ -121,7 +121,10 @@ pub(crate) const LENS_AHEAD_MM: f32 = 34.0;
 
 /// The measured pivot translated about 6-9 mm during a half turn. A
 /// little lead also leaves room to steer before the rear reaches the ramp.
-pub(crate) const STAGING_LEAD_MM: f32 = 12.0;
+pub(crate) const STAGING_LEAD_MM: f32 = 10.0;
+/// Include a centered approach plus a small measurement margin on either
+/// side. Rejecting a centered tray causes repeated retreats on a straight run.
+pub(crate) const STAGING_BAND_MM: f32 = 14.0;
 pub(crate) fn pivot_error(p: ChargerPose3D) -> f32 {
     p.lateral_mm - LENS_AHEAD_MM * p.normal_yaw_rad.sin() - STAGING_LEAD_MM
 }
