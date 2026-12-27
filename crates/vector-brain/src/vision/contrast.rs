@@ -1,6 +1,7 @@
 //! Contrast-limited adaptive histogram equalization for a second ID 0
 //! lookup. A stationary burst cuts noise but does not increase contrast.
-//! Keep the original pixels for mapping, the house, the tray and the CNN.
+//! This equalization only proposes a code. Measure the plaque separately
+//! and keep the original pixels for mapping, the tray and the CNN.
 
 /// Interpolate between the centres of the two closest 40-pixel tiles.
 fn axis(p: usize, tiles: usize) -> (usize, usize, u32) {

@@ -240,11 +240,29 @@ pub(super) fn shadow_pair(
             && (p.forward_mm > 246.
                 || crate::dock_evidence::paired_direction(t.quad, *p, pitch).is_some())
     };
-    let p = tag::guided_house(&raised, 320, 240, pitch, t.corners_px, t.dist_mm)
+    // Compare independent resamplings of the same exposure. They must
+    // agree on where the backplate is, but cannot vote twice for a turn.
+    let p = tag::guided_house(&avg, 320, 240, pitch, t.corners_px, t.dist_mm).filter(valid)?;
+    let other = tag::guided_house(&raised, 320, 240, pitch, t.corners_px, t.dist_mm)
         .filter(valid)
         .or_else(|| {
-            tag::guided_house(&avg, 320, 240, pitch, t.corners_px, t.dist_mm).filter(valid)
+            let mut raw = img.to_luma8();
+            for v in raw.as_mut() {
+                *v = (*v as f32 * gain).round() as u8;
+            }
+            let q = measured.map(|(x, y)| (1.25 * x, 1.25 * y));
+            let mut p = tag::guided_house(&raw, 400, 300, pitch, q, t.dist_mm)?;
+            p.corners_px = p.corners_px.map(|(x, y)| (0.8 * x, 0.8 * y));
+            p.reproj_err_px *= 0.8;
+            valid(&p).then_some(p)
         })?;
+    if (p.tx_mm - other.tx_mm).abs() > 3.
+        || (p.tz_mm - other.tz_mm).abs() > 7.
+        || (p.lateral_mm - other.lateral_mm).abs() > 11.
+        || (p.normal_yaw_rad - other.normal_yaw_rad).abs() > 0.065
+    {
+        return None;
+    }
     t.contrast_recovered = true;
     t.paired = true;
     Some((t, p))
