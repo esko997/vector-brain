@@ -330,6 +330,22 @@ pub struct PairedDiagnostics {
     pub checking_ramp_ticks: u32,
     pub seating_ramp_pulses: u32,
     pub max_tag_bit_errors: u32,
+    /// Distinct stationary frames at the turnover, for replay against
+    /// simulator truth. This data is never presented to the controller.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub standoffs: Vec<StandoffSample>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub reverses: Vec<Pose2D>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct StandoffSample {
+    pub truth: Pose2D,
+    pub frame: u64,
+    pub pitch: Option<f32>,
+    pub plaque: vector_brain::charger_pose::ChargerPose3D,
+    pub tag: vector_brain::state::DetectedTagUi,
+    pub turn: bool,
 }
 
 /// Per-seed diagnostics emitted only when `RampProfile.lip_model` is `Some(...)` (`--lip-alcove`).
@@ -2396,6 +2412,25 @@ pub fn run_homing_dock_trial(world: &World, cfg: &SimConfig) -> TrialResult {
                     latest_fp.as_ref(),
                     &mut map,
                 );
+                if let Some(pd) = hw_diag.as_mut().and_then(|d| d.paired_diag.as_mut()) {
+                    let truth = Pose2D { x_mm: true_x, y_mm: true_y, yaw_rad: true_yaw };
+                    let turn = before != DockStage::Spinning180 && docking.stage == DockStage::Spinning180;
+                    if (turn || a.dock_stage == Some("confirming_standoff"))
+                        && pd.standoffs.last().is_none_or(|f| f.frame != vis.frame_seq)
+                    {
+                        if let (Some(plaque), Some(tag)) = (vis.charger_pose_3d,
+                            vis.detected_tags.iter().find(|t| t.id == 0 && t.paired))
+                        {
+                            pd.standoffs.push(StandoffSample {
+                                truth, frame: vis.frame_seq, pitch: vis.frame_pitch_rad,
+                                plaque, tag: tag.clone(), turn,
+                            });
+                        }
+                    }
+                    if before == DockStage::Spinning180 && docking.stage == DockStage::BackingOntoDock {
+                        pd.reverses.push(truth);
+                    }
+                }
                 had_lock |= docking.stage == DockStage::Approaching;
                 if before == DockStage::Approaching && docking.stage == DockStage::Searching {
                     approach_losses += 1;
