@@ -2,6 +2,8 @@
 
 Open **Map → Activity → Recent motion → Save JSON** on the running brain. The export contains the latest 8,192 records across drives in this process. The button works even if the body has gone offline. A saved HTML map has no link to the live recorder.
 
+A bookmark to `/map#motion` opens the Activity tab at Recent motion. The Android cockpit links there from Activity. Opening the page does not read the trace or start a download. On older brains choose Activity and look for Recent motion.
+
 The record covers navigation, exploration, turns, and wheel commands. It includes 45 seconds of settling after motion, so a sustained contact can be checked after the wheels stop. A loss of power in charging mode reopens capture. Quiet periods can have gaps. On a typical return, 20 body packets, 10 motor writes and 10 decisions per second give about three minutes of history before older entries expire. Export promptly. A brain restart clears the buffer. The [journey log](map-routes.md) and [range surveys](range-survey.md) keep their usual, separate retention.
 
 ## Inspect the evidence

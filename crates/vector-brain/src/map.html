@@ -225,7 +225,7 @@ footer{font-size:12px;color:var(--sub);padding:16px 0}
     <p id="since" class="sub"></p>
     <small id="coverage"></small>
     <small>Distance comes from wheel movement and pose changes. Stuck counts include wheel stalls and blocked movement. Dock failures are shown separately.</small>
-    <div class="stack smallgap" id="tracePanel" hidden>
+    <div class="stack smallgap" id="tracePanel" role="region" aria-label="Recent motion" tabindex="-1" hidden>
      <div class="spread"><b>Recent motion</b><button id="traceSave" class="thin">Save JSON</button></div>
      <small>Wheel commands, sensor readings and docking decisions from this session. Recordings stay in memory for up to 8,192 entries. No images or audio.</small>
      <small id="traceStatus" role="status"></small>
@@ -979,6 +979,15 @@ function exportCsv(rows,name){
  a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),2000)
 }
 el('tracePanel').hidden=Boolean(offline);
+// A bookmark can reveal the recorder. Only a tap on Save JSON reads it.
+function revealMotion(){
+ if(offline||location.hash!=='#motion'||!S.j)return;
+ S.tab='events';view('map');
+ const panel=el('tracePanel');
+ panel.focus({preventScroll:true});
+ panel.scrollIntoView({block:'center'})
+}
+window.addEventListener('hashchange',revealMotion);
 el('traceSave').onclick=async()=>{
  if(offline||el('traceSave').disabled)return;
  el('traceSave').disabled=true;
@@ -1110,7 +1119,8 @@ async function refresh(){
   if(first||reset)fit();
   if(S.view==='tour')tour();else if(S.tab==='events')events();
   if(rangeMode())loadRanges();
-  telemetry();status();draw()
+  telemetry();status();draw();
+  if(first)revealMotion()
  }catch(err){
   if(id!==requestId)return;
   S.online=false;S.error='Map unavailable. '+err.message;invalidate();
