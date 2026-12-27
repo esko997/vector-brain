@@ -106,6 +106,17 @@ pub fn suite() -> Vec<(World, SimConfig)> {
 /// gyro bias, the installation of the marker and image delivery separately.
 /// The matched-pose suites intentionally correlate several of these terms.
 pub fn varied(batch: u32) -> Vec<(World, SimConfig)> {
+    starts(batch, None)
+}
+
+/// Keep the outward-facing half of the varied grid. Generate the other
+/// half too so all jitter, yaw and hardware draws retain their old seeds.
+pub fn outbound(batch: u32, target_mm: u16) -> Vec<(World, SimConfig)> {
+    assert!((250..=500).contains(&target_mm));
+    starts(batch, Some(target_mm))
+}
+
+fn starts(batch: u32, target_mm: Option<u16>) -> Vec<(World, SimConfig)> {
     use crate::render::SimpleRng;
     let base = crate::field_tray::suite();
     // Preserve the published batch zero. Keep any additional groups
@@ -123,7 +134,10 @@ pub fn varied(batch: u32) -> Vec<(World, SimConfig)> {
         cfg.seed = first_seed + i as u64;
         cfg.scenario = "varied_approach".into();
         let departing = i % 2 == 0;
-        cfg.start_x_mm = if departing { 444. } else { 298. } + 18. * rng.signed();
+        // The original 444 mm starts model a 440 mm rollout with
+        // 4 mm of coast. Hold the same offset at shorter distances.
+        let start = if departing { f32::from(target_mm.unwrap_or(440)) + 4. } else { 298. };
+        cfg.start_x_mm = start + 18. * rng.signed();
         cfg.start_y_mm = 32. * rng.signed();
         cfg.start_yaw_rad = (if departing { 0. } else { 180. } + 5. * rng.signed()).to_radians();
         cfg.left_wheel_scale = 1. + 0.04 * rng.signed();
@@ -146,7 +160,9 @@ pub fn varied(batch: u32) -> Vec<(World, SimConfig)> {
         tag.roll_rad = (1.5 * rng.signed()).to_radians();
         tag.plaque_illum_scale = 0.36 + 0.10 * rng.signed();
         tag.contrast_scale = 0.8 + 0.12 * rng.signed();
-        tests.push((world, cfg));
+        if departing || target_mm.is_none() {
+            tests.push((world, cfg));
+        }
     }
     tests
 }
@@ -187,6 +203,30 @@ pub(crate) fn stamp(jpeg: &mut Vec<u8>, seq: u64, acquired_ms: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shorter_outbound_poses_preserve_heading_noise_and_drivetrain() {
+        let all = varied(91);
+        let old = outbound(91, 440);
+        let near = outbound(91, 300);
+        assert_eq!((all.len(), old.len(), near.len()), (72, 36, 36));
+        for ((a, b), c) in all.iter().step_by(2).zip(&old).zip(&near) {
+            let (a, b, c) = (&a.1, &b.1, &c.1);
+            assert_eq!(a.start_x_mm, b.start_x_mm);
+            assert!((b.start_x_mm - c.start_x_mm - 140.).abs() < 0.001);
+            for p in [b, c] {
+                assert_eq!(p.seed, a.seed);
+                assert_eq!(p.start_y_mm, a.start_y_mm);
+                assert_eq!(p.start_yaw_rad, a.start_yaw_rad);
+                assert!(p.start_yaw_rad.abs() < 0.09);
+                assert_eq!(p.left_wheel_scale, a.left_wheel_scale);
+                assert_eq!(p.right_wheel_scale, a.right_wheel_scale);
+                assert_eq!(p.gyro_bias_dps, a.gyro_bias_dps);
+                assert_eq!(p.camera_delay_ticks, a.camera_delay_ticks);
+                assert_eq!(p.hardware.as_ref().unwrap().luma_cap, a.hardware.as_ref().unwrap().luma_cap);
+            }
+        }
+    }
 
     #[test]
     fn stacking_requires_quiet_encoders_a_recent_frame_and_the_same_light() {

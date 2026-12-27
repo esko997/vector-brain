@@ -1843,6 +1843,13 @@ fn main() {
         args.get(i+1).and_then(|s| s.parse::<u32>().ok())
             .expect("--varied-batch requires an unsigned integer")
     });
+    let rollout = args.iter().position(|s| s == "--outbound-mm").map(|i| {
+        assert!(args.iter().any(|s| s == "--varied-approach"),
+            "--outbound-mm requires --varied-approach");
+        args.get(i + 1).and_then(|s| s.parse::<u16>().ok())
+            .filter(|d| (250..=500).contains(d))
+            .expect("--outbound-mm requires a distance from 250 to 500 mm")
+    });
     let pivot = args.iter().position(|s| s == "--pivot-profile").map(|i| {
         assert!(args.iter().any(|s| s == "--varied-approach"),
             "--pivot-profile requires --varied-approach");
@@ -1850,7 +1857,10 @@ fn main() {
             .expect("--pivot-profile requires lower, median or upper")
     });
     let mut suite = if args.iter().any(|s| s == "--varied-approach") {
-        let mut scenarios = stream::varied(batch.unwrap_or(0));
+        let mut scenarios = match rollout {
+            Some(d) => stream::outbound(batch.unwrap_or(0), d),
+            None => stream::varied(batch.unwrap_or(0)),
+        };
         if let Some(profile) = pivot {
             for (_, cfg) in &mut scenarios {
                 cfg.scenario = profile.name().into();
@@ -2002,7 +2012,7 @@ fn main() {
     let elapsed = t0.elapsed().as_secs_f32();
 
     if let Some(w) = args.windows(2).find(|w| w[0] == "--report") {
-        let report = serde_json::json!({
+        let mut report = serde_json::json!({
             "schema": 1,
             "detector": if args.iter().any(|a| a == "--cnn") { "cnn" } else { "native" },
             "contact_dwell_ms": vector_brain::dock_evidence::DWELL_MS,
@@ -2017,6 +2027,9 @@ fn main() {
             "require_tag": args.iter().any(|s| s == "--require-tag"),
             "trials": results,
         });
+        if let Some(d) = rollout {
+            report["outbound_mm"] = d.into();
+        }
         std::fs::write(&w[1], serde_json::to_vec_pretty(&report).unwrap()).expect("write trial report");
     }
 

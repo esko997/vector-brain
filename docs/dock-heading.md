@@ -67,3 +67,16 @@ target/release/vector-sim --varied-approach --varied-batch 1 --pivot-profile med
 ```
 
 The optional `lower`, `median` and `upper` profiles vary the right-to-left encoder travel ratio on counter-rotation while preserving the difference of the two speeds. The three ratios are 1.16, 1.20 and 1.24 for a left turn and 1.20, 1.24 and 1.29 for a right turn. They approximate a sample of 47 half turns. A physical tread can slip. A change in encoder position gives no independent measurement of chassis translation.
+
+## Isolating the distance at the end of rollout
+
+The normal 72 starts mix 36 starts facing away from the dock and 36 closer starts facing toward it. Comparing those halves would change heading, trial seed and distance together. Use the same batch with each outbound target to keep the 36 matching outward-facing starts.
+
+```sh
+for mm in 300 360 440; do
+  target/release/vector-sim --varied-approach --varied-batch 91 --outbound-mm "$mm" \
+    --require-tag --stack --sensor=quarter --report "out-$mm.json"
+done
+```
+
+The argument is the target before coasting, from 250 to 500 mm. Every start adds 4 mm of coast and the original ±18 mm variation. At 440 mm the per-trial results should reproduce the even seeds of the original batch. Pair on seed, preserve timeouts, and compare electrical contact, snags and missed searches separately. Each run starts after the rollout and exercises the visual return. Use the scheduled loopback body to check the actual departure, transition into the scan and recharge.
