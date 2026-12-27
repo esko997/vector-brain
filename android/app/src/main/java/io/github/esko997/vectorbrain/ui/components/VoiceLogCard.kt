@@ -173,7 +173,7 @@ fun AutonomyAndVoiceCard(
                     )
                     if (schedule.isShortSurveyEnabled) {
                         StatusPill(
-                            text = "Short Survey (~44cm)",
+                            text = ScheduleLogic.SHORT_SURVEY_BADGE,
                             tone = PillTone.Ok,
                         )
                         if (schedule.isShortRequireTagEnabled) {
@@ -273,13 +273,13 @@ fun AutonomyAndVoiceCard(
                                             ),
                                         )
                                         Text(
-                                            text = "Short survey (~44 cm outbound)",
+                                            text = ScheduleLogic.SHORT_SURVEY_OPTION_LABEL,
                                             color = CockpitColors.Text,
                                             fontSize = 12.sp,
                                         )
                                     }
                                     Text(
-                                        text = "After guarded charger departure (~44 cm or less), request home right away instead of roaming. Bounds the outbound leg only, not docking maneuvers. Saving preserves Auto Map on/off.",
+                                        text = ScheduleLogic.SHORT_SURVEY_OPTION_HINT,
                                         color = CockpitColors.Muted,
                                         fontSize = 11.sp,
                                         modifier = Modifier.padding(start = 12.dp),
@@ -299,19 +299,17 @@ fun AutonomyAndVoiceCard(
                                             ),
                                         )
                                         Text(
-                                            text = "Require charger tag 0",
+                                            text = ScheduleLogic.SHORT_REQUIRE_TAG_LABEL,
                                             color = CockpitColors.Text,
                                             fontSize = 12.sp,
                                         )
                                     }
-                                    if (shortRequireTagDraft) {
-                                        Text(
-                                            text = "Short surveys only. Mount ID 0 above the charger. If a scan misses the tag, Vector stops away from power. Changes apply at the next launch.",
-                                            color = CockpitColors.Warn,
-                                            fontSize = 11.sp,
-                                            modifier = Modifier.padding(start = 12.dp),
-                                        )
-                                    }
+                                    Text(
+                                        text = ScheduleLogic.SHORT_REQUIRE_TAG_HINT,
+                                        color = if (shortRequireTagDraft) CockpitColors.Warn else CockpitColors.Muted,
+                                        fontSize = 11.sp,
+                                        modifier = Modifier.padding(start = 12.dp),
+                                    )
                                 }
                             }
                             Row(

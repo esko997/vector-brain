@@ -18,6 +18,14 @@ data class RechargeDisplay(
 )
 
 object ScheduleLogic {
+    const val SHORT_SURVEY_BADGE = "Short Survey"
+    const val SHORT_SURVEY_OPTION_LABEL = "Short survey · return after rollout"
+    const val SHORT_SURVEY_OPTION_HINT =
+        "Returns after clearing the base instead of roaming. Rollout distance varies by brain version and tag setting; docking maneuvers may take more space. Saving preserves Auto Map on/off."
+    const val SHORT_REQUIRE_TAG_LABEL = "Require charger tag 0"
+    const val SHORT_REQUIRE_TAG_HINT =
+        "Short surveys only. Tag ID 0 must be mounted above the charger; rollout distance varies by brain version. If a scan misses the tag, Vector can stop off power. Changes apply at the next launch."
+
     /**
      * Only show the short survey option when the server explicitly advertises the
      * `short_survey` boolean field on its schedule payload.
@@ -65,8 +73,8 @@ object ScheduleLogic {
         val end = String.format(Locale.US, "%02d", schedule.endHour)
         val silentTag = if (schedule.silentNightMode) "Silent" else "Audible"
         val surveyTag = when {
-            schedule.isShortSurveyEnabled && schedule.isShortRequireTagEnabled -> " · Short survey (~44cm, tag 0 req)"
-            schedule.isShortSurveyEnabled -> " · Short survey (~44cm)"
+            schedule.isShortSurveyEnabled && schedule.isShortRequireTagEnabled -> " · Short survey (tag 0 req)"
+            schedule.isShortSurveyEnabled -> " · Short survey"
             else -> ""
         }
         val activeTag = if (activeRunScheduled) " · ACTIVE RUN" else ""

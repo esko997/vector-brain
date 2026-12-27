@@ -65,12 +65,14 @@ class ScheduleLogicTest {
         assertTrue(supportedOn.supportsShortSurvey)
         assertTrue(supportedOn.isShortSurveyEnabled)
         val summary = ScheduleLogic.formatSummaryLine(supportedOn, activeRunScheduled = true)
-        assertTrue(summary.contains("Short survey (~44cm)"))
+        assertTrue(summary.contains("Short survey"))
+        assertFalse(summary.contains("44"))
         assertTrue(summary.contains("ACTIVE RUN"))
         assertTrue(summary.contains("runs: 3"))
 
         val toast = ScheduleLogic.formatSaveToast(supportedOn)
         assertTrue(toast.contains("short survey"))
+        assertFalse(toast.contains("44"))
     }
 
     @Test
@@ -99,9 +101,28 @@ class ScheduleLogicTest {
 
         // Summary & toast surface tag 0 requirement when short survey + require tag are both enabled
         val summary = ScheduleLogic.formatSummaryLine(newSched, activeRunScheduled = false)
-        assertTrue(summary.contains("tag 0 req"))
+        assertTrue(summary.contains("Short survey (tag 0 req)"))
+        assertFalse(summary.contains("44"))
         val toast = ScheduleLogic.formatSaveToast(newSched)
         assertTrue(toast.contains("tag 0 req"))
+        assertFalse(toast.contains("44"))
+
+        // Labels, badges, and settings copy must never promise a fixed 44 cm rollout distance
+        val allCopy = listOf(
+            ScheduleLogic.SHORT_SURVEY_BADGE,
+            ScheduleLogic.SHORT_SURVEY_OPTION_LABEL,
+            ScheduleLogic.SHORT_SURVEY_OPTION_HINT,
+            ScheduleLogic.SHORT_REQUIRE_TAG_LABEL,
+            ScheduleLogic.SHORT_REQUIRE_TAG_HINT,
+        )
+        assertTrue(allCopy.none { it.contains("44") })
+        val surveyHintLower = ScheduleLogic.SHORT_SURVEY_OPTION_HINT.lowercase()
+        assertTrue(surveyHintLower.contains("clearing the base"))
+        assertTrue(surveyHintLower.contains("varies"))
+        val tagHintLower = ScheduleLogic.SHORT_REQUIRE_TAG_HINT.lowercase()
+        assertTrue(tagHintLower.contains("tag id 0"))
+        assertTrue(tagHintLower.contains("off power"))
+        assertTrue(tagHintLower.contains("varies"))
     }
 
     @Test
