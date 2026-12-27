@@ -14,4 +14,16 @@ Clients can check the battery_reading capability. The /api/status battery object
 
 A non-null warning takes precedence over a numeric estimate. Values in priority order are short, shutdown, overheat, charger_overheat and low. The legacy state can be unknown when present charge is uncertain. Clients talking to an older server should also treat off-dock voltage as a held sample. Neither the percent nor the est_runtime_mins field provides a reliable travel budget.
 
-A full-float indication is an inference for display. It cannot establish pack voltage under motor load. Scheduled departures require a real charging reading and confirmed external power. Disconnected, ambiguous and warning states are ineligible. This leaves manual control and the configured schedule unchanged.
+A full-float indication is an inference for display. It cannot establish pack voltage under motor load. Starting a schedule or resuming after a restart requires an active charging measurement at or above the configured minimum. Every launch requires five seconds of verified charger power, a fresh sample, stationary treads, clear floor, no touch or button press, no warnings and a valid supply. Neither the last off-dock sample nor an assumed full charge can start a run.
+
+## A second short survey after charge cutoff
+
+The [published charging timer](https://github.com/os-vector/wire-os-victor/blob/048f827435891ad9112b22a59c8dee4ae24be41f/robot/syscon/src/analog.cpp#L22-L24) counts five minutes above its high threshold. On arrival a high reading can end charging immediately. A short trip can also preserve the previous timer. [Heat or a disable command can cause disconnection](https://github.com/os-vector/wire-os-victor/blob/048f827435891ad9112b22a59c8dee4ae24be41f/robot/syscon/src/analog.cpp#L466-L531). This is why the disconnected flag cannot identify a completed recharge by itself.
+
+Only for an enabled [short survey](short-survey.md) that has just returned successfully, the same running controller may use the following observed sequence for the next launch.
+
+1. The robot remains motionless on 4.5–5.5 V external power. The controller samples active charge with flags 3 at 4.075–4.25 V for at least 285 seconds. The reported voltage must vary by at least 1 mV. A lower reading restarts the high interval.
+2. The controller then observes flags 5 and the expected 3.52–3.61 V floating supply for at least 30 seconds. The schedule compares its minimum to the **lowest measured high voltage**. The battery display still reports the present supply state. The configured interval, time window and failure limit all still apply.
+3. This evidence expires 30 minutes after cutoff. Both host and body time must advance. Sample gaps over 350 ms, wheel movement, invalid flags, safety warnings, loss of power or connection, a change of control, a schedule edit or a restart discard the evidence. It is never saved to disk. Ordinary active charging can still qualify later.
+
+This is a conservative inference from a sequence of sampled readings, with no direct measurement of available energy under load. A brief return with immediate cutoff or a single unchanging high reading may leave the schedule waiting for active charge. To prevent future runs, disable the schedule. Use Stop for motion already underway.

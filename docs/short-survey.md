@@ -6,6 +6,8 @@ In a short survey the robot records the outbound leg as usual. Once both treads 
 
 The charger supplies an origin for the map. Both the body and host clocks must advance on fresh powered samples for five seconds before the controller credits a return. The independent test below requires 30 seconds of uninterrupted contact. A successful schedule counter alone does not qualify a field trial.
 
+[Charging evidence](battery-status.md) determines whether the next scheduled launch can proceed. A first launch needs active charging. After a successful short survey, the same process can use a continuously observed recharge for a limited period after cutoff. A schedule edit clears this history. Disable the schedule to prevent future launches and use Stop to interrupt motion.
+
 ## Isolated loopback test
 
 Build both release binaries and run the test with Node.js 22 or newer. The test creates a temporary private map and uses only loopback sockets. It launches its own brain process with an isolated configuration. It cannot attach to an existing robot. The two-cycle option takes a little over 20 real minutes, including the production interval between launches.
@@ -14,11 +16,17 @@ Build both release binaries and run the test with Node.js 22 or newer. The test 
 cargo build --release --locked -p vector-brain -p vector-sim
 node scripts/test-dock-cycles.mjs target/release/vector-brain target/release/vector-sim --short-survey --two-cycles --trace
 node scripts/test-dock-cycles.mjs target/release/vector-brain target/release/vector-sim --power-check --trace
+node scripts/test-dock-cycles.mjs target/release/vector-brain target/release/vector-sim --short-survey --stop-on-exit --trace
+node scripts/test-dock-cycles.mjs target/release/vector-brain target/release/vector-sim --short-survey --two-cycles --cutoff --trace
+node scripts/test-dock-cycles.mjs target/release/vector-brain target/release/vector-sim --short-survey --two-cycles --cutoff --cancel-recharge --trace
 target/release/vector-sim --survey-approach --report /tmp/vector-survey.json
 ```
 
 - With `--short-survey` the pack remains above the low threshold throughout the outbound leg. The script requires a distinct short-survey return for each launch.
-- Without that option a synthetic low reading initiates homing. Use `--power-check` to start with a simulated floating supply, a high reading while disconnected, then a below-threshold charging reading. Only a measured adequate charging sample may start the first run. The subsequent drive presents a held high battery voltage together with the low-power flag.
+- Add `--stop-on-exit` to a single short survey to send an emergency stop mid-rollout and verify five seconds with no further drive.
+- Add `--cutoff` to two short surveys to model 30 seconds of low charge, five minutes of varying high readings, then a floating supply. The second launch must record that it used charge history.
+- Add `--cancel-recharge` to that cutoff test to send a stop after the supply floats. The schedule stays enabled. The fixture checks for zero new motion until ten seconds past the next launch time.
+- Without `--short-survey` a synthetic low reading initiates homing. Use `--power-check` to start with a simulated floating supply, a high reading while disconnected, then a below-threshold charging reading. Only a measured adequate charging sample may start the first run. The subsequent drive presents a held high battery voltage together with the low-power flag.
 - `--no-stripe` weakens the visible tray stripe from the beginning. The second leg of `--two-cycles` always has a weak stripe. The house and tag remain available. `--trace` prints state changes and motor requests.
 - The simulator encodes a stamped JPEG for each requested frame. The fixture estimates camera position from the axle, delivers frames late and simulates tread imbalance, range, IMU, reflectance and contact. Timing varies with scheduling and camera delivery. The simulated contact footprint is provisional. The fixture makes no claim about the real battery, motor response, floor or charge rate.
 

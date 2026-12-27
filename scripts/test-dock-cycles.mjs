@@ -18,11 +18,15 @@ const stripe = !options.includes('--no-stripe');
 const powerCheck = options.includes('--power-check');
 const short = options.includes('--short-survey');
 const cutoff = options.includes('--cutoff');
+const cancel = options.includes('--cancel-recharge');
+const stopExit = options.includes('--stop-on-exit');
 if(cutoff && !(short && two))throw Error('--cutoff needs --short-survey --two-cycles');
+if(cancel && !cutoff)throw Error('--cancel-recharge needs --cutoff');
+if(stopExit && (!short || two))throw Error('--stop-on-exit needs a single --short-survey');
 const firstReadyMs = powerCheck ? 13500 : 5000;
 if (!simPath || typeof WebSocket === 'undefined' ||
-    options.some(o => !['--two-cycles', '--trace', '--no-stripe', '--power-check', '--short-survey', '--cutoff'].includes(o))) {
-  throw Error('node scripts/test-dock-cycles.mjs BRAIN SIM [--two-cycles] [--no-stripe] [--power-check] [--short-survey] [--cutoff] [--trace]');
+    options.some(o => !['--two-cycles', '--trace', '--no-stripe', '--power-check', '--short-survey', '--cutoff', '--cancel-recharge', '--stop-on-exit'].includes(o))) {
+  throw Error('node scripts/test-dock-cycles.mjs BRAIN SIM [--two-cycles] [--no-stripe] [--power-check] [--short-survey] [--cutoff [--cancel-recharge]] [--stop-on-exit] [--trace]');
 }
 
 for (const path of [brainPath, simPath]) accessSync(resolve(path), constants.X_OK);
@@ -73,6 +77,7 @@ const t = {
   imu:{accel_g:[-1,0,0],gyro_dps:[0,0,0]},safety_trip:'none',emotion:'happy',
   cam_luma:7,flashlight:'off',cliff_gray_mask:0,cliff_mask:0
 };
+let stopping=false, brakeAt=0, cancelled=false;
 let mode = 'idle', last, frame=0, now, cmd={}, until=0, nextFrame=0;
 let departures=0, onSince=started, launches=[], completed=0, chargeConfirmed=0;
 let x=0,y=0,yaw=0,pitch=-.082,omega=0, left=0,right=0, turnBack=false;
@@ -96,7 +101,9 @@ function command({data}) {
   if(c.type==='emergency_stop' || c.type==='set_motors'){
     cmd=c;
     until=Date.now()+(c.ttl_ms||0);
+    if(stopping && !brakeAt && c.type==='emergency_stop')brakeAt=Date.now();
     if(c.left||c.right) {
+      if(brakeAt || cancelled)fail(Error('Motion after stop'));
       if(t.on_charger && Date.now()-onSince < (departures ? 30000 : firstReadyMs)) {
         fault=Error('Drive before verified launch');
       }
@@ -247,6 +254,49 @@ async function test() {
       if(['dock','nav','safety','battery','schedule'].includes(l.kind))log(l.message);
     }
     const {schedule,dock_stats:d}=status;
+    if(stopExit && departures===1 && !stopping && x>=145) {
+      assert.equal(mode,'curious_roam');
+      assert.ok(d.active_run_scheduled && !stage && !t.on_charger && x<220);
+      stopping=true;
+      assert.equal((await api('command',{type:'emergency_stop'})).ok,true);
+      log('Sent stop during rollout',pos());
+      continue;
+    }
+    if(stopping) {
+      assert.equal(mode,'idle');
+      assert.equal(d.active_run_scheduled,false);
+      assert.equal(schedule.completed_runs,0);
+      assert.equal(d.attempts,0);
+      assert.equal(schedule.enabled,true);
+      if(!brakeAt && x>240)throw Error('No emergency brake during rollout');
+      if(brakeAt && Date.now()-brakeAt>=5000) {
+        assert.ok(x<240 && !t.on_charger && departures===1);
+        log('Passed stop during rollout, no new motion in five seconds',pos());
+        return;
+      }
+      if(Date.now()-started>30000)throw Error('No emergency stop observed');
+      await pause(80);
+      continue;
+    }
+    if(cancel && !cancelled && chargeConfirmed===1 && now-onSince>=375000) {
+      assert.equal(mode,'charging');
+      assert.equal(t.battery_flags,5);
+      assert.equal((await api('command',{type:'emergency_stop'})).ok,true);
+      cancelled=true;
+      log('Revoked measured recharge on the floating supply');
+    }
+    if(cancelled && now-launches[0]>1210000) {
+      assert.equal(mode,'charging');
+      assert.equal(schedule.enabled,true);
+      assert.equal(schedule.short_survey,true);
+      assert.equal(schedule.completed_runs,1);
+      assert.equal(d.active_run_scheduled,false);
+      assert.equal(departures,1);
+      assert.equal(fromCutoff,false);
+      assert.ok(t.on_charger && t.battery_flags===5);
+      log('Passed canceled recharge beyond the next launch time');
+      return;
+    }
     if(schedule.consecutive_dock_failures || (departures>completed && !d.active_run_scheduled && d.last_result!=='docked' && schedule.completed_runs===completed)) {
       throw Error('Interrupted or failed: '+JSON.stringify([d,status.logs.slice(-4)]));
     }
@@ -269,6 +319,7 @@ async function test() {
     if(!departures && Date.now()-started>firstReadyMs+9000)throw Error('Did not launch: '+JSON.stringify(status.logs.slice(-4)));
     await pause(mode==='charging' && now-onSince>40000?500:80);
   }
+  assert.ok(!stopExit && !cancel, 'Missed the planned cancellation');
   if(two) assert.ok(launches[1]-launches[0]>=1199000);
   if(short)assert.equal(fromCutoff,cutoff,'Check which battery evidence authorized the launch');
   log('Passed',completed,'simulated cycle(s) with verified power.');
