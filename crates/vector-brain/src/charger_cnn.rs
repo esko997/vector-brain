@@ -9,7 +9,7 @@
 //!   Linear(216 -> 1) + Sigmoid                    -> prob     (217 params)
 //!
 //! Zero C++ / ONNX Runtime dependencies: compiles cleanly into static `x86_64-unknown-linux-musl`
-//! binaries and runs a full multi-scale frame scan in ~2-4 ms!
+//! binaries. Use the dock_replay example to time whole frames on the target machine.
 
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -168,6 +168,97 @@ pub fn extract_patch_24(
     Some(out)
 }
 
+// Pack output channels together once per frame. All channels see the same
+// input scalar, so LLVM can evaluate them in parallel without changing the
+// accumulation order used by the reference/training implementation.
+struct Filters<const I: usize, const O: usize> {
+    weights: [[[f32; O]; 9]; I],
+    bias: [f32; O],
+}
+
+impl<const I: usize, const O: usize> Filters<I, O> {
+    fn pack(w: &[f32], b: &[f32]) -> Self {
+        let mut weights = [[[0.0; O]; 9]; I];
+        for input in 0..I {
+            for k in 0..9 {
+                for out in 0..O {
+                    weights[input][k][out] = w[(out * I + input) * 9 + k];
+                }
+            }
+        }
+        Self {
+            weights,
+            bias: b.try_into().expect("validated bias"),
+        }
+    }
+
+    #[inline(always)]
+    fn apply<const W: usize, const H: usize>(
+        &self,
+        x: &[[f32; I]; W],
+        y: &mut [[f32; O]; H],
+        side: usize,
+    ) {
+        let step = side / 2;
+        for (p, pixel) in y.iter_mut().enumerate() {
+            let row = p / step * 2;
+            let col = p % step * 2;
+            let mut acc = self.bias;
+            for i in 0..I {
+                for ky in usize::from(row == 0)..3 {
+                    let base = (row + ky - 1) * side + col;
+                    for kx in usize::from(col == 0)..3 {
+                        let sample = x[base + kx - 1][i];
+                        let coeff = &self.weights[i][ky * 3 + kx];
+                        for o in 0..O {
+                            acc[o] += sample * coeff[o];
+                        }
+                    }
+                }
+            }
+            *pixel = acc.map(|v| v.max(0.0));
+        }
+    }
+}
+
+struct Scanner<'a> {
+    first: Filters<1, C1_OUT>,
+    second: Filters<C1_OUT, C2_OUT>,
+    third: Filters<C2_OUT, C3_OUT>,
+    model: &'a ChargerCnn,
+}
+
+impl<'a> Scanner<'a> {
+    fn new(m: &'a ChargerCnn) -> Self {
+        Self {
+            first: Filters::pack(&m.c1_w, &m.c1_b),
+            second: Filters::pack(&m.c2_w, &m.c2_b),
+            third: Filters::pack(&m.c3_w, &m.c3_b),
+            model: m,
+        }
+    }
+
+    fn logit(&self, patch: &[f32; PATCH_LEN]) -> f32 {
+        let mut h1 = [[0.0; C1_OUT]; 144];
+        let mut h2 = [[0.0; C2_OUT]; 36];
+        let mut h3 = [[0.0; C3_OUT]; 9];
+        self.first.apply(&patch.map(|v| [v]), &mut h1, 24);
+        self.second.apply(&h1, &mut h2, 12);
+        self.third.apply(&h2, &mut h3, 6);
+        let mut score = self.model.fc_b;
+        for channel in 0..C3_OUT {
+            for (p, pixel) in h3.iter().enumerate() {
+                score += pixel[channel] * self.model.fc_w[channel * 9 + p];
+            }
+        }
+        score
+    }
+}
+
+fn probability(logit: f32) -> f32 {
+    1.0 / (1.0 + (-logit.clamp(-30.0, 30.0)).exp())
+}
+
 impl ChargerCnn {
     pub fn is_valid(&self) -> bool {
         self.c1_w.len() == C1_OUT * 9
@@ -299,7 +390,7 @@ impl ChargerCnn {
         for i in 0..FC_IN {
             logit += h3[i] * self.fc_w[i];
         }
-        let prob = 1.0 / (1.0 + (-logit.clamp(-30.0, 30.0)).exp());
+        let prob = probability(logit);
         (logit, prob)
     }
 
@@ -358,6 +449,7 @@ impl ChargerCnn {
     ) -> Option<(f32, usize, usize, usize)> {
         let enh_integ = build_integral(enh_gray, w, h);
         // Geometric scale pyramid from 16px (~1.1m) up to 124px (~8cm nose-to-dock!)
+        let scan = Scanner::new(self);
         let scales = [16usize, 21, 28, 36, 48, 64, 84, 108, 128];
         let y_min = h / 6;
         let y_max_lim = (h * 97) / 100;
@@ -368,18 +460,20 @@ impl ChargerCnn {
             if s + 4 >= w || y_min + s > y_max_lim {
                 continue;
             }
-            let stride = (s / 3).max(5);
-            let mut peaks: [(f32, usize, usize); 3] = [(0.0, 0, 0); 3];
+            // The learned peak can be narrower than a third of the box.
+            // Keep tiny windows bounded for CPU latency on the robot's LAN.
+            let stride = (s / 5).max(4);
+            let mut peaks: [(f32, usize, usize); 3] = [(f32::NEG_INFINITY, 0, 0); 3];
 
             let mut y0 = y_min;
             while y0 + s <= y_max_lim {
                 let mut x0 = 2usize;
                 while x0 + s <= w - 2 {
                     if let Some(patch) = extract_patch_24(&enh_integ, w, h, x0, y0, s) {
-                        let p = self.predict(&patch);
-                        if p > 0.35 && p > peaks[2].0 {
+                        let p = scan.logit(&patch);
+                        if p > peaks[2].0 && probability(p) > 0.35 {
                             let dup = peaks.iter().position(|pk| {
-                                pk.0 > 0.0
+                                pk.0.is_finite()
                                     && (pk.1 as isize - x0 as isize).abs() < (s as isize / 2)
                                     && (pk.2 as isize - y0 as isize).abs() < (s as isize / 2)
                             });
@@ -409,10 +503,12 @@ impl ChargerCnn {
             ];
             let step = (stride / 3).max(2);
             for &(cp, cx0, cy0) in &peaks {
-                if cp < 0.35 {
+                if !cp.is_finite() {
                     continue;
                 }
-                let mut fp_best = 0.0f32;
+                // The fine lattice may skip its own coarse winner. Keep it,
+                // ranking by logit to avoid ties when sigmoid rounds to 1.0.
+                let mut fp_best = cp;
                 let mut rx0 = cx0;
                 let mut ry0 = cy0;
                 let mut rs = s;
@@ -429,7 +525,7 @@ impl ChargerCnn {
                         let mut fx = rx_lo;
                         while fx <= rx_hi {
                             if let Some(patch) = extract_patch_24(&enh_integ, w, h, fx, fy, fs) {
-                                let p = self.predict(&patch);
+                                let p = scan.logit(&patch);
                                 if p > fp_best {
                                     fp_best = p;
                                     rx0 = fx;
@@ -443,7 +539,7 @@ impl ChargerCnn {
                     }
                 }
 
-                if fp_best < 0.40 {
+                if probability(fp_best) < 0.40 {
                     continue;
                 }
 
@@ -483,7 +579,7 @@ impl ChargerCnn {
             }
         }
 
-        best
+        best.map(|(logit, x, y, s)| (probability(logit), x, y, s))
     }
 }
 
@@ -515,5 +611,31 @@ mod tests {
         }
         let p = loaded.predict(&patch);
         assert!(p.is_finite() && p >= 0.0 && p <= 1.0);
+    }
+
+    #[test]
+    fn packed_scan_matches_reference_logits() {
+        let mut seed = 37_u32;
+        let mut random = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed as f32 / u32::MAX as f32 - 0.5) * 0.52
+        };
+        let mut weights = |len| (0..len).map(|_| random()).collect();
+        let m = ChargerCnn {
+            c1_w: weights(C1_OUT * 9),
+            c1_b: weights(C1_OUT),
+            c2_w: weights(C2_OUT * C1_OUT * 9),
+            c2_b: weights(C2_OUT),
+            c3_w: weights(C3_OUT * C2_OUT * 9),
+            c3_b: weights(C3_OUT),
+            fc_w: weights(FC_IN),
+            fc_b: -0.17,
+            threshold: 0.88,
+        };
+        let scan = Scanner::new(&m);
+        for _ in 0..32 {
+            let patch = std::array::from_fn(|_| random() * 10.);
+            assert_eq!(scan.logit(&patch), m.forward_logit(&patch).0);
+        }
     }
 }
