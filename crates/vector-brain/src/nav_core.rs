@@ -394,6 +394,7 @@ pub struct DockingController {
     last_head_pitch: Option<f32>,
     rev_start_enc: Option<[i32; 2]>,
     roll_brake: Option<RollBrake>,
+    confirmed_tray: bool,
     rechecked_ramp: bool,
     rev_max_mm: f32,
     rev_trim: f32,
@@ -445,6 +446,7 @@ impl Default for DockingController {
             last_head_pitch: None,
             rev_start_enc: None,
             roll_brake: None,
+            confirmed_tray: false,
             rechecked_ramp: false,
             rev_max_mm: 270.0,
             rev_trim: 0.0,
@@ -1037,6 +1039,9 @@ impl DockingController {
                     } else {
                         None
                     };
+                    // Only a successful pair of stripe observations can
+                    // corroborate the ramp footprint during the reverse.
+                    self.confirmed_tray = sight.is_some() && stripe.is_some();
                     self.turn_aim = sight.and_then(|p| TurnAim::from_plaque(
                         (pose.x_mm, pose.y_mm), pose.yaw_rad, p, p.reproj_err_px <= 1.6,
                     ));
@@ -1347,7 +1352,7 @@ impl DockingController {
                 // A second bump is possible as the chassis pitches onto
                 // the level pad. Do not resume on a single dark channel,
                 // an unconfirmed turn, or a wheel dragging against a rail.
-                let ramp = !self.rechecked_ramp && self.turn_aim.is_some()
+                let ramp = self.confirmed_tray && !self.rechecked_ramp && self.turn_aim.is_some()
                     && (55.0..=225.0).contains(&rev_traveled_mm)
                     && (24.0..=120.0).contains(&(self.last_seen_dist - rev_traveled_mm))
                     && rev_yaw_deflect.abs() < 0.08

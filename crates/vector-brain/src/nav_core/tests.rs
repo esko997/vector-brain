@@ -895,6 +895,7 @@ fn known_ramp(distance: f32, travel: f32, rear: [u16; 2]) -> (DockingController,
         stage: DockStage::BackingOntoDock,
         turn_aim: TurnAim::from_plaque((0., 0.), 0., plaque, true),
         last_seen_dist: distance,
+        confirmed_tray: true,
         rev_start_enc: Some([0, 0]),
         ..Default::default()
     };
@@ -944,7 +945,7 @@ fn a_bump_at_either_lip_needs_two_stationary_packets_after_braking() {
 
 #[test]
 fn ambiguous_ramp_impact_must_never_resume_reverse() {
-    for case in 0..14 {
+    for case in 0..15 {
         let (mut c, mut t) = known_ramp(222., 171., [263, 100]);
         let mut v = VisionOverlay::default();
         let a = step(&mut c, 800, &t, &v);
@@ -967,6 +968,7 @@ fn ambiguous_ramp_impact_must_never_resume_reverse() {
                 10 => t.seq = 10,
                 11 => t.timestamp_ms = 1000,
                 12 => c.last_seen_dist = 305.,
+                13 => c.confirmed_tray = false,
                 _ => t.cliff_mask = 8,
             }
             let a = step(&mut c, ms, &t, &v);
@@ -999,4 +1001,13 @@ fn sustained_rail_tilt_requests_guarded_pullout_instead_of_waiting_for_level() {
         let a = step(&mut c, 1100, &t, &v);
         assert!(a.stop_motors && a.motors.is_none());
     }
+}
+
+#[test]
+fn plaque_alone_cannot_authorize_a_reverse_restart_on_dark_ground() {
+    let (mut c, t) = known_ramp(218., 142., [152, 134]);
+    c.confirmed_tray = false;
+    let a = step(&mut c, 800, &t, &VisionOverlay::default());
+    assert!(a.stop_motors && a.motors.is_none());
+    assert_eq!(c.stage, DockStage::RetryPullout);
 }
