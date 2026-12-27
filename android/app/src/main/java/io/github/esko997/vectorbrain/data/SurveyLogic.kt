@@ -154,9 +154,52 @@ object SurveyLogic {
     }
 
     /**
-     * Summarizes a retained survey trip's optional `status` (commit c45fa23 shape) into
-     * measured pre-snap dx/dy magnitude and yaw, interrupted reason, pending, or unknown
-     * without implying ground-truth verification.
+     * Returns true ONLY when the trip matches the brain's measuredReturn rule:
+     * `return_check.reason == "settled_contact"` with all three explicit finite
+     * `dx_mm`, `dy_mm`, and `dyaw_rad` values.
+     */
+    fun isMeasuredReturnTrip(trip: SurveyTrip): Boolean =
+        summarizeTrip(trip).state == TripReturnState.Measured
+
+    /**
+     * Filters projected endpoints AFTER all-window distinct trip counts (`tripsWithin30Mm`)
+     * have already been computed across every trip in the window, retaining all-window support.
+     */
+    fun filterProjectedPoints(
+        allWindowPoints: List<ProjectedRangePoint>,
+        trips: List<SurveyTrip>,
+        onlyRepeated: Boolean = false,
+        onlyMeasuredTrips: Boolean = false,
+        selectedTripId: Long? = null,
+    ): List<ProjectedRangePoint> {
+        val measuredIds = if (onlyMeasuredTrips) {
+            trips.asSequence().filter { isMeasuredReturnTrip(it) }.map { it.id }.toSet()
+        } else {
+            null
+        }
+        return allWindowPoints.filter { pt ->
+            (!onlyRepeated || pt.tripsWithin30Mm >= 2) &&
+                (measuredIds == null || pt.tripId in measuredIds) &&
+                (selectedTripId == null || pt.tripId == selectedTripId)
+        }
+    }
+
+    fun filterTrips(
+        trips: List<SurveyTrip>,
+        onlyMeasuredTrips: Boolean,
+    ): List<SurveyTrip> = if (onlyMeasuredTrips) {
+        trips.filter { isMeasuredReturnTrip(it) }
+    } else {
+        trips
+    }
+
+    /**
+     * Summarizes a retained survey trip's optional `status` (commit c45fa23 shape) strictly
+     * matching the brain's measuredReturn rule:
+     * - ONLY `return_check.reason == "settled_contact"` AND explicit finite `dx_mm`, `dy_mm`,
+     *   and `dyaw_rad` count as `Measured`.
+     * - Any non-`settled_contact` return reason is `Interrupted` and never displays a stale residual.
+     * - Missing/incomplete residuals under `settled_contact` or missing `status` are `Unknown`.
      */
     fun summarizeTrip(trip: SurveyTrip): TripReturnSummary {
         val status = trip.status
@@ -170,66 +213,79 @@ object SurveyLogic {
                 viewCount = trip.views.size,
                 departedMs = null,
                 state = TripReturnState.Unknown,
-                headline = "Return status unknown (not recorded)",
-                detail = "Server or archive did not report trip return status.",
+                headline = "Return status unknown",
+                detail = "No trip return status recorded.",
             )
         }
 
         if (returnCheck == null) {
             val detail = if (samplingReason != null) {
-                "Sampling ended (${formatReason(samplingReason)}); awaiting continuous dock contact."
+                "Sampling ended (${formatReason(samplingReason)}); awaiting settled contact."
             } else {
-                "Sampling active or awaiting settled dock contact."
+                "Awaiting settled dock contact."
             }
             return TripReturnSummary(
                 tripId = trip.id,
                 viewCount = trip.views.size,
                 departedMs = status.departedMs.takeIf { it > 0L },
                 state = TripReturnState.Pending,
-                headline = "Return pending — no settled contact yet",
+                headline = "Return pending",
                 detail = detail,
                 samplingEndReason = samplingReason,
             )
         }
 
-        val residual = returnCheck.residual
-        if (residual != null &&
-            residual.dxMm.isFinite() &&
-            residual.dyMm.isFinite() &&
-            residual.dyawRad.isFinite()
-        ) {
-            val mag = hypot(residual.dxMm.toDouble(), residual.dyMm.toDouble()).toFloat()
-            val yawDeg = Math.toDegrees(residual.dyawRad.toDouble()).toFloat()
-            val magText = String.format(Locale.US, "%.0f", mag)
-            val dxText = formatSignedMm(residual.dxMm)
-            val dyText = formatSignedMm(residual.dyMm)
-            val yawText = formatSignedDeg(yawDeg)
-            val endPart = samplingReason?.let { " · sampling ended: ${formatReason(it)}" } ?: ""
+        if (returnReason == "settled_contact") {
+            val residual = returnCheck.residual
+            val dx = residual?.dxMm
+            val dy = residual?.dyMm
+            val dyaw = residual?.dyawRad
+            if (dx != null && dy != null && dyaw != null &&
+                dx.isFinite() && dy.isFinite() && dyaw.isFinite()
+            ) {
+                val mag = hypot(dx.toDouble(), dy.toDouble()).toFloat()
+                val yawDeg = Math.toDegrees(dyaw.toDouble()).toFloat()
+                val magText = String.format(Locale.US, "%.0f", mag)
+                val dxText = formatSignedMm(dx)
+                val dyText = formatSignedMm(dy)
+                val yawText = formatSignedDeg(yawDeg)
+                val endPart = samplingReason?.let { " · ended: ${formatReason(it)}" } ?: ""
+                return TripReturnSummary(
+                    tripId = trip.id,
+                    viewCount = trip.views.size,
+                    departedMs = status.departedMs.takeIf { it > 0L },
+                    state = TripReturnState.Measured,
+                    headline = "Estimated offset at contact: $magText mm (dx $dxText, dy $dyText mm · yaw $yawText°)",
+                    detail = "Pose at first contact$endPart · includes slip & contact footprint; does not verify docking or charge.",
+                    magnitudeMm = mag,
+                    dxMm = dx,
+                    dyMm = dy,
+                    dyawDeg = yawDeg,
+                    samplingEndReason = samplingReason,
+                    returnReason = returnReason,
+                )
+            }
             return TripReturnSummary(
                 tripId = trip.id,
                 viewCount = trip.views.size,
                 departedMs = status.departedMs.takeIf { it > 0L },
-                state = TripReturnState.Measured,
-                headline = "Pre-snap diff: $magText mm (dx $dxText, dy $dyText mm · yaw $yawText°)",
-                detail = "Return: ${formatReason(returnReason ?: "settled_contact")}$endPart · pre-correction pose difference (includes slip & contact footprint, not verification).",
-                magnitudeMm = mag,
-                dxMm = residual.dxMm,
-                dyMm = residual.dyMm,
-                dyawDeg = yawDeg,
+                state = TripReturnState.Unknown,
+                headline = "Return status unknown",
+                detail = "Settled contact lacked complete dx/dy/yaw offset.",
                 samplingEndReason = samplingReason,
                 returnReason = returnReason,
             )
         }
 
         if (returnReason != null) {
-            val endPart = samplingReason?.let { "Sampling ended: ${formatReason(it)} · " } ?: ""
+            val endPart = samplingReason?.let { "Ended: ${formatReason(it)} · " } ?: ""
             return TripReturnSummary(
                 tripId = trip.id,
                 viewCount = trip.views.size,
                 departedMs = status.departedMs.takeIf { it > 0L },
                 state = TripReturnState.Interrupted,
-                headline = "Interrupted (${formatReason(returnReason)}) — no return measurement",
-                detail = "${endPart}Return check ended without a pre-snap pose difference.",
+                headline = "Interrupted (${formatReason(returnReason)})",
+                detail = "${endPart}No contact offset recorded.",
                 samplingEndReason = samplingReason,
                 returnReason = returnReason,
             )
@@ -241,7 +297,7 @@ object SurveyLogic {
             departedMs = status.departedMs.takeIf { it > 0L },
             state = TripReturnState.Unknown,
             headline = "Return status unknown",
-            detail = "No usable return check reason or residual recorded.",
+            detail = "No return reason or complete contact offset recorded.",
             samplingEndReason = samplingReason,
         )
     }

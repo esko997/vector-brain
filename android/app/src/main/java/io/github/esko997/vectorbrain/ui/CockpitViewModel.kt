@@ -81,6 +81,7 @@ data class CockpitUiState(
     val surveyError: String? = null,
     val showSurveyRanges: Boolean = false,
     val surveyOnlyRepeated: Boolean = false,
+    val surveyOnlyMeasuredTrips: Boolean = false,
     val surveyForwardOffsetMm: Float = 0f,
     val selectedSurveyPointId: String? = null,
     val selectedSurveyTripId: Long? = null,
@@ -144,6 +145,7 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
                 surveyLoading = false,
                 surveyError = null,
                 showSurveyRanges = false,
+                surveyOnlyMeasuredTrips = false,
                 selectedSurveyPointId = null,
                 selectedSurveyTripId = null,
             )
@@ -195,6 +197,7 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
                 surveyLoading = false,
                 surveyError = null,
                 showSurveyRanges = false,
+                surveyOnlyMeasuredTrips = false,
                 selectedSurveyPointId = null,
                 selectedSurveyTripId = null,
             )
@@ -867,6 +870,21 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
 
     fun setSurveyOnlyRepeated(onlyRepeated: Boolean) {
         _ui.update { it.copy(surveyOnlyRepeated = onlyRepeated) }
+    }
+
+    fun setSurveyOnlyMeasuredTrips(onlyMeasured: Boolean) {
+        _ui.update { cur ->
+            val keepTrip = if (onlyMeasured && cur.selectedSurveyTripId != null) {
+                val trip = cur.survey?.survey?.trips?.firstOrNull { it.id == cur.selectedSurveyTripId }
+                if (trip != null && SurveyLogic.isMeasuredReturnTrip(trip)) cur.selectedSurveyTripId else null
+            } else {
+                cur.selectedSurveyTripId
+            }
+            cur.copy(
+                surveyOnlyMeasuredTrips = onlyMeasured,
+                selectedSurveyTripId = keepTrip,
+            )
+        }
     }
 
     fun adjustSurveyForwardOffset(deltaMm: Float) {

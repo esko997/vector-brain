@@ -329,5 +329,46 @@ class VectorModelsTest {
         assertEquals("docking_turn", survey.survey.trips[1].status?.samplingEnd?.reason)
         assertEquals("settled_contact", survey.survey.trips[1].status?.returnCheck?.reason)
         assertEquals(-84f, survey.survey.trips[1].status?.returnCheck?.residual?.dxMm!!, 1e-3f)
+
+        // Incomplete residual must deserialize missing fields as null (NOT 0f), while explicit 0,0,0 decodes 0f
+        val partialAndZeroJson = """
+            {
+              "version": 1, "epoch": 3, "window": "all", "since_ms": 0, "now_ms": 1000,
+              "survey": {
+                "trips": [
+                  {
+                    "id": 3, "views": [],
+                    "status": {
+                      "departed_ms": 100,
+                      "return_check": {
+                        "at_ms": 200, "reason": "settled_contact",
+                        "residual": {"contact_ms": 190, "dx_mm": 5.0}
+                      }
+                    }
+                  },
+                  {
+                    "id": 4, "views": [],
+                    "status": {
+                      "departed_ms": 300,
+                      "return_check": {
+                        "at_ms": 400, "reason": "settled_contact",
+                        "residual": {"contact_ms": 390, "dx_mm": 0.0, "dy_mm": 0.0, "dyaw_rad": 0.0}
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+        """.trimIndent()
+        val parsedPartial = VectorJson.decodeFromString<SurveyResponse>(partialAndZeroJson)
+        val incompleteRes = parsedPartial.survey.trips[0].status?.returnCheck?.residual
+        assertEquals(5f, incompleteRes?.dxMm!!, 1e-3f)
+        assertNull(incompleteRes.dyMm)
+        assertNull(incompleteRes.dyawRad)
+
+        val zeroRes = parsedPartial.survey.trips[1].status?.returnCheck?.residual
+        assertEquals(0f, zeroRes?.dxMm!!, 1e-5f)
+        assertEquals(0f, zeroRes.dyMm!!, 1e-5f)
+        assertEquals(0f, zeroRes.dyawRad!!, 1e-5f)
     }
 }

@@ -487,9 +487,9 @@ data class RoutePreviewResponse(
 @Serializable
 data class SurveyResidual(
     @SerialName("contact_ms") val contactMs: Long = 0L,
-    @SerialName("dx_mm") val dxMm: Float = 0f,
-    @SerialName("dy_mm") val dyMm: Float = 0f,
-    @SerialName("dyaw_rad") val dyawRad: Float = 0f,
+    @SerialName("dx_mm") val dxMm: Float? = null,
+    @SerialName("dy_mm") val dyMm: Float? = null,
+    @SerialName("dyaw_rad") val dyawRad: Float? = null,
 )
 
 @Serializable

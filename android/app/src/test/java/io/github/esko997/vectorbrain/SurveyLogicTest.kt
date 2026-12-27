@@ -106,12 +106,58 @@ class SurveyLogicTest {
         assertEquals(-84f, measured.dxMm!!, 1e-3f)
         assertEquals(73f, measured.dyMm!!, 1e-3f)
         assertEquals(3.0f, measured.dyawDeg!!, 0.05f)
+        assertTrue(measured.headline.contains("Estimated offset at contact"))
         assertTrue(measured.headline.contains("111 mm"))
         assertTrue(measured.headline.contains("-84"))
         assertTrue(measured.headline.contains("+73"))
         assertTrue(measured.headline.contains("+3.0°"))
         assertFalse(measured.headline.lowercase().contains("verified"))
-        assertTrue(measured.detail.lowercase().contains("not verification"))
+        assertFalse(measured.headline.lowercase().contains("pre-snap"))
+        assertTrue(measured.detail.contains("Pose at first contact"))
+        assertTrue(measured.detail.lowercase().contains("does not verify docking or charge"))
+
+        // 1b. Complete explicit 0, 0, 0 on settled_contact IS a valid measurement
+        val exactZeroTrip = SurveyTrip(
+            id = 100,
+            views = listOf(SurveyView(rangeMm = 200)),
+            status = SurveyTripStatus(
+                departedMs = 1_700_000_050_000L,
+                samplingEnd = SurveyStatusMark(atMs = 1_700_000_060_000L, reason = "docking_turn"),
+                returnCheck = SurveyStatusMark(
+                    atMs = 1_700_000_070_000L,
+                    reason = "settled_contact",
+                    residual = SurveyResidual(contactMs = 1_700_000_068_000L, dxMm = 0f, dyMm = 0f, dyawRad = 0f),
+                ),
+            ),
+        )
+        val exactZero = SurveyLogic.summarizeTrip(exactZeroTrip)
+        assertEquals(TripReturnState.Measured, exactZero.state)
+        assertTrue(SurveyLogic.isMeasuredReturnTrip(exactZeroTrip))
+        assertEquals(0f, exactZero.magnitudeMm!!, 1e-5f)
+        assertEquals(0f, exactZero.dxMm!!, 1e-5f)
+        assertEquals(0f, exactZero.dyMm!!, 1e-5f)
+        assertEquals(0f, exactZero.dyawDeg!!, 1e-5f)
+        assertTrue(exactZero.headline.contains("0 mm"))
+
+        // 1c. Incomplete residual on settled_contact MUST NOT count as measured or show a plausible zero
+        val incompleteResidualTrip = SurveyTrip(
+            id = 101,
+            views = listOf(SurveyView(rangeMm = 200)),
+            status = SurveyTripStatus(
+                departedMs = 1_700_000_080_000L,
+                returnCheck = SurveyStatusMark(
+                    atMs = 1_700_000_090_000L,
+                    reason = "settled_contact",
+                    residual = SurveyResidual(contactMs = 1_700_000_088_000L, dxMm = 12f, dyMm = null, dyawRad = 0f),
+                ),
+            ),
+        )
+        val incomplete = SurveyLogic.summarizeTrip(incompleteResidualTrip)
+        assertEquals(TripReturnState.Unknown, incomplete.state)
+        assertFalse(SurveyLogic.isMeasuredReturnTrip(incompleteResidualTrip))
+        assertNull(incomplete.magnitudeMm)
+        assertNull(incomplete.dxMm)
+        assertFalse(incomplete.headline.contains("12"))
 
         // 2. Interrupted trip (return_check without residual)
         val interruptedTrip = SurveyTrip(
@@ -128,6 +174,31 @@ class SurveyLogicTest {
         assertNull(interrupted.magnitudeMm)
         assertTrue(interrupted.headline.lowercase().contains("interrupted"))
         assertTrue(interrupted.headline.lowercase().contains("tread slowdown"))
+
+        // 2b. Interrupted reason WITH a stale complete residual MUST NOT display a measurement
+        val interruptedWithStaleResidual = SurveyTrip(
+            id = 111,
+            views = listOf(SurveyView(rangeMm = 200)),
+            status = SurveyTripStatus(
+                departedMs = 1_700_000_150_000L,
+                samplingEnd = SurveyStatusMark(atMs = 1_700_000_160_000L, reason = "stall"),
+                returnCheck = SurveyStatusMark(
+                    atMs = 1_700_000_160_000L,
+                    reason = "stall",
+                    residual = SurveyResidual(contactMs = 1_700_000_159_000L, dxMm = 15f, dyMm = -20f, dyawRad = 0.1f),
+                ),
+            ),
+        )
+        val staleInterrupted = SurveyLogic.summarizeTrip(interruptedWithStaleResidual)
+        assertEquals(TripReturnState.Interrupted, staleInterrupted.state)
+        assertFalse(SurveyLogic.isMeasuredReturnTrip(interruptedWithStaleResidual))
+        assertNull(staleInterrupted.magnitudeMm)
+        assertNull(staleInterrupted.dxMm)
+        assertNull(staleInterrupted.dyMm)
+        assertNull(staleInterrupted.dyawDeg)
+        assertFalse(staleInterrupted.headline.contains("25 mm"))
+        assertFalse(staleInterrupted.headline.contains("15"))
+        assertTrue(staleInterrupted.headline.lowercase().contains("interrupted"))
 
         // 3. Pending trip (status present, return_check absent)
         val pendingTrip = SurveyTrip(
@@ -154,5 +225,63 @@ class SurveyLogicTest {
         assertEquals(TripReturnState.Unknown, unknown.state)
         assertNull(unknown.magnitudeMm)
         assertTrue(unknown.headline.lowercase().contains("unknown"))
+    }
+
+    @Test
+    fun measuredTripsFilterRetainsAllWindowDistinctTripSupport() {
+        val measuredTrip = SurveyTrip(
+            id = 1,
+            views = listOf(
+                SurveyView(atMs = 1000, xMm = 100f, yMm = 0f, yawRad = 0f, rangeMm = 300),
+                SurveyView(atMs = 1100, xMm = 0f, yMm = 600f, yawRad = 0f, rangeMm = 200),
+            ),
+            status = SurveyTripStatus(
+                departedMs = 900,
+                returnCheck = SurveyStatusMark(
+                    atMs = 1500,
+                    reason = "settled_contact",
+                    residual = SurveyResidual(contactMs = 1490, dxMm = 0f, dyMm = 0f, dyawRad = 0f),
+                ),
+            ),
+        )
+        // Interrupted trip hits within 30 mm of measuredTrip's first point (400, 0)
+        val interruptedTrip = SurveyTrip(
+            id = 2,
+            views = listOf(
+                SurveyView(atMs = 2000, xMm = 110f, yMm = 10f, yawRad = 0f, rangeMm = 300),
+            ),
+            status = SurveyTripStatus(
+                departedMs = 1900,
+                returnCheck = SurveyStatusMark(atMs = 2500, reason = "stall", residual = null),
+            ),
+        )
+        val trips = listOf(measuredTrip, interruptedTrip)
+        val allWindowPoints = SurveyLogic.projectEndpoints(trips, forwardOffsetMm = 0f, onlyRepeated = false)
+
+        // Filtering to measured trips only hides trip #2's points, while keeping trip #1's all-window count = 2
+        val measuredOnly = SurveyLogic.filterProjectedPoints(
+            allWindowPoints = allWindowPoints,
+            trips = trips,
+            onlyRepeated = false,
+            onlyMeasuredTrips = true,
+        )
+        assertEquals(2, measuredOnly.size)
+        assertTrue(measuredOnly.all { it.tripId == 1L })
+        assertEquals(2, measuredOnly.first { it.id == "1/0" }.tripsWithin30Mm)
+
+        // Combining onlyMeasuredTrips + onlyRepeated retains trip #1's point supported by trip #2 in the window
+        val measuredAndRepeated = SurveyLogic.filterProjectedPoints(
+            allWindowPoints = allWindowPoints,
+            trips = trips,
+            onlyRepeated = true,
+            onlyMeasuredTrips = true,
+        )
+        assertEquals(1, measuredAndRepeated.size)
+        assertEquals("1/0", measuredAndRepeated[0].id)
+        assertEquals(2, measuredAndRepeated[0].tripsWithin30Mm)
+
+        // Trip list filter keeps only measured trips
+        assertEquals(listOf(1L), SurveyLogic.filterTrips(trips, onlyMeasuredTrips = true).map { it.id })
+        assertEquals(listOf(1L, 2L), SurveyLogic.filterTrips(trips, onlyMeasuredTrips = false).map { it.id })
     }
 }

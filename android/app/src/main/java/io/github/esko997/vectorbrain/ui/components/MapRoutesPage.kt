@@ -107,6 +107,9 @@ fun MapRoutesPage(
         null
     }
     val surveyTrips = matchingSurvey?.survey?.trips.orEmpty()
+    val visibleSurveyTrips = remember(surveyTrips, state.surveyOnlyMeasuredTrips) {
+        SurveyLogic.filterTrips(surveyTrips, onlyMeasuredTrips = state.surveyOnlyMeasuredTrips)
+    }
     val allProjectedRangePoints = remember(surveyTrips, state.surveyForwardOffsetMm) {
         SurveyLogic.projectEndpoints(
             trips = surveyTrips,
@@ -114,11 +117,20 @@ fun MapRoutesPage(
             onlyRepeated = false,
         )
     }
-    val visibleProjectedRangePoints = remember(allProjectedRangePoints, state.surveyOnlyRepeated, state.selectedSurveyTripId) {
-        allProjectedRangePoints.filter { pt ->
-            (!state.surveyOnlyRepeated || pt.tripsWithin30Mm >= 2) &&
-                (state.selectedSurveyTripId == null || pt.tripId == state.selectedSurveyTripId)
-        }
+    val visibleProjectedRangePoints = remember(
+        allProjectedRangePoints,
+        surveyTrips,
+        state.surveyOnlyRepeated,
+        state.surveyOnlyMeasuredTrips,
+        state.selectedSurveyTripId,
+    ) {
+        SurveyLogic.filterProjectedPoints(
+            allWindowPoints = allProjectedRangePoints,
+            trips = surveyTrips,
+            onlyRepeated = state.surveyOnlyRepeated,
+            onlyMeasuredTrips = state.surveyOnlyMeasuredTrips,
+            selectedTripId = state.selectedSurveyTripId,
+        )
     }
     val surveyInspectMode = rightTab == 3
     val blockedReason = MapRoutesLogic.computeBlockedReason(
@@ -351,11 +363,13 @@ fun MapRoutesPage(
                         )
                         else -> RangeSurveyCard(
                             survey = matchingSurvey,
+                            visibleTrips = visibleSurveyTrips,
                             rangeSurveySupported = rangeSurveySupported,
                             loading = state.surveyLoading,
                             error = state.surveyError,
                             showOnMap = state.showSurveyRanges,
                             onlyRepeated = state.surveyOnlyRepeated,
+                            onlyMeasuredTrips = state.surveyOnlyMeasuredTrips,
                             forwardOffsetMm = state.surveyForwardOffsetMm,
                             allPointsCount = allProjectedRangePoints.size,
                             visiblePoints = visibleProjectedRangePoints,
@@ -364,6 +378,7 @@ fun MapRoutesPage(
                             onToggleShowOnMap = { viewModel.setShowSurveyRanges(!state.showSurveyRanges) },
                             onRefresh = viewModel::refreshSurveyNow,
                             onToggleOnlyRepeated = viewModel::setSurveyOnlyRepeated,
+                            onToggleOnlyMeasuredTrips = viewModel::setSurveyOnlyMeasuredTrips,
                             onAdjustOffset = viewModel::adjustSurveyForwardOffset,
                             onResetOffset = viewModel::resetSurveyForwardOffset,
                             onStepPoint = { delta -> viewModel.stepSurveyPoint(delta, visibleProjectedRangePoints) },
@@ -474,11 +489,13 @@ fun MapRoutesPage(
                     )
                     else -> RangeSurveyCard(
                         survey = matchingSurvey,
+                        visibleTrips = visibleSurveyTrips,
                         rangeSurveySupported = rangeSurveySupported,
                         loading = state.surveyLoading,
                         error = state.surveyError,
                         showOnMap = state.showSurveyRanges,
                         onlyRepeated = state.surveyOnlyRepeated,
+                        onlyMeasuredTrips = state.surveyOnlyMeasuredTrips,
                         forwardOffsetMm = state.surveyForwardOffsetMm,
                         allPointsCount = allProjectedRangePoints.size,
                         visiblePoints = visibleProjectedRangePoints,
@@ -487,6 +504,7 @@ fun MapRoutesPage(
                         onToggleShowOnMap = { viewModel.setShowSurveyRanges(!state.showSurveyRanges) },
                         onRefresh = viewModel::refreshSurveyNow,
                         onToggleOnlyRepeated = viewModel::setSurveyOnlyRepeated,
+                        onToggleOnlyMeasuredTrips = viewModel::setSurveyOnlyMeasuredTrips,
                         onAdjustOffset = viewModel::adjustSurveyForwardOffset,
                         onResetOffset = viewModel::resetSurveyForwardOffset,
                         onStepPoint = { delta -> viewModel.stepSurveyPoint(delta, visibleProjectedRangePoints) },
@@ -2004,11 +2022,13 @@ private fun landmarkKindColor(kind: String): Color = when (kind.lowercase(Locale
 @Composable
 private fun RangeSurveyCard(
     survey: SurveyResponse?,
+    visibleTrips: List<io.github.esko997.vectorbrain.protocol.SurveyTrip>,
     rangeSurveySupported: Boolean,
     loading: Boolean,
     error: String?,
     showOnMap: Boolean,
     onlyRepeated: Boolean,
+    onlyMeasuredTrips: Boolean,
     forwardOffsetMm: Float,
     allPointsCount: Int,
     visiblePoints: List<ProjectedRangePoint>,
@@ -2017,13 +2037,14 @@ private fun RangeSurveyCard(
     onToggleShowOnMap: () -> Unit,
     onRefresh: () -> Unit,
     onToggleOnlyRepeated: (Boolean) -> Unit,
+    onToggleOnlyMeasuredTrips: (Boolean) -> Unit,
     onAdjustOffset: (Float) -> Unit,
     onResetOffset: () -> Unit,
     onStepPoint: (Int) -> Unit,
     onSelectTrip: (Long) -> Unit,
 ) {
     val timeFmt = remember { SimpleDateFormat("MM-dd HH:mm:ss", Locale.getDefault()) }
-    val trips = survey?.survey?.trips.orEmpty()
+    val allTrips = survey?.survey?.trips.orEmpty()
     val selectedPoint = visiblePoints.firstOrNull { it.id == selectedPointId }
 
     Surface(
@@ -2087,25 +2108,46 @@ private fun RangeSurveyCard(
                 )
             }
 
-            // Optional endpoint filter & display offset controls
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Checkbox(
-                    checked = onlyRepeated,
-                    onCheckedChange = onToggleOnlyRepeated,
-                    colors = CheckboxDefaults.colors(
-                        checkedColor = CockpitColors.Accent,
-                        uncheckedColor = CockpitColors.Muted,
-                        checkmarkColor = CockpitColors.Bg,
-                    ),
-                )
-                Text(
-                    text = "Only repeated points (≥2 trips within 30 mm)",
-                    color = CockpitColors.Text,
-                    fontSize = 12.sp,
-                )
+            // Optional endpoint filters & display offset controls
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Checkbox(
+                        checked = onlyRepeated,
+                        onCheckedChange = onToggleOnlyRepeated,
+                        colors = CheckboxDefaults.colors(
+                            checkedColor = CockpitColors.Accent,
+                            uncheckedColor = CockpitColors.Muted,
+                            checkmarkColor = CockpitColors.Bg,
+                        ),
+                    )
+                    Text(
+                        text = "Only repeated points (≥2 trips within 30 mm)",
+                        color = CockpitColors.Text,
+                        fontSize = 12.sp,
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Checkbox(
+                        checked = onlyMeasuredTrips,
+                        onCheckedChange = onToggleOnlyMeasuredTrips,
+                        colors = CheckboxDefaults.colors(
+                            checkedColor = CockpitColors.Accent,
+                            uncheckedColor = CockpitColors.Muted,
+                            checkmarkColor = CockpitColors.Bg,
+                        ),
+                    )
+                    Text(
+                        text = "Measured trips only (keeps all-window repeat counts)",
+                        color = CockpitColors.Text,
+                        fontSize = 12.sp,
+                    )
+                }
             }
 
             FlowRow(
@@ -2133,8 +2175,14 @@ private fun RangeSurveyCard(
             }
 
             val summaryText = if (allPointsCount > 0) {
-                val tripLabel = if (trips.size == 1) "1 trip" else "${trips.size} trips"
-                val filterNote = if (selectedTripId != null) " · filtered to trip #$selectedTripId" else ""
+                val tripLabel = if (onlyMeasuredTrips) {
+                    "${visibleTrips.size}/${allTrips.size} measured trips"
+                } else if (allTrips.size == 1) {
+                    "1 trip"
+                } else {
+                    "${allTrips.size} trips"
+                }
+                val filterNote = if (selectedTripId != null) " · trip #$selectedTripId" else ""
                 "${visiblePoints.size} of $allPointsCount views · $tripLabel · epoch #${survey?.epoch ?: "--"} (${survey?.window ?: "--"})$filterNote"
             } else {
                 "No qualifying ranges in this window. A trip needs a steady start on the charger."
@@ -2196,7 +2244,11 @@ private fun RangeSurveyCard(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = "TRIPS & RETURN QUALITY (${trips.size})",
+                    text = if (onlyMeasuredTrips) {
+                        "TRIPS & POSE AT FIRST CONTACT (${visibleTrips.size}/${allTrips.size})"
+                    } else {
+                        "TRIPS & POSE AT FIRST CONTACT (${visibleTrips.size})"
+                    },
                     fontSize = 11.sp,
                     fontWeight = FontWeight.SemiBold,
                     letterSpacing = 0.8.sp,
@@ -2210,15 +2262,19 @@ private fun RangeSurveyCard(
                 }
             }
 
-            if (trips.isEmpty()) {
+            if (visibleTrips.isEmpty()) {
                 Text(
-                    text = "No retained survey trips in this window.",
+                    text = if (onlyMeasuredTrips && allTrips.isNotEmpty()) {
+                        "No trips with settled contact offset in this window."
+                    } else {
+                        "No retained survey trips in this window."
+                    },
                     color = CockpitColors.Muted,
                     fontSize = 12.sp,
                 )
             } else {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    for (trip in trips.reversed()) {
+                    for (trip in visibleTrips.reversed()) {
                         val summary = SurveyLogic.summarizeTrip(trip)
                         val isSelected = selectedTripId == trip.id
                         val badgeText = when (summary.state) {
