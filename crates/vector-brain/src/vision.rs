@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
 mod contrast;
+mod resample;
 mod tag;
 
 /// Row-major white cells, top left first, from the published 10×10
@@ -619,19 +620,29 @@ fn retry_house(view: &mut VisionResult, img: &DynamicImage, gray: &[u8], pitch: 
     if img.width() != 400 || img.height() != 300 || view.charger_source != "apriltag" {
         return;
     }
-    let Some(t) = view.tags.iter_mut().find(|t| t.id == 0 && t.bit_errors == 0 && !t.paired) else {
+    let Some(t) = view.tags.iter_mut().find(|t| t.id == 0 && !t.paired) else {
         return;
     };
-    let src = img.to_luma8();
-    let tag = t.corners_px.map(|(x, y)| (1.25 * x, 1.25 * y));
-    let Some(mut p) = tag::guided_house(&src, 400, 300, pitch, tag, t.dist_mm) else {
+    let native = || {
+        if t.bit_errors != 0 {
+            return None;
+        }
+        let src = img.to_luma8();
+        let tag = t.corners_px.map(|(x, y)| (1.25 * x, 1.25 * y));
+        let mut p = tag::guided_house(&src, 400, 300, pitch, tag, t.dist_mm)?;
+        p.corners_px = p.corners_px.map(|(x, y)| (0.8 * x, 0.8 * y));
+        p.reproj_err_px *= 0.8;
+        tag::paired_house(t.corners_px, t.dist_mm, p).then_some(p)
+    };
+    let p = if let Some(p) = native() {
+        p
+    } else if let Some((exact, p)) = resample::house(img, t, pitch) {
+        *t = exact;
+        view.charger_size_norm = t.width_norm;
+        p
+    } else {
         return;
     };
-    p.corners_px = p.corners_px.map(|(x, y)| (0.8 * x, 0.8 * y));
-    p.reproj_err_px *= 0.8;
-    if !tag::paired_house(t.corners_px, t.dist_mm, p) {
-        return;
-    }
     t.paired = true;
     view.charger_cx_norm = p.corners_px.iter().map(|q| q.0).sum::<f32>() / 640. - 1.;
     view.charger_dist_mm = p.dist_mm;
