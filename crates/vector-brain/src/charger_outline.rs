@@ -12,8 +12,19 @@ struct Candidate {
     score: f32,
 }
 
+struct CandidateMetrics {
+    edge_mean: f32,
+    edge_max: f32,
+    dark_mean: f32,
+    contrast: f32,
+    score: f32,
+    roof: bool,
+    left_posts: usize,
+    right_posts: usize,
+}
+
 impl Candidate {
-    fn metrics(self, gray: &[u8], w: usize) -> (f32, f32, bool, usize, usize) {
+    fn metrics(self, gray: &[u8], w: usize) -> CandidateMetrics {
         let sample = |u: f32, v: f32| {
             let x = (self.x as f32 + self.width as f32 * u) as usize;
             let y = (self.y as f32 + self.height as f32 * v) as usize;
@@ -38,6 +49,7 @@ impl Candidate {
         };
         let (e, es) = stats(&edge);
         let (d, ds) = stats(&dark);
+        let edge_max = edge.iter().copied().fold(0.0f32, f32::max);
         let contrast = e - d;
         let score = contrast / (es + ds + 5.0);
         let bright = |x, y| sample(x, y) > d + 0.43 * contrast;
@@ -50,18 +62,39 @@ impl Candidate {
             .iter()
             .filter(|&&y| bright(0.635, y))
             .count();
-        (contrast, score, roof, left_posts, right_posts)
+        CandidateMetrics {
+            edge_mean: e,
+            edge_max,
+            dark_mean: d,
+            contrast,
+            score,
+            roof,
+            left_posts,
+            right_posts,
+        }
     }
 
-    fn score(self, gray: &[u8], w: usize) -> Option<f32> {
-        let (contrast, score, roof, left_posts, right_posts) = self.metrics(gray, w);
-        (contrast >= 32.0 && score >= 1.15 && roof && left_posts >= 2 && right_posts >= 2)
-            .then_some(score)
+    fn score(self, gray: &[u8], w: usize, dim_only: bool) -> Option<f32> {
+        let m = self.metrics(gray, w);
+        if dim_only && (m.edge_mean > 135.0 || m.edge_max > 160.0) {
+            return None;
+        }
+        (m.contrast >= 32.0
+            && m.score >= 1.15
+            && m.roof
+            && m.left_posts >= 2
+            && m.right_posts >= 2)
+            .then_some(m.score)
     }
 
-    fn corroborates_raw(self, raw: &[u8], w: usize) -> bool {
-        let (contrast, _, roof, left_posts, right_posts) = self.metrics(raw, w);
-        contrast >= 28.0 && roof && left_posts >= 1 && right_posts >= 1
+    fn corroborates_dim_raw(self, raw: &[u8], w: usize) -> bool {
+        let m = self.metrics(raw, w);
+        m.contrast >= 28.0
+            && m.edge_mean <= 135.0
+            && m.dark_mean <= 60.0
+            && m.roof
+            && m.left_posts >= 1
+            && m.right_posts >= 1
     }
 }
 
@@ -212,8 +245,8 @@ fn detect(
                 height,
                 score: 0.,
             };
-            if let Some(score) = c.score(gray, w) {
-                if raw_corrob.is_some_and(|raw| !c.corroborates_raw(raw, w)) {
+            if let Some(score) = c.score(gray, w, pass == Pass::DimDenoised) {
+                if raw_corrob.is_some_and(|raw| !c.corroborates_dim_raw(raw, w)) {
                     continue;
                 }
                 if best.is_none_or(|b| b.score < score) {
@@ -384,6 +417,17 @@ mod tests {
             *px = ((s >> 32) % 90) as u8;
         }
         assert!(localize(&noise, w, h, 0.0).is_none());
+    }
+
+    #[test]
+    fn denoised_fallback_skips_bright_high_contrast_icon() {
+        let (w, h) = (320, 240);
+        let bright = synth_dim_icon(true, true, true, true, false, 230, 20);
+        let med = median_3x3(&bright, w, h);
+        assert!(
+            detect(&med, Some(&bright), w, h, 0.0, Pass::DimDenoised).is_none(),
+            "dim denoised fallback must not hijack bright high-contrast icons"
+        );
     }
 
     #[test]
