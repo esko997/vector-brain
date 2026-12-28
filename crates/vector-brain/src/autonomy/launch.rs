@@ -125,7 +125,7 @@ impl Request {
             require_tag: sched.short_survey && sched.short_require_tag,
             recharged,
         };
-        sched.cancel_recharge();
+        sched.consume_launch();
         drop(sched);
         state.dock_stats.write().await.active_run_scheduled = true;
         state.set_mode_locked(AutonomyMode::CuriousRoam).await;
