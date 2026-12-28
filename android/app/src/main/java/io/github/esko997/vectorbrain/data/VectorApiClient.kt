@@ -27,6 +27,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import okio.ByteString
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 
@@ -401,6 +402,45 @@ class VectorApiClient(
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                     onStateChanged(false)
+                }
+            },
+        )
+    }
+
+    /**
+     * Opens the calling WebSocket (`GET /ws/call?name=<caller>`) per CALLING-SPEC.md.
+     * Opening the socket starts ringing; closing it from either side ends the call.
+     */
+    fun openCallWebSocket(
+        baseUrl: String,
+        callerName: String,
+        onTextMessage: (String) -> Unit,
+        onBinaryMessage: (ByteArray) -> Unit,
+        onClosed: (wasClean: Boolean) -> Unit,
+    ): WebSocket? {
+        val wsUrl = CallProtocol.buildCallWsUrl(baseUrl, callerName) ?: return null
+        val req = Request.Builder().url(wsUrl).build()
+        return http.newWebSocket(
+            req,
+            object : WebSocketListener() {
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    onTextMessage(text)
+                }
+
+                override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                    onBinaryMessage(bytes.toByteArray())
+                }
+
+                override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                    webSocket.close(1000, null)
+                }
+
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                    onClosed(true)
+                }
+
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    onClosed(false)
                 }
             },
         )

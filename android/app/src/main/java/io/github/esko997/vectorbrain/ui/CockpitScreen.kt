@@ -21,6 +21,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Chat
+import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.FlashlightOn
 import androidx.compose.material.icons.rounded.Gamepad
 import androidx.compose.material.icons.rounded.Map
@@ -60,6 +61,7 @@ import io.github.esko997.vectorbrain.data.BatterySeverity
 import io.github.esko997.vectorbrain.data.MapRoutesLogic
 import io.github.esko997.vectorbrain.data.ScheduleLogic
 import io.github.esko997.vectorbrain.ui.components.AutonomyAndVoiceCard
+import io.github.esko997.vectorbrain.ui.components.CallScreen
 import io.github.esko997.vectorbrain.ui.components.CameraCard
 import io.github.esko997.vectorbrain.ui.components.CockpitActionButton
 import io.github.esko997.vectorbrain.ui.components.DriveDeckCard
@@ -102,7 +104,7 @@ fun CockpitScreen(viewModel: CockpitViewModel) {
             .background(CockpitColors.Bg),
     ) {
         val isExpanded = maxWidth >= 600.dp // Z Fold 8 unfolded inner screen vs folded cover screen
-        val mapRoutesVisible = if (isExpanded) expandedShowMapRoutes else compactTab == 2
+        val mapRoutesVisible = !state.showCallScreen && (if (isExpanded) expandedShowMapRoutes else compactTab == 2)
 
         LaunchedEffect(mapRoutesVisible) {
             viewModel.setMapRoutesVisible(mapRoutesVisible)
@@ -115,7 +117,16 @@ fun CockpitScreen(viewModel: CockpitViewModel) {
                     state = state,
                     isExpanded = isExpanded,
                     showingMapRoutes = expandedShowMapRoutes,
+                    onToggleCall = {
+                        if (state.showCallScreen) {
+                            viewModel.closeCallScreen()
+                        } else {
+                            viewModel.dismissConfirmGoto()
+                            viewModel.openCallScreen()
+                        }
+                    },
                     onToggleMapRoutes = {
+                        if (state.showCallScreen) viewModel.closeCallScreen()
                         val next = !expandedShowMapRoutes
                         if (next) {
                             viewModel.stopDriveImmediate()
@@ -140,8 +151,9 @@ fun CockpitScreen(viewModel: CockpitViewModel) {
                     ) {
                         compactTabs.forEachIndexed { idx, tab ->
                             NavigationBarItem(
-                                selected = compactTab == idx,
+                                selected = !state.showCallScreen && compactTab == idx,
                                 onClick = {
+                                    if (state.showCallScreen) viewModel.closeCallScreen()
                                     if (compactTab == 0 && idx != 0) viewModel.stopDriveImmediate()
                                     if (compactTab == 1 && idx != 1) viewModel.dismissConfirmGoto()
                                     compactTab = idx
@@ -182,7 +194,26 @@ fun CockpitScreen(viewModel: CockpitViewModel) {
                         )
                     }
 
-                    if (isExpanded) {
+                    if (state.showCallScreen && state.capabilities.features.call) {
+                        CallScreen(
+                            callState = state.callState,
+                            savedCallerName = state.callerName,
+                            serverCallStatus = state.status.call,
+                            robotConnected = state.status.robot.connected,
+                            serverReachable = state.serverReachable,
+                            onSaveCallerName = viewModel::saveCallerName,
+                            onStartCall = viewModel::startCall,
+                            onTalkChanged = viewModel::setCallTalking,
+                            onHangup = viewModel::hangupCall,
+                            onMicPermissionDenied = viewModel::onCallMicPermissionDenied,
+                            onClearMicPermissionError = viewModel::clearCallMicPermissionError,
+                            onResetEnded = viewModel::resetCallEnded,
+                            onCloseScreen = viewModel::closeCallScreen,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                        )
+                    } else if (isExpanded) {
                         if (expandedShowMapRoutes) {
                             MapRoutesPage(
                                 state = state,
@@ -263,6 +294,7 @@ private fun CockpitHeader(
     state: CockpitUiState,
     isExpanded: Boolean,
     showingMapRoutes: Boolean,
+    onToggleCall: () -> Unit,
     onToggleMapRoutes: () -> Unit,
     onCycleFlashlight: () -> Unit,
     onToggleQuiet: () -> Unit,
@@ -327,10 +359,21 @@ private fun CockpitHeader(
 
                 Spacer(modifier = Modifier.weight(1f))
 
+                val callSupported = state.capabilities.features.call
+                val callLive = state.callState.isLiveSession || (state.status.call?.state in listOf("ringing", "active"))
+
                 if (isExpanded) {
+                    if (callSupported) {
+                        CockpitActionButton(
+                            text = if (state.callState.isLiveSession) "In Call" else "Call",
+                            primary = callLive,
+                            active = state.showCallScreen,
+                            onClick = onToggleCall,
+                        )
+                    }
                     CockpitActionButton(
                         text = if (showingMapRoutes) "Cockpit" else "Map & Routes",
-                        active = showingMapRoutes,
+                        active = showingMapRoutes && !state.showCallScreen,
                         onClick = onToggleMapRoutes,
                     )
                     CockpitActionButton(
@@ -344,6 +387,19 @@ private fun CockpitHeader(
                         onClick = onToggleQuiet,
                     )
                 } else {
+                    if (callSupported) {
+                        IconButton(
+                            onClick = onToggleCall,
+                            modifier = Modifier.size(34.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Call,
+                                contentDescription = "Call Vector",
+                                tint = if (state.showCallScreen || callLive) CockpitColors.Accent else CockpitColors.Text,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                    }
                     IconButton(
                         onClick = onCycleFlashlight,
                         modifier = Modifier.size(34.dp),

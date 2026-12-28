@@ -36,8 +36,20 @@ class ServerPrefs(context: Context) {
         return list
     }
 
+    fun getCallerName(): String {
+        val saved = prefs.getString(KEY_CALLER_NAME, "").orEmpty()
+        return CallProtocol.sanitizeCallerName(saved)
+    }
+
+    fun setCallerName(rawName: String): String {
+        val clean = CallProtocol.sanitizeCallerName(rawName)
+        prefs.edit().putString(KEY_CALLER_NAME, clean).apply()
+        return clean
+    }
+
     companion object {
         private const val KEY_SERVER_URL = "server_url"
         private const val KEY_RECENT_URLS = "recent_urls"
+        private const val KEY_CALLER_NAME = "caller_name"
     }
 }

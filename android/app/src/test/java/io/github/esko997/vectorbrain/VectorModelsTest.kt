@@ -397,5 +397,22 @@ class VectorModelsTest {
         assertTrue(legacyGetSched.ok)
         assertNull(legacyGetSched.error)
         assertNull(legacyGetSched.mappingStorageIssue)
+
+        // Capabilities features.call and status.call decoding (and legacy defaults)
+        val capsWithCall = VectorJson.decodeFromString<CapabilitiesResponse>(
+            """{"api_version":1,"features":{"call":true}}""",
+        )
+        assertTrue(capsWithCall.features.call)
+        val capsLegacy = VectorJson.decodeFromString<CapabilitiesResponse>(
+            """{"api_version":1,"features":{}}""",
+        )
+        assertFalse(capsLegacy.features.call)
+
+        val statusWithCall = VectorJson.decodeFromString<StatusResponse>(
+            """{"robot":{"connected":true},"call":{"state":"ringing","name":"SAM","seconds":4}}""",
+        )
+        assertEquals("ringing", statusWithCall.call?.state)
+        assertEquals("SAM", statusWithCall.call?.name)
+        assertEquals(4L, statusWithCall.call?.seconds)
     }
 }
