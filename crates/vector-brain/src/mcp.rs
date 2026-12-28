@@ -318,6 +318,7 @@ async fn call_tool(state: Arc<BrainState>, name: &str, args: Value) -> Value {
                 accent_rgb: None,
                 overlay_text: caption,
                 brightness: None,
+                ..Default::default()
             }));
             if let Err(e) = send_required(&state, face).await {
                 return tool_error(e);

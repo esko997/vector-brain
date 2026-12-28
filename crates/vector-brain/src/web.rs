@@ -48,6 +48,7 @@ pub fn router(state: Arc<BrainState>) -> Router {
         .route("/api/ask", post(api_ask))
         .route("/api/say", post(api_say))
         .route("/api/notify", post(api_notify))
+        .route("/api/screen", post(api_screen))
         .route("/api/calibrate-cliffs", post(api_calibrate_cliffs))
         .route("/api/hazards/clear", post(api_clear_hazards))
         .route("/api/keepouts", post(api_add_keepout))
@@ -150,7 +151,8 @@ pub fn capabilities_payload() -> Value {
             "range_survey": true,
             "dock_trace": true,
             "ask": true,
-            "say": true
+            "say": true,
+            "screens": true
         }
     })
 }
@@ -287,6 +289,35 @@ async fn api_say(
     let t = text.clone();
     tokio::spawn(async move { st.speak_text(&t, emotion).await });
     Json(json!({ "ok": true, "text": text }))
+}
+
+/// Put a screen on the face for a few seconds, or clear it with
+/// `{"kind":"none"}`. See `docs/face-screens.md`.
+async fn api_screen(
+    State(state): State<Arc<BrainState>>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    if body["kind"] == "none" {
+        state.release_screen(None).await;
+        return Json(json!({ "ok": true, "kind": "none" }));
+    }
+    let mut layout = body.clone();
+    if let Some(fields) = layout.as_object_mut() {
+        fields.remove("hold_s");
+        fields.remove("emotion");
+    }
+    let screen = match serde_json::from_value::<vector_proto::Screen>(layout) {
+        Ok(vector_proto::Screen::Unknown) | Err(_) => {
+            return Json(json!({ "ok": false, "error": "unknown screen" }));
+        }
+        Ok(screen) => screen,
+    };
+    let emotion = serde_json::from_value::<Emotion>(body["emotion"].clone()).ok();
+    let hold = body["hold_s"].as_f64().unwrap_or(6.0).clamp(1.0, 120.0);
+    state
+        .show_screen(screen, emotion, Duration::from_secs_f64(hold))
+        .await;
+    Json(json!({ "ok": true, "kind": body["kind"], "hold_s": hold }))
 }
 
 async fn api_notify(
@@ -748,6 +779,10 @@ async fn handle_body_event(state: &Arc<BrainState>, generation: u64, ev: BodyEve
         BodyEvent::TouchTap { .. } => {
             let _ = state.touch_listen_tx.try_send(());
         }
+        BodyEvent::Petted { .. } => {
+            // The body shows the hearts itself; this is only the record.
+            state.log("touch", "Petted").await;
+        }
         BodyEvent::ButtonPress { long_press, .. } => {
             state
                 .log("body", format!("Back button pressed (long={})", long_press))
@@ -815,6 +850,7 @@ mod tests {
         assert_eq!(caps["features"]["battery_gauge"], true);
         assert_eq!(caps["features"]["battery_reading"], true);
         assert_eq!(caps["features"]["map_reset"], true);
+        assert_eq!(caps["features"]["screens"], true);
     }
 
     #[tokio::test]

@@ -8,7 +8,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::{broadcast, mpsc, Mutex, Notify, RwLock};
 use vector_proto::{
-    frame_tag, BodyCommand, ChirpPreset, Emotion, FaceState, FlashlightMode, TelemetryFrame,
+    frame_tag, BodyCommand, ChirpPreset, Emotion, FaceState, FlashlightMode, Screen,
+    TelemetryFrame,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -366,9 +367,152 @@ pub struct BrainState {
     map_save_lock: Arc<Mutex<()>>,
     pub(crate) map_save_failed: AtomicBool,
     pub cockpit_tx: broadcast::Sender<String>,
+    /// The last face any caller asked for and the screen held over it
+    face: std::sync::Mutex<FaceDirector>,
+}
+
+/// Keeps a requested screen up while the autonomy loop goes on choosing
+/// expressions underneath, then gives the face back.
+#[derive(Default)]
+struct FaceDirector {
+    last: Option<FaceState>,
+    held: Option<HeldScreen>,
+    serial: u64,
+}
+
+struct HeldScreen {
+    screen: Screen,
+    emotion: Option<Emotion>,
+    until: Instant,
+    serial: u64,
+}
+
+/// Longest caption the 5x7 font can show under the eyes (five lines of 26).
+pub const CAPTION_MAX: usize = 130;
+const NAME_MAX: usize = 14;
+
+/// Reduce text to what the robot's font can draw.
+pub fn screen_text(text: &str, max: usize) -> String {
+    let mut out = String::with_capacity(max);
+    let mut gap = false;
+    for ch in text.chars() {
+        let ch = match ch {
+            '\u{2018}' | '\u{2019}' => '\'',
+            c if c.is_ascii_alphanumeric() => c.to_ascii_uppercase(),
+            '.' | ',' | ':' | '-' | '%' | '!' | '?' | '/' | '\'' | '>' => ch,
+            _ => ' ',
+        };
+        if ch == ' ' {
+            gap = !out.is_empty();
+            continue;
+        }
+        if gap {
+            out.push(' ');
+            gap = false;
+        }
+        out.push(ch);
+        if out.len() >= max {
+            break;
+        }
+    }
+    out.truncate(max);
+    out
+}
+
+fn tidy_screen(screen: Screen) -> Screen {
+    match screen {
+        Screen::Caption { text } => Screen::Caption { text: screen_text(&text, CAPTION_MAX) },
+        Screen::Cat { name } => Screen::Cat { name: screen_text(&name, NAME_MAX) },
+        Screen::Ringing { name } => Screen::Ringing { name: screen_text(&name, NAME_MAX) },
+        Screen::InCall { name, seconds } => Screen::InCall { name: screen_text(&name, NAME_MAX), seconds },
+        other => other,
+    }
+}
+
+/// Level for the corner icon. Shown while the pack takes charge, when the
+/// reading is a real measurement, and hidden at float and off the dock,
+/// where the reported voltage does not track the pack.
+pub fn battery_icon(t: &TelemetryFrame) -> Option<u8> {
+    let charging = t.on_charger && t.battery_flags & 0x7 == 0x3;
+    (charging && t.battery_volts.is_finite())
+        .then(|| (((t.battery_volts - 3.6) / (4.15 - 3.6)).clamp(0.0, 1.0) * 100.0).round() as u8)
+}
+
+/// Decide what the robot draws for a requested face.
+fn compose_face(
+    mut face: FaceState,
+    held: Option<(&Screen, Option<Emotion>)>,
+    quiet: bool,
+    battery_pct: Option<u8>,
+) -> FaceState {
+    face.battery_pct = battery_pct;
+    face.screen = match (held, face.screen.take()) {
+        (Some((screen, emotion)), _) => {
+            if let Some(emotion) = emotion {
+                face.emotion = emotion;
+            }
+            face.overlay_text = None;
+            Some(screen.clone())
+        }
+        (None, Some(screen)) => Some(tidy_screen(screen)),
+        (None, None) if face.emotion == Emotion::Docking => Some(Screen::GoingHome),
+        (None, None) if face.emotion == Emotion::Sleepy && quiet => Some(Screen::Night),
+        (None, None) => None,
+    };
+    face
 }
 
 impl BrainState {
+    async fn direct_face(&self, face: FaceState) -> FaceState {
+        let quiet = self.cfg.read().await.is_quiet_hours_now();
+        let battery = battery_icon(&*self.telemetry.read().await);
+        let mut director = self.face.lock().unwrap();
+        director.last = Some(face.clone());
+        if director.held.as_ref().is_some_and(|h| Instant::now() >= h.until) {
+            director.held = None;
+        }
+        let held = director.held.as_ref().map(|h| (&h.screen, h.emotion));
+        compose_face(face, held, quiet, battery)
+    }
+
+    /// Hold `screen` over the face for `hold`, whatever expression the
+    /// autonomy loop picks meanwhile. A later call replaces it.
+    pub async fn show_screen(self: &Arc<Self>, screen: Screen, emotion: Option<Emotion>, hold: Duration) {
+        let (serial, last) = {
+            let mut director = self.face.lock().unwrap();
+            director.serial += 1;
+            let serial = director.serial;
+            director.held = Some(HeldScreen {
+                screen: tidy_screen(screen),
+                emotion,
+                until: Instant::now() + hold,
+                serial,
+            });
+            (serial, director.last.clone().unwrap_or_default())
+        };
+        self.send_body_cmd(BodyCommand::SetFace(last)).await;
+        let state = Arc::clone(self);
+        tokio::spawn(async move {
+            tokio::time::sleep(hold).await;
+            state.release_screen(Some(serial)).await;
+        });
+    }
+
+    /// Give the face back. With a serial, only if that screen is still up.
+    pub async fn release_screen(&self, serial: Option<u64>) {
+        let last = {
+            let mut director = self.face.lock().unwrap();
+            match (&director.held, serial) {
+                (None, _) => return,
+                (Some(held), Some(serial)) if held.serial != serial => return,
+                _ => {}
+            }
+            director.held = None;
+            director.last.clone().unwrap_or_default()
+        };
+        self.send_body_cmd(BodyCommand::SetFace(last)).await;
+    }
+
     pub(crate) async fn publish_telemetry(&self, link: u64, packet: TelemetryFrame) {
         let mut current = self.telemetry.write().await;
         self.telemetry_link.store(link, Ordering::Relaxed);
@@ -425,6 +569,7 @@ impl BrainState {
             map_save_lock: Arc::new(Mutex::new(())),
             map_save_failed: AtomicBool::new(false),
             cockpit_tx,
+            face: Default::default(),
         })
     }
 
@@ -448,6 +593,11 @@ impl BrainState {
     pub async fn send_body_cmd(&self, cmd: BodyCommand) -> bool {
         let Some(link) = self.body_tx.read().await.clone() else {
             return false;
+        };
+        // Every face, whoever asks for it, passes the same director.
+        let cmd = match cmd {
+            BodyCommand::SetFace(face) => BodyCommand::SetFace(self.direct_face(face).await),
+            other => other,
         };
         let Ok(json) = serde_json::to_vec(&cmd) else {
             return false;
@@ -521,6 +671,7 @@ impl BrainState {
             accent_rgb: None,
             overlay_text: caption,
             brightness: None,
+            ..Default::default()
         }))
         .await;
     }
@@ -703,8 +854,13 @@ impl BrainState {
             return;
         }
         let quiet = self.cfg.read().await.is_quiet_hours_now();
-        let short_cap: String = text.chars().take(24).collect();
-        self.set_face(emotion, Some(short_cap), (0.0, 0.0)).await;
+        // The words go on screen as he says them
+        self.send_body_cmd(BodyCommand::SetFace(FaceState {
+            emotion,
+            screen: Some(Screen::Caption { text: text.to_string() }),
+            ..Default::default()
+        }))
+        .await;
         self.send_body_cmd(BodyCommand::SetLeds {
             front: [0, 220, 200],
             middle: [0, 140, 220],
@@ -953,6 +1109,70 @@ pub fn split_tts_chunks(text: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screen_text_keeps_only_what_the_font_draws() {
+        assert_eq!(screen_text("  It\u{2019}s a cat \u{1F431}  \u{2014} really! ", 40), "IT'S A CAT REALLY!");
+        assert_eq!(screen_text("abcdef", 4), "ABCD");
+        assert_eq!(screen_text("\u{00e9}", 8), "");
+    }
+
+    #[test]
+    fn battery_icon_shows_only_a_measured_charge() {
+        let mut t = TelemetryFrame {
+            on_charger: true,
+            battery_flags: 3,
+            battery_volts: 3.875,
+            ..Default::default()
+        };
+        assert_eq!(battery_icon(&t), Some(50));
+        t.battery_volts = 4.3;
+        assert_eq!(battery_icon(&t), Some(100));
+        // Float and off-dock voltages do not describe the pack.
+        t.battery_flags = 5;
+        assert_eq!(battery_icon(&t), None);
+        t.on_charger = false;
+        t.battery_flags = 0;
+        assert_eq!(battery_icon(&t), None);
+    }
+
+    #[test]
+    fn the_director_chooses_one_screen_for_each_face() {
+        let face = |emotion, caption: Option<&str>| FaceState {
+            emotion,
+            overlay_text: caption.map(str::to_string),
+            ..Default::default()
+        };
+        // Ordinary expressions pass through with their status caption.
+        let plain = compose_face(face(Emotion::Curious, Some("SCANNING")), None, false, Some(40));
+        assert_eq!(plain.screen, None);
+        assert_eq!(plain.overlay_text.as_deref(), Some("SCANNING"));
+        assert_eq!(plain.battery_pct, Some(40));
+        // Heading for the dock always says so.
+        let home = compose_face(face(Emotion::Docking, Some("LOW BATT -> DOCK")), None, false, None);
+        assert_eq!(home.screen, Some(Screen::GoingHome));
+        // Sleepy is the night screen only in quiet hours.
+        assert_eq!(compose_face(face(Emotion::Sleepy, None), None, false, None).screen, None);
+        assert_eq!(compose_face(face(Emotion::Sleepy, None), None, true, None).screen, Some(Screen::Night));
+        // A caller's own screen is tidied for the font and kept.
+        let mut spoken = face(Emotion::Speaking, None);
+        spoken.screen = Some(Screen::Caption { text: "hello there".into() });
+        assert_eq!(
+            compose_face(spoken, None, true, None).screen,
+            Some(Screen::Caption { text: "HELLO THERE".into() })
+        );
+        // A held screen wins over everything, with its own expression.
+        let ringing = Screen::Ringing { name: "SAM".into() };
+        let held = compose_face(
+            face(Emotion::Docking, Some("MAP -> DOCK")),
+            Some((&ringing, Some(Emotion::Happy))),
+            true,
+            None,
+        );
+        assert_eq!(held.screen, Some(ringing.clone()));
+        assert_eq!(held.emotion, Emotion::Happy);
+        assert_eq!(held.overlay_text, None);
+    }
 
     #[test]
     fn mute_window_extends_cumulatively() {
