@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use vector_proto::{
-    BodyCommand, BodyEvent, ChirpPreset, Emotion, FaceState, FlashlightMode, SafetyTrip,
+    BodyCommand, BodyEvent, ChirpPreset, Emotion, FaceState, FlashlightMode, SafetyTrip, Screen,
     TelemetryFrame,
 };
 
@@ -132,6 +132,7 @@ fn run_daemon(esn: &str, hw: u32, brain_url: &str, cam_fps: u8) -> Result<()> {
         accent_rgb: None,
         overlay_text: Some("CONNECTING...".to_string()),
         brightness: None,
+        ..Default::default()
     };
     let mut flashlight = FlashlightMode::Off;
     let mut normal_brightness: u8 = 12;
@@ -148,6 +149,9 @@ fn run_daemon(esn: &str, hw: u32, brain_url: &str, cam_fps: u8) -> Result<()> {
 
     let mut prev_touched = false;
     let mut touch_start = Instant::now();
+    let mut petting = false;
+    let mut pet_until = Instant::now();
+    let mut night_dimmed = false;
     let mut prev_btn = false;
     let mut btn_start = Instant::now();
     let mut mic_buf = Vec::<i16>::with_capacity(1024);
@@ -239,6 +243,8 @@ fn run_daemon(esn: &str, hw: u32, brain_url: &str, cam_fps: u8) -> Result<()> {
                     }
                     BodyCommand::SetFlashlight { mode } => {
                         flashlight = mode;
+                        // Let the render loop apply the night level again
+                        night_dimmed = false;
                         match mode {
                             FlashlightMode::Off => {
                                 lcd.set_brightness(normal_brightness);
@@ -350,6 +356,20 @@ fn run_daemon(esn: &str, hw: u32, brain_url: &str, cam_fps: u8) -> Result<()> {
         // 3. Local touch tap & button press detection
         if touched && !prev_touched {
             touch_start = tick_start;
+            petting = false;
+        } else if touched && tick_start.duration_since(touch_start) > Duration::from_millis(900) {
+            // Longer than a tap: he is being stroked. Hearts need no brain.
+            if !petting {
+                petting = true;
+                eprintln!("[body] Back stroked -> hearts");
+                if !guardian.config.quiet_mode {
+                    audio.play_chirp(ChirpPreset::Happy);
+                }
+                link.send(OutboundFrame::Event(BodyEvent::Petted {
+                    timestamp_ms: now_ms(),
+                }));
+            }
+            pet_until = tick_start + Duration::from_millis(1800);
         } else if !touched && prev_touched {
             let held = tick_start.duration_since(touch_start);
             if held >= Duration::from_millis(40) && held <= Duration::from_millis(900) {
@@ -433,6 +453,20 @@ fn run_daemon(esn: &str, hw: u32, brain_url: &str, cam_fps: u8) -> Result<()> {
         let mut render_state = face_state.clone();
         if audio.is_playing() && render_state.emotion == Emotion::Neutral {
             render_state.emotion = Emotion::Speaking;
+        }
+        // A call screen outranks hearts so a stroke cannot hide who is ringing.
+        if tick_start < pet_until
+            && !matches!(render_state.screen, Some(Screen::Ringing { .. } | Screen::InCall { .. }))
+        {
+            render_state.screen = Some(Screen::Hearts);
+            render_state.emotion = Emotion::Happy;
+        }
+        let dim = matches!(render_state.screen, Some(Screen::Night)) && flashlight == FlashlightMode::Off;
+        if dim != night_dimmed {
+            night_dimmed = dim;
+            if flashlight == FlashlightMode::Off {
+                lcd.set_brightness(if dim { normal_brightness.min(2) } else { normal_brightness });
+            }
         }
         let pixels = face.render_with_flashlight(&render_state, dt, audio.current_rms(), flashlight);
         lcd.draw_rgb565(pixels);
@@ -554,6 +588,7 @@ fn run_probe(esn: &str) -> Result<()> {
         accent_rgb: None,
         overlay_text: Some(format!("PROBE {}", esn)),
         brightness: None,
+        ..Default::default()
     };
 
     while start.elapsed() < Duration::from_secs(4) {
@@ -668,6 +703,7 @@ fn run_demo(esn: &str) -> Result<()> {
             accent_rgb: None,
             overlay_text: Some(label.to_string()),
             brightness: None,
+            ..Default::default()
         };
         let step_start = Instant::now();
         let mut last = Instant::now();

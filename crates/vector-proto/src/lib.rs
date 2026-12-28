@@ -48,6 +48,31 @@ pub enum ChirpPreset {
     Error,
 }
 
+/// A full-screen layout the eyes share the LCD with. The eyes shrink and
+/// move aside instead of disappearing; `None` in [`FaceState::screen`] means
+/// eyes only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Screen {
+    /// Words under small eyes: a spoken reply or a greeting.
+    Caption { text: String },
+    /// Being petted.
+    Hearts,
+    /// A cat was recognised; `name` may be empty.
+    Cat { name: String },
+    /// Heading back to the charger.
+    GoingHome,
+    /// An incoming call waiting for a tap on the back.
+    Ringing { name: String },
+    /// A call in progress.
+    InCall { name: String, seconds: u32 },
+    /// Dim sleeping face for quiet hours.
+    Night,
+    /// A layout this build does not know; drawn as eyes only.
+    #[serde(other)]
+    Unknown,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct FaceState {
     pub emotion: Emotion,
@@ -61,6 +86,12 @@ pub struct FaceState {
     pub overlay_text: Option<String>,
     /// Backlight brightness 0..=20
     pub brightness: Option<u8>,
+    /// Optional layout shared with the eyes
+    #[serde(default)]
+    pub screen: Option<Screen>,
+    /// Battery level 0..=100 for the corner icon; `None` hides it
+    #[serde(default)]
+    pub battery_pct: Option<u8>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Default)]
@@ -191,6 +222,10 @@ pub enum BodyEvent {
         timestamp_ms: u64,
         long_press: bool,
     },
+    /// The back was stroked for longer than a tap
+    Petted {
+        timestamp_ms: u64,
+    },
     CliffCalibrated {
         thresholds: [u16; 4],
         baseline: [u16; 4],
@@ -254,7 +289,30 @@ pub enum BodyCommand {
 
 #[cfg(test)]
 mod tests {
-    use super::ProxSample;
+    use super::{BodyCommand, ProxSample, Screen};
+
+    #[test]
+    fn face_commands_stay_compatible_across_versions() {
+        // A command from a brain that predates screens still parses.
+        let old = r#"{"type":"set_face","emotion":"happy","gaze_x":0.0,"gaze_y":0.0,"accent_rgb":null,"overlay_text":null,"brightness":null}"#;
+        let BodyCommand::SetFace(face) = serde_json::from_str(old).unwrap() else {
+            panic!("not a face command");
+        };
+        assert_eq!(face.screen, None);
+        assert_eq!(face.battery_pct, None);
+
+        // A layout from a newer brain degrades to eyes only.
+        let newer = r#"{"type":"set_face","emotion":"happy","gaze_x":0.0,"gaze_y":0.0,"accent_rgb":null,"overlay_text":null,"brightness":null,"screen":{"kind":"fireworks","count":3}}"#;
+        let BodyCommand::SetFace(face) = serde_json::from_str(newer).unwrap() else {
+            panic!("not a face command");
+        };
+        assert_eq!(face.screen, Some(Screen::Unknown));
+
+        let call = Screen::InCall { name: "SAM".into(), seconds: 42 };
+        let text = serde_json::to_string(&call).unwrap();
+        assert_eq!(text, r#"{"kind":"in_call","name":"SAM","seconds":42}"#);
+        assert_eq!(serde_json::from_str::<Screen>(&text).unwrap(), call);
+    }
 
     #[test]
     fn filtered_range_rejects_lift_crosstalk_and_keeps_real_obstacles() {
