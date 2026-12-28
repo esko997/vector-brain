@@ -36,6 +36,7 @@ pub fn router(state: Arc<BrainState>) -> Router {
         .route("/", get(index_cockpit))
         .route("/ws/body", get(ws_body_handler))
         .route("/ws/cockpit", get(ws_cockpit_handler))
+        .route("/ws/call", get(crate::call::ws_call_handler))
         .route("/api/status", get(api_status))
         .route("/api/capabilities", get(api_capabilities))
         .route("/api/snapshot.jpg", get(api_snapshot))
@@ -90,6 +91,7 @@ async fn api_status(State(state): State<Arc<BrainState>>) -> Json<Value> {
     let charge_progress = schedule.charge_progress(
         now_ms(), mode, robot.connected, state.journal.stop_count.load(Ordering::SeqCst), &telemetry,
     );
+    let call = state.call.status();
     Json(json!({
         "robot": robot,
         "mode": mode,
@@ -105,6 +107,7 @@ async fn api_status(State(state): State<Arc<BrainState>>) -> Json<Value> {
         "map_revision": map_revision,
         "schedule": schedule,
         "dock_stats": dock_stats,
+        "call": call,
         "logs": logs
     }))
 }
@@ -152,7 +155,8 @@ pub fn capabilities_payload() -> Value {
             "dock_trace": true,
             "ask": true,
             "say": true,
-            "screens": true
+            "screens": true,
+            "call": true
         }
     })
 }
@@ -651,6 +655,9 @@ async fn handle_body_socket(socket: WebSocket, state: Arc<BrainState>) {
                     }
                     frame_tag::MIC_PCM_16K => {
                         let payload = &data[1..];
+                        if state.call.on_mic_pcm(payload) {
+                            continue;
+                        }
                         let mut pcm = Vec::with_capacity(payload.len() / 2);
                         for ch in payload.chunks_exact(2) {
                             pcm.push(i16::from_le_bytes([ch[0], ch[1]]));
@@ -692,6 +699,7 @@ async fn handle_body_socket(socket: WebSocket, state: Arc<BrainState>) {
         }
     };
     if was_current {
+        state.call.on_robot_offline();
         state.schedule.write().await.clear_station();
         state.capture_history.write().await.clear();
         state.reset_route_link().await;
@@ -777,7 +785,9 @@ async fn handle_body_event(state: &Arc<BrainState>, generation: u64, ev: BodyEve
             }
         }
         BodyEvent::TouchTap { .. } => {
-            let _ = state.touch_listen_tx.try_send(());
+            if !state.call.on_touch_tap() {
+                let _ = state.touch_listen_tx.try_send(());
+            }
         }
         BodyEvent::Petted { .. } => {
             // The body shows the hearts itself; this is only the record.
@@ -787,6 +797,9 @@ async fn handle_body_event(state: &Arc<BrainState>, generation: u64, ev: BodyEve
             state
                 .log("body", format!("Back button pressed (long={})", long_press))
                 .await;
+            if state.call.on_button_press() {
+                return;
+            }
             if state.route_button(true).await {
                 return;
             }
@@ -851,6 +864,7 @@ mod tests {
         assert_eq!(caps["features"]["battery_reading"], true);
         assert_eq!(caps["features"]["map_reset"], true);
         assert_eq!(caps["features"]["screens"], true);
+        assert_eq!(caps["features"]["call"], true);
     }
 
     #[tokio::test]
@@ -880,6 +894,9 @@ mod tests {
         let state = BrainState::new(cfg, ai, mic_tx, touch_tx);
         let Json(offline) = api_status(State(state.clone())).await;
         assert_eq!(offline["battery"]["reading"], "unknown");
+        assert_eq!(offline["call"]["state"], "idle");
+        assert_eq!(offline["call"]["name"], json!(null));
+        assert_eq!(offline["call"]["seconds"], 0);
         state.robot.write().await.connected = true;
         for (flags, volts, reading, warning) in [
             (0, 4.069, "held", None),

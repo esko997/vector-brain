@@ -369,6 +369,8 @@ pub struct BrainState {
     pub cockpit_tx: broadcast::Sender<String>,
     /// The last face any caller asked for and the screen held over it
     face: std::sync::Mutex<FaceDirector>,
+    /// Walkie-talkie call session state
+    pub call: crate::call::CallManager,
 }
 
 /// Keeps a requested screen up while the autonomy loop goes on choosing
@@ -570,6 +572,7 @@ impl BrainState {
             map_save_failed: AtomicBool::new(false),
             cockpit_tx,
             face: Default::default(),
+            call: Default::default(),
         })
     }
 

@@ -28,6 +28,9 @@ pub async fn run_voice_loop(
     loop {
         tokio::select! {
             Some(()) = touch_rx.recv() => {
+                if state.call.is_active_or_ringing() {
+                    continue;
+                }
                 // Cancel any in-flight turn, stop ongoing speech and immediately open the listening window
                 if let Some(handle) = turn.take() {
                     handle.abort();
@@ -73,6 +76,14 @@ pub async fn run_voice_loop(
                 }
             }
             Some(chunk) = mic_rx.recv() => {
+                // Never listen or trigger wake-word while a call is ringing or active
+                if state.call.is_active_or_ringing() {
+                    active_capture = false;
+                    forced_listen = false;
+                    capture_buf.clear();
+                    pre_roll.clear();
+                    continue;
+                }
                 // Discard mic audio that arrives while a turn is being processed / spoken
                 if turn.is_some() {
                     pre_roll.clear();
