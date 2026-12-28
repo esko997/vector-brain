@@ -153,6 +153,13 @@ data class ChargeProgress(
 )
 
 @Serializable
+data class CallStatus(
+    val state: String = "idle",
+    val name: String? = null,
+    val seconds: Long = 0L,
+)
+
+@Serializable
 data class StatusResponse(
     val robot: RobotInfo = RobotInfo(),
     val mode: String = "idle",
@@ -161,6 +168,7 @@ data class StatusResponse(
     val battery: BatteryStatus? = null,
     @SerialName("charge_progress") val chargeProgress: ChargeProgress? = null,
     @SerialName("mapping_storage_issue") val mappingStorageIssue: String? = null,
+    val call: CallStatus? = null,
     val vision: VisionOverlay = VisionOverlay(),
     @SerialName("flashlight_policy") val flashlightPolicy: String = "auto",
     @SerialName("quiet_enabled") val quietEnabled: Boolean = false,
@@ -204,6 +212,7 @@ data class FeatureFlags(
     @SerialName("map_reset") val mapReset: Boolean = true,
     @SerialName("map_routes") val mapRoutes: Boolean = false,
     @SerialName("range_survey") val rangeSurvey: Boolean = false,
+    val call: Boolean = false,
     val ask: Boolean = true,
     val say: Boolean = true,
 )

@@ -7,6 +7,12 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import io.github.esko997.vectorbrain.data.CallAction
+import io.github.esko997.vectorbrain.data.CallAudioEngine
+import io.github.esko997.vectorbrain.data.CallPhase
+import io.github.esko997.vectorbrain.data.CallProtocol
+import io.github.esko997.vectorbrain.data.CallSnapshot
+import io.github.esko997.vectorbrain.data.CallStateMachine
 import io.github.esko997.vectorbrain.data.DriveMath
 import io.github.esko997.vectorbrain.data.ManualDriveGate
 import io.github.esko997.vectorbrain.data.MapRoutesLogic
@@ -38,6 +44,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.WebSocket
+import okio.ByteString
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
@@ -87,6 +94,10 @@ data class CockpitUiState(
     val surveyForwardOffsetMm: Float = 0f,
     val selectedSurveyPointId: String? = null,
     val selectedSurveyTripId: Long? = null,
+    // Calling through Vector state (strictly isolated from motors/autonomy)
+    val callerName: String = "",
+    val callState: CallSnapshot = CallSnapshot(),
+    val showCallScreen: Boolean = false,
 )
 
 class CockpitViewModel(application: Application) : AndroidViewModel(application) {
@@ -97,6 +108,7 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
         CockpitUiState(
             serverUrl = prefs.getServerUrl(),
             recentUrls = prefs.getRecentUrls(),
+            callerName = prefs.getCallerName(),
             showServerDialog = prefs.getServerUrl().isBlank(),
         ),
     )
@@ -111,7 +123,12 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
     private var journalJob: Job? = null
     private var wsReconnectJob: Job? = null
     private var driveJob: Job? = null
+    private var callTimerJob: Job? = null
     private var cockpitWs: WebSocket? = null
+    @Volatile private var callWs: WebSocket? = null
+    private var callAudioEngine: CallAudioEngine? = null
+    private val callMachine = CallStateMachine()
+    private val callSessionSeq = AtomicLong(0L)
 
     private var lastKnownMapRevision: Long = -1L
     private var lastKnownJournalEpoch: Int? = null
@@ -136,6 +153,7 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
 
     fun onBackground() {
         foreground = false
+        hangupCallIfActive()
         stopDriveImmediate(emergency = _ui.value.drivingActive)
         stopLoops()
         _ui.update {
@@ -167,6 +185,7 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
         val normalized = prefs.setServerUrl(rawUrl)
         logsBootstrapped.set(false)
         surveyRequestToken.incrementAndGet()
+        hangupCallIfActive()
         clearLocalDriveState()
         lastKnownMapRevision = -1L
         lastKnownJournalEpoch = null
@@ -176,6 +195,8 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
                 serverUrl = normalized,
                 recentUrls = prefs.getRecentUrls(),
                 showServerDialog = false,
+                showCallScreen = false,
+                callState = callMachine.resetToIdle(),
                 serverReachable = false,
                 wsConnected = false,
                 lastError = null,
@@ -1630,6 +1651,169 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    // --- Calling through Vector (CALLING-SPEC.md; never sends motor commands or stops) ---
+
+    fun openCallScreen() {
+        if (!_ui.value.capabilities.features.call) return
+        val snap = if (callMachine.snapshot().phase == CallPhase.Ended) {
+            callMachine.resetToIdle()
+        } else {
+            callMachine.snapshot()
+        }
+        _ui.update { it.copy(showCallScreen = true, callState = snap) }
+    }
+
+    fun closeCallScreen() {
+        hangupCallIfActive()
+        val snap = callMachine.resetToIdle()
+        _ui.update { it.copy(showCallScreen = false, callState = snap) }
+    }
+
+    fun saveCallerName(raw: String): String {
+        val clean = prefs.setCallerName(raw)
+        _ui.update { it.copy(callerName = clean) }
+        return clean
+    }
+
+    fun startCall(rawCallerName: String) {
+        val url = _ui.value.serverUrl.ifBlank { return }
+        if (!_ui.value.capabilities.features.call) return
+        val cleanName = saveCallerName(rawCallerName)
+        if (cleanName.isEmpty()) return
+
+        hangupCallIfActive()
+        val sessionId = callSessionSeq.incrementAndGet()
+        val connectingSnap = callMachine.startCall(cleanName)
+        _ui.update { it.copy(callState = connectingSnap) }
+
+        val ws = api.openCallWebSocket(
+            baseUrl = url,
+            callerName = cleanName,
+            onTextMessage = { text ->
+                if (callSessionSeq.get() != sessionId) return@openCallWebSocket
+                val msg = CallProtocol.parseServerMessage(text) ?: return@openCallWebSocket
+                val (snap, action) = callMachine.onServerMessage(msg, System.currentTimeMillis())
+                _ui.update { it.copy(callState = snap) }
+                applyCallAction(sessionId, action)
+            },
+            onBinaryMessage = { pcmBytes ->
+                if (callSessionSeq.get() != sessionId) return@openCallWebSocket
+                callAudioEngine?.enqueueIncomingPcm(pcmBytes)
+            },
+            onClosed = { wasClean ->
+                if (callSessionSeq.get() != sessionId) return@openCallWebSocket
+                val (snap, action) = callMachine.onSocketClosed(wasClean)
+                _ui.update { it.copy(callState = snap) }
+                applyCallAction(sessionId, action)
+            },
+        )
+        if (ws == null) {
+            val (snap, action) = callMachine.onSocketClosed(wasClean = false)
+            _ui.update { it.copy(callState = snap) }
+            applyCallAction(sessionId, action)
+            return
+        }
+        callWs = ws
+    }
+
+    fun setCallTalking(pressed: Boolean) {
+        val sessionId = callSessionSeq.get()
+        val (snap, action) = callMachine.onTalkChanged(pressed)
+        _ui.update { it.copy(callState = snap) }
+        applyCallAction(sessionId, action)
+    }
+
+    fun hangupCall() {
+        val sessionId = callSessionSeq.get()
+        val (snap, action) = callMachine.onHangupRequested()
+        _ui.update { it.copy(callState = snap) }
+        applyCallAction(sessionId, action)
+    }
+
+    fun hangupCallIfActive() {
+        if (callMachine.snapshot().isLiveSession) {
+            hangupCall()
+        } else {
+            teardownCallResources()
+        }
+    }
+
+    fun onCallMicPermissionDenied() {
+        val snap = callMachine.onMicPermissionDenied()
+        _ui.update { it.copy(callState = snap) }
+    }
+
+    fun clearCallMicPermissionError() {
+        val snap = callMachine.clearMicPermissionError()
+        _ui.update { it.copy(callState = snap) }
+    }
+
+    fun resetCallEnded() {
+        val snap = callMachine.resetToIdle()
+        _ui.update { it.copy(callState = snap) }
+    }
+
+    private fun applyCallAction(sessionId: Long, action: CallAction) {
+        if (action.clearPlaybackBuffer) {
+            callAudioEngine?.clearPlayback()
+        }
+        action.sendText?.let { text ->
+            if (callSessionSeq.get() == sessionId) {
+                callWs?.send(text)
+            }
+        }
+        if (action.startAudio && callSessionSeq.get() == sessionId) {
+            startCallAudioAndTimer(sessionId)
+        }
+        if (action.stopAudio || action.closeSocket) {
+            teardownCallResources()
+        }
+    }
+
+    private fun startCallAudioAndTimer(sessionId: Long) {
+        callAudioEngine?.stop()
+        val engine = CallAudioEngine(
+            shouldSendMic = { callSessionSeq.get() == sessionId && callMachine.shouldSendMicAudio() },
+            shouldPlayIncoming = { callSessionSeq.get() == sessionId && callMachine.shouldPlayIncomingAudio() },
+            onMicFrame = { pcm ->
+                if (callSessionSeq.get() == sessionId && callMachine.shouldSendMicAudio()) {
+                    callWs?.send(ByteString.of(*pcm))
+                }
+            },
+            onAudioError = { errMsg ->
+                if (callSessionSeq.get() == sessionId) {
+                    showToast(errMsg)
+                    hangupCall()
+                }
+            },
+        )
+        callAudioEngine = engine
+        if (!engine.start()) {
+            callAudioEngine = null
+            return
+        }
+        callTimerJob?.cancel()
+        callTimerJob = viewModelScope.launch {
+            while (isActive && callSessionSeq.get() == sessionId) {
+                val snap = callMachine.onTick(System.currentTimeMillis())
+                _ui.update { it.copy(callState = snap) }
+                if (snap.phase != CallPhase.InCall) break
+                delay(500)
+            }
+        }
+    }
+
+    private fun teardownCallResources() {
+        callTimerJob?.cancel()
+        callTimerJob = null
+        val engine = callAudioEngine
+        callAudioEngine = null
+        engine?.stop()
+        val ws = callWs
+        callWs = null
+        ws?.close(1000, "call ended")
+    }
+
     private fun showToast(msg: String) {
         _ui.update { it.copy(statusToast = msg) }
         viewModelScope.launch {
@@ -1640,6 +1824,7 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
 
     override fun onCleared() {
         super.onCleared()
+        hangupCallIfActive()
         stopLoops()
     }
 }
