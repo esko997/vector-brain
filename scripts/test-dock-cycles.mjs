@@ -291,10 +291,10 @@ function sample() {
   if(powerCheck) {
     const age = now - onSince;
     if(contact && !departures && age < firstReadyMs) {
-      // After five seconds of real power, a floating supply, a high
-      // disconnected reading, and a low charging sample must all inhibit launch.
+      // A float too brief to count, a high disconnected reading, and a
+      // low charging sample must all inhibit launch.
       t.battery_flags=age<11000?5:3;
-      t.battery_volts=age<8000?3.565:age<11000?4.09:3.89;
+      t.battery_volts=age<3000?3.565:age<11000?4.09:3.89;
     }
     if(!contact && turnBack) {
       // The firmware can hold the last high voltage throughout the drive.

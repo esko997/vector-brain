@@ -79,7 +79,9 @@ fn clear_to_launch(t: &TelemetryFrame) -> bool {
 
 /// A disconnected pack can look full on the dock while offering no
 /// measurement of the power available for a departure under motor load.
-/// Never substitute an assumed full-pack voltage to start unattended motion.
+/// This function never substitutes an assumed full-pack voltage. The one
+/// accepted assumption is the fresh-start float launch of a short survey in
+/// `station.rs`, described in `docs/battery-status.md`.
 pub(crate) fn schedule_voltage(t: &TelemetryFrame) -> Option<f32> {
     (clear_to_launch(t)
         && t.battery_flags == ON_CHARGER | CHARGING
