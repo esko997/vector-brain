@@ -146,8 +146,7 @@ impl MappingSchedule {
         if let Some(v) = super::schedule_voltage(packet) {
             return Some((v, false));
         }
-        if mode != AutonomyMode::Charging
-            || !self.enabled
+        if !self.enabled
             || !self.short_survey
             || !super::clear_to_launch(packet)
             || packet.battery_flags != super::ON_CHARGER | super::DISCONNECTED
@@ -157,13 +156,15 @@ impl MappingSchedule {
         }
         match &self.station.watch {
             WatchState::Armed(watch) => {
-                if !watch.belongs_to(self.revision, ticket) {
+                if mode != AutonomyMode::Charging || !watch.belongs_to(self.revision, ticket) {
                     return None;
                 }
                 self.station.measured.map(|v| (v, true))
             }
             // After a fresh brain restart (no watch armed or canceled yet),
             // accept a stable, fault-free full-float reading as charged.
+            // The brain starts in Idle, so this path takes any mode the
+            // launcher offers, exactly as a charging-voltage launch does.
             // Return min_launch_volts so config::eligible passes without
             // loosening voltage checks for active charging, and report
             // verified recharge = false because no recharge cycle was seen.
@@ -390,11 +391,12 @@ mod tests {
         assert!(s.eligible(0, ready.on_charger, volts));
         assert!(s.due_to_launch(10_000, 0, ready.on_charger, volts));
 
-        // Mode, schedule flags, latest-packet, and freshness checks still apply.
+        // A restarted brain is Idle on the charger and must launch too.
         assert_eq!(
             s.launch_voltage(now, TICKET, AutonomyMode::Idle, &ready),
-            None
+            Some((s.min_launch_volts, false))
         );
+        // Schedule flags, latest-packet, and freshness checks still apply.
         assert_eq!(
             s.launch_voltage(now, TICKET, Charging, &float_sample(4975)),
             None
