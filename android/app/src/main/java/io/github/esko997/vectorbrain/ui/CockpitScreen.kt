@@ -197,6 +197,8 @@ fun CockpitScreen(viewModel: CockpitViewModel) {
                     if (state.showCallScreen && state.capabilities.features.call) {
                         CallScreen(
                             callState = state.callState,
+                            callAudioRoute = state.callAudioRoute,
+                            incomingAudio = state.callIncomingAudio,
                             savedCallerName = state.callerName,
                             serverCallStatus = state.status.call,
                             robotConnected = state.status.robot.connected,
@@ -204,6 +206,7 @@ fun CockpitScreen(viewModel: CockpitViewModel) {
                             onSaveCallerName = viewModel::saveCallerName,
                             onStartCall = viewModel::startCall,
                             onTalkChanged = viewModel::setCallTalking,
+                            onToggleAudioRoute = viewModel::toggleCallAudioRoute,
                             onHangup = viewModel::hangupCall,
                             onMicPermissionDenied = viewModel::onCallMicPermissionDenied,
                             onClearMicPermissionError = viewModel::clearCallMicPermissionError,

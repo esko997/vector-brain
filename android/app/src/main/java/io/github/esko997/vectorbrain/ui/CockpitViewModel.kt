@@ -8,12 +8,17 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import io.github.esko997.vectorbrain.data.CallAction
+import io.github.esko997.vectorbrain.data.CallAudioDeviceSnapshot
 import io.github.esko997.vectorbrain.data.CallAudioEngine
+import io.github.esko997.vectorbrain.data.CallAudioRoutePreference
+import io.github.esko997.vectorbrain.data.CallAudioRouteState
+import io.github.esko997.vectorbrain.data.CallAudioRouting
 import io.github.esko997.vectorbrain.data.CallPhase
 import io.github.esko997.vectorbrain.data.CallProtocol
 import io.github.esko997.vectorbrain.data.CallSnapshot
 import io.github.esko997.vectorbrain.data.CallStateMachine
 import io.github.esko997.vectorbrain.data.DriveMath
+import io.github.esko997.vectorbrain.data.IncomingAudioMeter
 import io.github.esko997.vectorbrain.data.ManualDriveGate
 import io.github.esko997.vectorbrain.data.MapRoutesLogic
 import io.github.esko997.vectorbrain.data.MotorDispatch
@@ -97,6 +102,8 @@ data class CockpitUiState(
     // Calling through Vector state (strictly isolated from motors/autonomy)
     val callerName: String = "",
     val callState: CallSnapshot = CallSnapshot(),
+    val callAudioRoute: CallAudioRouteState = CallAudioRouteState(),
+    val callIncomingAudio: IncomingAudioMeter = IncomingAudioMeter(),
     val showCallScreen: Boolean = false,
 )
 
@@ -129,6 +136,12 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
     private var callAudioEngine: CallAudioEngine? = null
     private val callMachine = CallStateMachine()
     private val callSessionSeq = AtomicLong(0L)
+    private val incomingAudioLock = Any()
+    private var incomingFramesCount: Long = 0L
+    private var lastIncomingFrameMs: Long? = null
+    private var recentIncomingPeak: Float = 0f
+    private var lastMeterEmitMs: Long = 0L
+    @Volatile private var pendingCallRoutePreference: CallAudioRoutePreference = CallAudioRoutePreference.Auto
 
     private var lastKnownMapRevision: Long = -1L
     private var lastKnownJournalEpoch: Int? = null
@@ -1682,9 +1695,17 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
         if (cleanName.isEmpty()) return
 
         hangupCallIfActive()
+        resetIncomingAudioMeter()
+        pendingCallRoutePreference = CallAudioRoutePreference.Auto
         val sessionId = callSessionSeq.incrementAndGet()
         val connectingSnap = callMachine.startCall(cleanName)
-        _ui.update { it.copy(callState = connectingSnap) }
+        _ui.update {
+            it.copy(
+                callState = connectingSnap,
+                callAudioRoute = CallAudioRouteState(),
+                callIncomingAudio = IncomingAudioMeter(),
+            )
+        }
 
         val ws = api.openCallWebSocket(
             baseUrl = url,
@@ -1719,8 +1740,30 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
     fun setCallTalking(pressed: Boolean) {
         val sessionId = callSessionSeq.get()
         val (snap, action) = callMachine.onTalkChanged(pressed)
-        _ui.update { it.copy(callState = snap) }
+        val meter = snapshotIncomingAudioMeter(System.currentTimeMillis(), snap.talking)
+        _ui.update { it.copy(callState = snap, callIncomingAudio = meter) }
         applyCallAction(sessionId, action)
+    }
+
+    fun toggleCallAudioRoute() {
+        val engine = callAudioEngine
+        if (engine != null) {
+            val updated = engine.toggleRoute()
+            pendingCallRoutePreference = updated.preference
+            _ui.update { it.copy(callAudioRoute = updated) }
+            return
+        }
+        val cur = _ui.value.callAudioRoute
+        val nextPref = CallAudioRouting.nextPreferenceOnToggle(
+            cur.activeRoute,
+            CallAudioDeviceSnapshot(externalHeadsetAvailable = cur.externalHeadsetAvailable),
+        )
+        pendingCallRoutePreference = nextPref
+        val updated = CallAudioRouting.buildState(
+            nextPref,
+            CallAudioDeviceSnapshot(externalHeadsetAvailable = cur.externalHeadsetAvailable),
+        )
+        _ui.update { it.copy(callAudioRoute = updated) }
     }
 
     fun hangupCall() {
@@ -1772,12 +1815,26 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
 
     private fun startCallAudioAndTimer(sessionId: Long) {
         callAudioEngine?.stop()
+        resetIncomingAudioMeter()
         val engine = CallAudioEngine(
+            context = getApplication<Application>().applicationContext,
+            initialPreference = pendingCallRoutePreference,
             shouldSendMic = { callSessionSeq.get() == sessionId && callMachine.shouldSendMicAudio() },
             shouldPlayIncoming = { callSessionSeq.get() == sessionId && callMachine.shouldPlayIncomingAudio() },
             onMicFrame = { pcm ->
                 if (callSessionSeq.get() == sessionId && callMachine.shouldSendMicAudio()) {
                     callWs?.send(ByteString.of(*pcm))
+                }
+            },
+            onIncomingPcmPeak = { peak ->
+                if (callSessionSeq.get() == sessionId) {
+                    recordIncomingAudioPeak(peak, System.currentTimeMillis())
+                }
+            },
+            onRouteChanged = { routeState ->
+                if (callSessionSeq.get() == sessionId) {
+                    pendingCallRoutePreference = routeState.preference
+                    _ui.update { it.copy(callAudioRoute = routeState) }
                 }
             },
             onAudioError = { errMsg ->
@@ -1795,11 +1852,77 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
         callTimerJob?.cancel()
         callTimerJob = viewModelScope.launch {
             while (isActive && callSessionSeq.get() == sessionId) {
-                val snap = callMachine.onTick(System.currentTimeMillis())
-                _ui.update { it.copy(callState = snap) }
+                val now = System.currentTimeMillis()
+                val snap = callMachine.onTick(now)
+                val meter = snapshotIncomingAudioMeter(now, snap.talking, decayIfQuiet = true)
+                _ui.update { it.copy(callState = snap, callIncomingAudio = meter) }
                 if (snap.phase != CallPhase.InCall) break
-                delay(500)
+                delay(250)
             }
+        }
+    }
+
+    private fun recordIncomingAudioPeak(peakNorm: Float, nowMs: Long) {
+        val meterToEmit: IncomingAudioMeter? = synchronized(incomingAudioLock) {
+            incomingFramesCount += 1L
+            lastIncomingFrameMs = nowMs
+            recentIncomingPeak = maxOf(recentIncomingPeak * 0.65f, peakNorm)
+            if (incomingFramesCount == 1L || nowMs - lastMeterEmitMs >= 100L) {
+                lastMeterEmitMs = nowMs
+                val talking = callMachine.snapshot().talking
+                val status = CallAudioRouting.classifyIncomingAudio(
+                    talking = talking,
+                    framesReceived = incomingFramesCount,
+                    lastFrameAtMs = lastIncomingFrameMs,
+                    peakNorm = recentIncomingPeak,
+                    nowMs = nowMs,
+                )
+                IncomingAudioMeter(
+                    status = status,
+                    peakNorm = if (talking) 0f else recentIncomingPeak,
+                    framesReceived = incomingFramesCount,
+                    lastFrameAtMs = lastIncomingFrameMs,
+                )
+            } else {
+                null
+            }
+        }
+        if (meterToEmit != null) {
+            _ui.update { it.copy(callIncomingAudio = meterToEmit) }
+        }
+    }
+
+    private fun snapshotIncomingAudioMeter(
+        nowMs: Long,
+        talking: Boolean,
+        decayIfQuiet: Boolean = false,
+    ): IncomingAudioMeter = synchronized(incomingAudioLock) {
+        val lastMs = lastIncomingFrameMs
+        if (decayIfQuiet && (lastMs == null || nowMs - lastMs > 250L)) {
+            recentIncomingPeak *= 0.45f
+            if (recentIncomingPeak < 0.002f) recentIncomingPeak = 0f
+        }
+        val status = CallAudioRouting.classifyIncomingAudio(
+            talking = talking,
+            framesReceived = incomingFramesCount,
+            lastFrameAtMs = lastMs,
+            peakNorm = recentIncomingPeak,
+            nowMs = nowMs,
+        )
+        IncomingAudioMeter(
+            status = status,
+            peakNorm = if (talking || status == io.github.esko997.vectorbrain.data.IncomingAudioStatus.NoFrames) 0f else recentIncomingPeak,
+            framesReceived = incomingFramesCount,
+            lastFrameAtMs = lastMs,
+        )
+    }
+
+    private fun resetIncomingAudioMeter() {
+        synchronized(incomingAudioLock) {
+            incomingFramesCount = 0L
+            lastIncomingFrameMs = null
+            recentIncomingPeak = 0f
+            lastMeterEmitMs = 0L
         }
     }
 
@@ -1812,6 +1935,9 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
         val ws = callWs
         callWs = null
         ws?.close(1000, "call ended")
+        resetIncomingAudioMeter()
+        pendingCallRoutePreference = CallAudioRoutePreference.Auto
+        _ui.update { it.copy(callIncomingAudio = IncomingAudioMeter()) }
     }
 
     private fun showToast(msg: String) {

@@ -6,6 +6,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
@@ -14,21 +15,26 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.CallEnd
+import androidx.compose.material.icons.rounded.HeadsetMic
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicOff
+import androidx.compose.material.icons.rounded.PhoneInTalk
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -44,6 +50,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
@@ -57,15 +64,22 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import io.github.esko997.vectorbrain.data.CallAudioRoute
+import io.github.esko997.vectorbrain.data.CallAudioRouteState
+import io.github.esko997.vectorbrain.data.CallAudioRouting
 import io.github.esko997.vectorbrain.data.CallPhase
 import io.github.esko997.vectorbrain.data.CallProtocol
 import io.github.esko997.vectorbrain.data.CallSnapshot
+import io.github.esko997.vectorbrain.data.IncomingAudioMeter
+import io.github.esko997.vectorbrain.data.IncomingAudioStatus
 import io.github.esko997.vectorbrain.protocol.CallStatus
 import io.github.esko997.vectorbrain.ui.theme.CockpitColors
 
 @Composable
 fun CallScreen(
     callState: CallSnapshot,
+    callAudioRoute: CallAudioRouteState,
+    incomingAudio: IncomingAudioMeter,
     savedCallerName: String,
     serverCallStatus: CallStatus?,
     robotConnected: Boolean,
@@ -73,6 +87,7 @@ fun CallScreen(
     onSaveCallerName: (String) -> Unit,
     onStartCall: (String) -> Unit,
     onTalkChanged: (Boolean) -> Unit,
+    onToggleAudioRoute: () -> Unit,
     onHangup: () -> Unit,
     onMicPermissionDenied: () -> Unit,
     onClearMicPermissionError: () -> Unit,
@@ -344,6 +359,59 @@ fun CallScreen(
                             textAlign = TextAlign.Center,
                         )
 
+                        // Speaker / Earpiece / Headset toggle (defaults to Speaker unless headset connected)
+                        Surface(
+                            onClick = onToggleAudioRoute,
+                            shape = RoundedCornerShape(8.dp),
+                            color = if (callAudioRoute.activeRoute == CallAudioRoute.Speaker) {
+                                CockpitColors.BlueContainer
+                            } else {
+                                CockpitColors.PanelInner
+                            },
+                            border = BorderStroke(
+                                1.dp,
+                                if (callAudioRoute.activeRoute == CallAudioRoute.Speaker) {
+                                    CockpitColors.Blue
+                                } else {
+                                    CockpitColors.BorderSubtle
+                                },
+                            ),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center,
+                            ) {
+                                Icon(
+                                    imageVector = when (callAudioRoute.activeRoute) {
+                                        CallAudioRoute.Speaker -> Icons.AutoMirrored.Rounded.VolumeUp
+                                        CallAudioRoute.ExternalHeadset -> Icons.Rounded.HeadsetMic
+                                        CallAudioRoute.Earpiece -> Icons.Rounded.PhoneInTalk
+                                    },
+                                    contentDescription = CallAudioRouting.routeLabel(callAudioRoute.activeRoute),
+                                    tint = if (callAudioRoute.activeRoute == CallAudioRoute.Speaker) {
+                                        CockpitColors.Blue
+                                    } else {
+                                        CockpitColors.Text
+                                    },
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Text(
+                                    text = CallAudioRouting.toggleButtonLabel(callAudioRoute),
+                                    color = CockpitColors.Text,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(start = 8.dp),
+                                )
+                            }
+                        }
+
+                        // Incoming "Hearing Vector" peak level indicator
+                        HearingVectorIndicator(meter = incomingAudio)
+
                         // Large push-to-talk hold button (strictly half-duplex: talk on press, off on release/cancel)
                         Surface(
                             shape = RoundedCornerShape(16.dp),
@@ -526,6 +594,78 @@ private fun HangupButton(onClick: () -> Unit) {
                 letterSpacing = 0.8.sp,
                 modifier = Modifier.padding(start = 8.dp),
             )
+        }
+    }
+}
+
+@Composable
+private fun HearingVectorIndicator(meter: IncomingAudioMeter) {
+    val dotColor = when (meter.status) {
+        IncomingAudioStatus.Audible -> CockpitColors.Accent
+        IncomingAudioStatus.Silent -> CockpitColors.Warn
+        IncomingAudioStatus.NoFrames,
+        IncomingAudioStatus.TalkingMuted,
+        -> CockpitColors.Muted
+    }
+    val fillFraction = when (meter.status) {
+        IncomingAudioStatus.Audible -> meter.peakNorm.coerceIn(0.06f, 1f)
+        IncomingAudioStatus.Silent -> meter.peakNorm.coerceIn(0f, 0.05f)
+        IncomingAudioStatus.NoFrames,
+        IncomingAudioStatus.TalkingMuted,
+        -> 0f
+    }
+
+    Surface(
+        shape = RoundedCornerShape(8.dp),
+        color = CockpitColors.PanelInner,
+        border = BorderStroke(
+            1.dp,
+            if (meter.status == IncomingAudioStatus.Audible) CockpitColors.AccentBorder else CockpitColors.BorderSubtle,
+        ),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(8.dp)
+                        .clip(CircleShape)
+                        .background(dotColor),
+                )
+                Text(
+                    text = CallAudioRouting.statusLabel(meter),
+                    color = if (meter.status == IncomingAudioStatus.Audible) CockpitColors.Accent else CockpitColors.Muted,
+                    fontSize = 11.sp,
+                    fontWeight = if (meter.status == IncomingAudioStatus.Audible) FontWeight.SemiBold else FontWeight.Normal,
+                    fontFamily = FontFamily.Monospace,
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(6.dp)
+                    .clip(RoundedCornerShape(3.dp))
+                    .background(CockpitColors.Bg),
+            ) {
+                if (fillFraction > 0f) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .fillMaxWidth(fillFraction)
+                            .clip(RoundedCornerShape(3.dp))
+                            .background(dotColor),
+                    )
+                }
+            }
         }
     }
 }
