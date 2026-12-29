@@ -1087,7 +1087,8 @@ mod tests {
     #[tokio::test]
     async fn tap_and_mic_routing_isolate_voice_loop_during_call_and_resume_after() {
         let (state, mut voice_mic_rx, mut voice_touch_rx) = test_state();
-        let sample_chunk: Vec<u8> = [100i16, -200, 300, -400]
+        // Below the gain's quiet level, so this routing check sees the frame unchanged
+        let sample_chunk: Vec<u8> = [10i16, -20, 30, -40]
             .iter()
             .flat_map(|s| s.to_le_bytes())
             .collect();
