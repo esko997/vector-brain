@@ -26,6 +26,7 @@ pub async fn run_voice_loop(
     // turns true at the first voice after `listen_grace_until` (his own chirp is not a voice).
     let mut heard_speech = false;
     let mut listen_grace_until = Instant::now();
+    let mut followups = 0u32;
     // In-flight STT/LLM/TTS turn. It runs as its own task so taps stay responsive meanwhile.
     let mut turn: Option<JoinHandle<bool>> = None;
 
@@ -63,6 +64,17 @@ pub async fn run_voice_loop(
                 // Anything heard while the turn was running is stale: start from a clean slate
                 pre_roll.clear();
                 capture_buf.clear();
+                // A run of follow-ups without the wake word is capped, so a television cannot
+                // keep a conversation going by itself
+                let res = match res {
+                    Ok(true) if followups >= MAX_FOLLOWUPS => {
+                        state.set_face(Emotion::Neutral, None, (0.0, 0.0)).await;
+                        state.restore_mode().await;
+                        Ok(false)
+                    }
+                    other => other,
+                };
+                followups = if matches!(res, Ok(true)) { followups + 1 } else { 0 };
                 match res {
                     Ok(true) => {
                         // Wake word only: keep listening for the actual question
@@ -179,8 +191,11 @@ pub async fn run_voice_loop(
     }
 }
 
-/// His own "listening" chirp must not count as the person starting to speak.
-const LISTEN_CHIRP_GRACE: Duration = Duration::from_millis(450);
+/// Longest run of turns that continue without the wake word or a tap.
+const MAX_FOLLOWUPS: u32 = 4;
+/// His own "listening" chirp, or the tail of his own sentence, must not count as the person
+/// starting to speak.
+const LISTEN_CHIRP_GRACE: Duration = Duration::from_millis(700);
 /// How long he waits for a request to begin after a tap or a bare wake word.
 const LISTEN_WAIT_FOR_SPEECH: Duration = Duration::from_secs(6);
 /// Silence that ends a request once it has begun.
@@ -246,8 +261,31 @@ async fn handle_utterance(state: Arc<BrainState>, pcm16k: Vec<i16>, direct_turn:
         }
     };
 
-    process_user_prompt(state, &prompt).await;
+    let reply = process_user_prompt(Arc::clone(&state), &prompt).await;
+    if ends_with_question(&reply) && is_resting_mode(*state.mode.read().await) {
+        // He asked something back: listen for the answer without needing the wake word again
+        state.enter_transient_mode(AutonomyMode::Listening).await;
+        state.set_face(Emotion::Listening, None, (0.0, -0.1)).await;
+        state.send_body_cmd(BodyCommand::SetLeds {
+            front: [0, 220, 255],
+            middle: [0, 140, 255],
+            back: [0, 70, 200],
+        }).await;
+        return true;
+    }
     false
+}
+
+/// True when a spoken reply finishes on a question, so an answer is expected.
+fn ends_with_question(reply: &str) -> bool {
+    reply
+        .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | '*'))
+        .ends_with('?')
+}
+
+/// Modes in which he is not busy with a drive, so waiting for an answer interrupts nothing.
+fn is_resting_mode(mode: AutonomyMode) -> bool {
+    matches!(mode, AutonomyMode::Idle | AutonomyMode::Charging | AutonomyMode::QuietSleep)
 }
 
 /// Robot commands recognised locally (no LLM round trip), matched on whole words.
@@ -581,6 +619,11 @@ mod tests {
         assert_eq!(local_intent("explore"), Some(LocalIntent::Explore));
         assert_eq!(local_intent("look around"), Some(LocalIntent::Explore));
         assert_eq!(local_intent("tell me about roaming charges"), None);
+
+        assert!(ends_with_question("Did it land on heads or tails?"));
+        assert!(ends_with_question("What's your favourite? \""));
+        assert!(!ends_with_question("Is it? I think so."));
+        assert!(!ends_with_question(""));
 
         assert_eq!(local_intent("look at this"), Some(LocalIntent::Look));
         assert_eq!(local_intent("hey, what's this?"), Some(LocalIntent::Look));
