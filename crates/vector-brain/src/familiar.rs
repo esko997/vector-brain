@@ -310,6 +310,65 @@ impl AiBridge {
         bail!("No TTS backend configured (set VECTOR_FAMILIAR_URL or VECTOR_TTS_URL)")
     }
 
+    /// Answer a spoken question about what the camera sees right now ("look at this").
+    /// Returns a short sentence or two meant to be said aloud.
+    pub async fn answer_about_image(&self, jpeg: &[u8], question: &str) -> Result<String> {
+        let base = self
+            .cfg
+            .vlm_url
+            .as_ref()
+            .or(self.cfg.llm_url.as_ref())
+            .ok_or_else(|| anyhow::anyhow!("No VLM URL configured"))?;
+        let endpoint = if base.ends_with("/chat/completions") {
+            base.clone()
+        } else {
+            format!("{}/chat/completions", base.trim_end_matches('/'))
+        };
+        let b64 = base64::engine::general_purpose::STANDARD.encode(jpeg);
+        let data_uri = format!("data:image/jpeg;base64,{}", b64);
+        let hint = self.home_profile.vlm_prompt_hint();
+        let sys_prompt = format!(
+            "You are Vector, a small friendly home robot, looking through your own camera, which \
+sits low to the floor. Someone, often a child, is showing you something or asking about what is \
+in front of you. {} Answer what they asked in one or two short, warm spoken sentences. Say what \
+you actually see; if you cannot make it out, say so and ask them to hold it closer or turn on a \
+light. No lists, no markdown.",
+            hint
+        );
+        let mut req = self.plain_http.post(&endpoint).json(&json!({
+            "model": self.cfg.vlm_model,
+            "messages": [
+                {"role": "system", "content": sys_prompt},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": question},
+                        {"type": "image_url", "image_url": {"url": data_uri}}
+                    ]
+                }
+            ],
+            "max_tokens": 140,
+            "temperature": 0.4
+        }));
+        if let Some(ref key) = self.cfg.llm_api_key {
+            req = req.bearer_auth(key);
+        }
+        let resp = req.send().await.context("VLM look request")?;
+        if !resp.status().is_success() {
+            bail!("VLM HTTP {}", resp.status());
+        }
+        let v: Value = resp.json().await?;
+        let text = v["choices"][0]["message"]["content"]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if text.is_empty() {
+            bail!("VLM gave an empty answer");
+        }
+        Ok(text)
+    }
+
     /// Analyze a live JPEG frame with a local VLM for room & object semantic world modeling.
     pub async fn describe_scene(&self, jpeg: &[u8]) -> Result<SceneObservation> {
         let base = self

@@ -259,6 +259,8 @@ enum LocalIntent {
     Scan,
     CalibrateCliffs,
     DescribeScene,
+    /// A question about what is in front of the camera right now
+    Look,
 }
 
 /// Lowercased alphanumeric words of `text` (every other character is a separator).
@@ -304,6 +306,16 @@ fn local_intent(prompt: &str) -> Option<LocalIntent> {
     }
     if has("what do you see") || has("describe what you see") {
         return Some(LocalIntent::DescribeScene);
+    }
+    const LOOK_PHRASES: [&str; 22] = [
+        "look at this", "look at that", "look at my", "look at me", "look here",
+        "look what i", "what is this", "what is that", "what s this", "what s that",
+        "whats this", "whats that", "what am i holding", "what am i wearing",
+        "what color is this", "what colour is this", "can you see", "do you see",
+        "who is this", "read this", "what does this say", "how many fingers",
+    ];
+    if LOOK_PHRASES.iter().any(|p| has(p)) {
+        return Some(LocalIntent::Look);
     }
     None
 }
@@ -405,6 +417,42 @@ async fn run_prompt_turn(
                 }
             }
         }
+    }
+
+    if intent == Some(LocalIntent::Look) && state.ai.is_vlm_configured() {
+        state.enter_transient_mode(AutonomyMode::Thinking).await;
+        state.set_face(Emotion::Curious, Some("LOOKING...".to_string()), (0.0, -0.1)).await;
+        state.play_chirp(ChirpPreset::Curious).await;
+        // Use a picture taken after the question, so "this" is what is being held up now
+        let asked_at = Instant::now();
+        let mut jpeg = Vec::new();
+        for _ in 0..12 {
+            {
+                let latest = state.latest_jpeg.read().await;
+                if !latest.1.is_empty() && latest.2 >= asked_at {
+                    jpeg = latest.1.clone();
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if jpeg.is_empty() {
+            jpeg = state.latest_jpeg.read().await.1.clone();
+        }
+        let msg = if jpeg.is_empty() {
+            "I can't see anything right now.".to_string()
+        } else {
+            match state.ai.answer_about_image(&jpeg, prompt).await {
+                Ok(answer) => answer,
+                Err(e) => {
+                    state.log("error", format!("Look failed: {:#}", e)).await;
+                    "I couldn't work out what I'm looking at. Can you show me again?".to_string()
+                }
+            }
+        };
+        state.log("vector", format!("(looked) {}", msg)).await;
+        state.speak_text(&msg, Emotion::Curious).await;
+        return msg;
     }
 
     // Standard Familiar / LLM conversation turn — inject live spatial world model when question is spatial!
@@ -533,6 +581,13 @@ mod tests {
         assert_eq!(local_intent("explore"), Some(LocalIntent::Explore));
         assert_eq!(local_intent("look around"), Some(LocalIntent::Explore));
         assert_eq!(local_intent("tell me about roaming charges"), None);
+
+        assert_eq!(local_intent("look at this"), Some(LocalIntent::Look));
+        assert_eq!(local_intent("hey, what's this?"), Some(LocalIntent::Look));
+        assert_eq!(local_intent("can you see my drawing"), Some(LocalIntent::Look));
+        assert_eq!(local_intent("look around"), Some(LocalIntent::Explore));
+        assert_eq!(local_intent("what is thistle"), None);
+        assert_eq!(local_intent("what do you see"), Some(LocalIntent::DescribeScene));
 
         assert_eq!(local_intent("scan the room"), Some(LocalIntent::Scan));
         assert_eq!(local_intent("scandinavian rooms"), None);
