@@ -892,12 +892,25 @@ impl BrainState {
                     }
                     if let Some(handle) = next_fut.take() {
                         if live {
-                            if let Ok(Ok(pcm2)) = handle.await {
-                                if !pcm2.is_empty() {
-                                    live = self.send_speaker_pcm_at(&pcm2, epoch).await;
-                                    if live {
-                                        total_audio_ms += (pcm2.len() as u64) * 1000 / 32000;
-                                    }
+                            // The second sentence was synthesized alongside the first. If that
+                            // early request failed, say so and ask again now, alone: a reply
+                            // must never lose a sentence silently.
+                            let pcm2 = match handle.await {
+                                Ok(Ok(pcm2)) if !pcm2.is_empty() => Some(pcm2),
+                                other => {
+                                    let why = match other {
+                                        Ok(Ok(_)) => "no audio".to_string(),
+                                        Ok(Err(e)) => format!("{:#}", e),
+                                        Err(e) => e.to_string(),
+                                    };
+                                    self.log("tts", format!("Sentence 2 failed early ({}); retrying", why)).await;
+                                    self.synthesize_logged(&chunks[1], 2).await
+                                }
+                            };
+                            if let Some(pcm2) = pcm2 {
+                                live = self.send_speaker_pcm_at(&pcm2, epoch).await;
+                                if live {
+                                    total_audio_ms += (pcm2.len() as u64) * 1000 / 32000;
                                 }
                             }
                         } else {
@@ -905,18 +918,19 @@ impl BrainState {
                         }
                     }
                     // Remaining sentences if any
-                    for extra in chunks.iter().skip(2) {
+                    for (i, extra) in chunks.iter().enumerate().skip(2) {
                         if !live {
                             break;
                         }
-                        if let Ok(pcm_x) = self.ai.speak_to_pcm32k(extra).await {
-                            if !pcm_x.is_empty() {
-                                live = self.send_speaker_pcm_at(&pcm_x, epoch).await;
-                                if live {
-                                    total_audio_ms += (pcm_x.len() as u64) * 1000 / 32000;
-                                }
+                        if let Some(pcm_x) = self.synthesize_logged(extra, i + 1).await {
+                            live = self.send_speaker_pcm_at(&pcm_x, epoch).await;
+                            if live {
+                                total_audio_ms += (pcm_x.len() as u64) * 1000 / 32000;
                             }
                         }
+                    }
+                    if !live {
+                        self.log("tts", "Speech stopped early: cleared or robot link lost").await;
                     }
                     if live {
                         let wait_ms = total_audio_ms.min(18_000);
@@ -945,6 +959,22 @@ impl BrainState {
             return;
         }
         self.set_face(Emotion::Neutral, None, (0.0, 0.0)).await;
+    }
+
+    /// Synthesize one sentence of a reply, with one more try on failure. Failures are logged.
+    async fn synthesize_logged(&self, sentence: &str, number: usize) -> Option<Vec<i16>> {
+        for attempt in 1..=2 {
+            match self.ai.speak_to_pcm32k(sentence).await {
+                Ok(pcm) if !pcm.is_empty() => return Some(pcm),
+                Ok(_) => {
+                    self.log("tts", format!("Sentence {} gave no audio (try {})", number, attempt)).await;
+                }
+                Err(e) => {
+                    self.log("tts", format!("Sentence {} failed (try {}): {:#}", number, attempt, e)).await;
+                }
+            }
+        }
+        None
     }
 
     /// Sleep up to `ms`, returning early if speech was cleared since `epoch`.
