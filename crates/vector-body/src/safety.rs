@@ -212,6 +212,8 @@ pub struct SafetyGuardian {
     imu_fail_count: u8,
     freefall_count: u8,
     touch_baseline: f32,
+    touch_active: bool,
+    touch_held_ticks: u32,
 }
 
 impl SafetyGuardian {
@@ -246,6 +248,8 @@ impl SafetyGuardian {
             imu_fail_count: 0,
             freefall_count: 0,
             touch_baseline: 0.0,
+            touch_active: false,
+            touch_held_ticks: 0,
         }
     }
 
@@ -305,20 +309,45 @@ impl SafetyGuardian {
         (thresh, self.config.cliff_baseline, self.config.cliff_air)
     }
 
-    /// Adaptive capacitive touch detection (tracks slow drift, fires on sharp touch delta).
+    /// Adaptive capacitive touch detection (tracks slow drift, fires on a touch-sized rise).
+    ///
+    /// Measured on the back strip of a Vector 2.0 (2026-12-29): resting noise is about one count,
+    /// a finger tap raises the reading by 8 to 15 counts. So a touch starts at +6 and ends at +3.
+    /// A rise that lasts longer than `TOUCH_STUCK_TICKS` is a new resting level (for example
+    /// after settling on the charger), not a hand, and becomes the baseline.
     pub fn is_touched(&mut self, touch_raw: u16) -> bool {
+        const TOUCH_ON: f32 = 6.0;
+        const TOUCH_OFF: f32 = 3.0;
+        const TOUCH_STUCK_TICKS: u32 = 1200;
         let v = touch_raw as f32;
+        if touch_raw == 0 {
+            // No reading from the body board yet
+            self.touch_active = false;
+            return false;
+        }
         if self.touch_baseline <= 1.0 {
             self.touch_baseline = v;
             return false;
         }
         let delta = v - self.touch_baseline;
-        if delta < 18.0 {
+        if self.touch_active {
+            self.touch_held_ticks += 1;
+            if delta < TOUCH_OFF {
+                self.touch_active = false;
+            } else if self.touch_held_ticks > TOUCH_STUCK_TICKS {
+                self.touch_baseline = v;
+                self.touch_active = false;
+            }
+        } else if delta >= TOUCH_ON {
+            self.touch_active = true;
+            self.touch_held_ticks = 0;
+        } else if delta < TOUCH_OFF {
             self.touch_baseline = self.touch_baseline * 0.992 + v * 0.008;
-            false
         } else {
-            delta > 28.0
+            // Between the two levels: drift slowly so a small step cannot pin the baseline
+            self.touch_baseline = self.touch_baseline * 0.999 + v * 0.001;
         }
+        self.touch_active
     }
 
     /// Evaluate all local <20ms safety reflexes and return safe motor outputs.
@@ -619,6 +648,38 @@ impl SafetyGuardian {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_light_finger_tap_counts_as_a_touch() {
+        let mut g = SafetyGuardian::new();
+        for _ in 0..200 {
+            assert!(!g.is_touched(665));
+        }
+        // Recorded tap: 665 665 666 670 674 678 676 672 668 666 665
+        let tap = [666u16, 670, 674, 678, 676, 672, 668, 666, 665];
+        let seen: Vec<bool> = tap.iter().map(|&v| g.is_touched(v)).collect();
+        assert!(seen.iter().any(|&t| t), "tap not seen: {:?}", seen);
+        assert!(!seen[0] && !seen[tap.len() - 1]);
+        for _ in 0..50 {
+            assert!(!g.is_touched(665));
+        }
+    }
+
+    #[test]
+    fn a_lasting_step_becomes_the_new_resting_level() {
+        let mut g = SafetyGuardian::new();
+        for _ in 0..200 {
+            g.is_touched(665);
+        }
+        assert!((0..100).any(|_| g.is_touched(700)));
+        for _ in 0..1300 {
+            g.is_touched(700);
+        }
+        assert!(!g.is_touched(700));
+        assert!(!g.is_touched(701));
+        // A missing reading is never a touch
+        assert!(!g.is_touched(0));
+    }
+
     use super::*;
 
     const LEVEL: ImuSample = ImuSample {

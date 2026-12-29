@@ -22,6 +22,10 @@ pub async fn run_voice_loop(
     let mut last_voice_at = Instant::now();
     let mut capture_started_at = Instant::now();
     let mut last_wake_prompt_at: Option<Instant> = None;
+    // After a tap or a bare wake word he waits for the person to start talking. `heard_speech`
+    // turns true at the first voice after `listen_grace_until` (his own chirp is not a voice).
+    let mut heard_speech = false;
+    let mut listen_grace_until = Instant::now();
     // In-flight STT/LLM/TTS turn. It runs as its own task so taps stay responsive meanwhile.
     let mut turn: Option<JoinHandle<bool>> = None;
 
@@ -43,6 +47,8 @@ pub async fn run_voice_loop(
                 pre_roll.clear();
                 capture_started_at = Instant::now();
                 last_voice_at = Instant::now();
+                heard_speech = false;
+                listen_grace_until = Instant::now() + LISTEN_CHIRP_GRACE;
                 state.enter_transient_mode(AutonomyMode::Listening).await;
                 state.set_face(Emotion::Listening, Some("LISTENING...".to_string()), (0.0, -0.1)).await;
                 state.send_body_cmd(BodyCommand::SetLeds {
@@ -65,6 +71,8 @@ pub async fn run_voice_loop(
                         forced_listen = true;
                         capture_started_at = Instant::now();
                         last_voice_at = Instant::now();
+                        heard_speech = false;
+                        listen_grace_until = Instant::now() + LISTEN_CHIRP_GRACE;
                     }
                     Ok(false) => {}
                     Err(e) => {
@@ -121,21 +129,29 @@ pub async fn run_voice_loop(
                             capture_buf.extend_from_slice(&pre_roll);
                             capture_started_at = Instant::now();
                             last_voice_at = Instant::now();
+                            heard_speech = true;
                         }
                     }
                 } else {
                     capture_buf.extend_from_slice(&chunk);
-                    if is_speech {
+                    if is_speech && Instant::now() >= listen_grace_until {
                         last_voice_at = Instant::now();
+                        heard_speech = true;
                     }
 
                     let elapsed = capture_started_at.elapsed();
                     let silence = last_voice_at.elapsed();
-                    let min_dur = if forced_listen { Duration::from_millis(450) } else { Duration::from_millis(420) };
-                    let silence_cutoff = if forced_listen { Duration::from_millis(680) } else { Duration::from_millis(520) };
-                    let max_dur = if forced_listen { Duration::from_secs(12) } else { Duration::from_secs(6) };
-
-                    let done = (elapsed >= min_dur && silence >= silence_cutoff) || elapsed >= max_dur;
+                    let done = if !forced_listen {
+                        // Started by a sound: a short phrase that may hold the wake word
+                        (elapsed >= Duration::from_millis(420) && silence >= Duration::from_millis(520))
+                            || elapsed >= Duration::from_secs(6)
+                    } else if !heard_speech {
+                        // Nobody has spoken yet: keep the window open
+                        elapsed >= LISTEN_WAIT_FOR_SPEECH
+                    } else {
+                        // A request is being spoken: allow a thinking pause mid-sentence
+                        silence >= LISTEN_END_SILENCE || elapsed >= Duration::from_secs(20)
+                    };
                     if done {
                         let audio = std::mem::take(&mut capture_buf);
                         let was_forced = forced_listen;
@@ -143,7 +159,7 @@ pub async fn run_voice_loop(
                         forced_listen = false;
                         last_wake_prompt_at = None;
 
-                        if audio.len() < 4800 {
+                        if audio.len() < 4800 || !heard_speech {
                             if was_forced {
                                 state.set_face(Emotion::Neutral, None, (0.0, 0.0)).await;
                                 state.restore_mode().await;
@@ -162,6 +178,13 @@ pub async fn run_voice_loop(
         }
     }
 }
+
+/// His own "listening" chirp must not count as the person starting to speak.
+const LISTEN_CHIRP_GRACE: Duration = Duration::from_millis(450);
+/// How long he waits for a request to begin after a tap or a bare wake word.
+const LISTEN_WAIT_FOR_SPEECH: Duration = Duration::from_secs(6);
+/// Silence that ends a request once it has begun.
+const LISTEN_END_SILENCE: Duration = Duration::from_millis(1100);
 
 /// Resolves when the in-flight turn task finishes; pends forever when there is none.
 async fn wait_turn(turn: &mut Option<JoinHandle<bool>>) -> Result<bool, JoinError> {
@@ -402,6 +425,12 @@ async fn run_prompt_turn(
         format!("[{}] User asks: {}", ctx, prompt)
     } else {
         prompt.to_string()
+    };
+    let frame = state.cfg.read().await.robot_frame.clone();
+    let full_prompt = if frame.trim().is_empty() {
+        full_prompt
+    } else {
+        format!("[{}] {}", frame.trim(), full_prompt)
     };
 
     state.enter_transient_mode(AutonomyMode::Thinking).await;

@@ -148,6 +148,7 @@ fn run_daemon(esn: &str, hw: u32, brain_url: &str, cam_fps: u8) -> Result<()> {
     let mut last_imu = vector_proto::ImuSample::default();
 
     let mut prev_touched = false;
+    let mut wheels_still_since = Instant::now();
     let mut touch_start = Instant::now();
     let mut petting = false;
     let mut pet_until = Instant::now();
@@ -329,8 +330,15 @@ fn run_daemon(esn: &str, hw: u32, brain_url: &str, cam_fps: u8) -> Result<()> {
             last_imu = s;
         }
         let imu_sample = last_imu;
-        let touched = guardian.is_touched(snap.touch_raw);
+        // The strip is read every tick so its baseline keeps tracking, but a touch only counts
+        // while the wheels are still: motor noise must never look like a tap during a drive.
+        let touch_now = guardian.is_touched(snap.touch_raw);
         let (safe_m, trip) = guardian.evaluate(&snap, imu_read.as_ref(), tick_start);
+        if safe_m.left.abs() > 0.02 || safe_m.right.abs() > 0.02 {
+            wheels_still_since = tick_start;
+        }
+        let touched =
+            touch_now && tick_start.duration_since(wheels_still_since) > Duration::from_millis(400);
 
         // Written every tick (even when unchanged): this also refreshes the Spine thread's deadman
         // stamp, without which it transmits zero motor outputs.

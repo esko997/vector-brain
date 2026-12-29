@@ -246,6 +246,15 @@ impl AiBridge {
 
     /// Synthesize text to 32 kHz mono S16_LE PCM ready for Vector's ALSA speaker.
     pub async fn speak_to_pcm32k(&self, text: &str) -> Result<Vec<i16>> {
+        let pcm = self.synthesize_pcm32k(text).await?;
+        Ok(if self.cfg.voice_effect.eq_ignore_ascii_case("robot") {
+            crate::audio_util::robot_voice(&pcm, 32000)
+        } else {
+            pcm
+        })
+    }
+
+    async fn synthesize_pcm32k(&self, text: &str) -> Result<Vec<i16>> {
         if text.trim().is_empty() {
             return Ok(Vec::new());
         }

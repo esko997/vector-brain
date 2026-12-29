@@ -316,6 +316,12 @@ pub struct BrainConfig {
     /// Optional standalone Kokoro/OpenAI TTS URL (/v1/audio/speech compatible)
     pub tts_url: Option<String>,
     pub tts_voice: String,
+    /// Effect applied to synthesized speech: "robot" (default) or "none"
+    #[serde(default = "default_voice_effect")]
+    pub voice_effect: String,
+    /// Short frame put in front of every conversational turn so the assistant answers as the robot
+    #[serde(default = "default_robot_frame")]
+    pub robot_frame: String,
 
     /// Quiet hours in local 24h clock (e.g. start=22, end=7)
     pub quiet_start_hour: u8,
@@ -361,6 +367,8 @@ impl Default for BrainConfig {
             whisper_url: None,
             tts_url: None,
             tts_voice: "af_heart".to_string(),
+            voice_effect: default_voice_effect(),
+            robot_frame: default_robot_frame(),
             quiet_start_hour: 22,
             quiet_end_hour: 7,
             quiet_enabled: true,
@@ -469,6 +477,11 @@ impl BrainConfig {
         if let Ok(v) = std::env::var("VECTOR_TTS_URL") {
             if !v.is_empty() {
                 cfg.tts_url = Some(v);
+            }
+        }
+        if let Ok(v) = std::env::var("VECTOR_VOICE_EFFECT") {
+            if !v.is_empty() {
+                cfg.voice_effect = v;
             }
         }
         if let Ok(v) = std::env::var("VECTOR_TTS_VOICE") {
@@ -628,4 +641,17 @@ mod tests {
         assert!(fam.contains("Studio (connects to Hallway)"));
         assert!(fam.contains("Stairs at end of Hallway"));
     }
+}
+
+fn default_voice_effect() -> String {
+    "robot".to_string()
+}
+
+fn default_robot_frame() -> String {
+    "You are answering out loud as Vector, a small friendly home robot with wheels, a camera and \
+a little face screen. Often a child is talking to you. Answer in one or two short, warm spoken \
+sentences, no lists. You can go home to your charger, explore, scan the room, go to a place you \
+know and say what you see. You cannot follow people or pick things up yet: say so kindly and \
+offer something you can do."
+        .to_string()
 }
