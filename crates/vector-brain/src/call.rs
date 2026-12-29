@@ -347,6 +347,59 @@ struct CallInner {
     machine: CallMachine,
     ctrl_tx: Option<mpsc::UnboundedSender<CallCtrl>>,
     mic_tx: Option<mpsc::Sender<Vec<u8>>>,
+    mic_gain: MicGain,
+    /// Robot microphone frames passed to the phone in this call, and their loudest raw sample.
+    mic_frames: u64,
+    mic_peak: i32,
+}
+
+/// Slow automatic gain for the robot's microphones during a call. They are far-field and
+/// quiet (speech peaks at a few thousand out of 32768), which is close to inaudible on a phone.
+/// Near-silence is left alone so room hiss is not pumped up between words.
+struct MicGain {
+    env: f32,
+    gain: f32,
+}
+
+impl Default for MicGain {
+    fn default() -> Self {
+        Self { env: 0.0, gain: 1.0 }
+    }
+}
+
+impl MicGain {
+    const TARGET_PEAK: f32 = 20000.0;
+    const MAX_GAIN: f32 = 12.0;
+    const QUIET_PEAK: f32 = 200.0;
+
+    /// Returns the frame with gain applied and its loudest raw sample.
+    fn apply(&mut self, raw_le: &[u8]) -> (Vec<u8>, i32) {
+        let samples: Vec<i16> = raw_le
+            .chunks_exact(2)
+            .map(|b| i16::from_le_bytes([b[0], b[1]]))
+            .collect();
+        let peak = samples.iter().map(|s| (*s as i32).abs()).max().unwrap_or(0);
+        let peak_f = peak as f32;
+        self.env = peak_f.max(self.env * 0.9);
+        if self.env >= Self::QUIET_PEAK {
+            let target = (Self::TARGET_PEAK / self.env).clamp(1.0, Self::MAX_GAIN);
+            // Down at once (never clip a loud word), up gently
+            self.gain = if target < self.gain {
+                target
+            } else {
+                self.gain + (target - self.gain) * 0.25
+            };
+        }
+        let mut out = Vec::with_capacity(raw_le.len());
+        for s in samples {
+            let v = (s as f32 * self.gain).clamp(-32768.0, 32767.0) as i16;
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        if raw_le.len() % 2 == 1 {
+            out.push(raw_le[raw_le.len() - 1]);
+        }
+        (out, peak)
+    }
 }
 
 struct ActiveSession {
@@ -366,6 +419,12 @@ pub struct CallManager {
 impl CallManager {
     pub fn status(&self) -> CallStatus {
         self.inner.lock().unwrap().machine.status(Instant::now())
+    }
+
+    /// Robot microphone frames passed to the phone in the latest call and their loudest raw sample.
+    pub fn mic_stats(&self) -> (u64, i32) {
+        let inner = self.inner.lock().unwrap();
+        (inner.mic_frames, inner.mic_peak)
     }
 
     pub fn is_active_or_ringing(&self) -> bool {
@@ -417,13 +476,16 @@ impl CallManager {
     /// Route a raw 16 kHz mono S16_LE robot mic frame. Returns `true` if
     /// consumed by a call (must not reach the voice loop).
     pub fn on_mic_pcm(&self, raw_pcm_16k_le: &[u8]) -> bool {
-        let inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap();
         match inner.machine.mic_route(Instant::now()) {
             MicRoute::VoiceLoop => false,
             MicRoute::Drop => true,
             MicRoute::ForwardToPhone(_) => {
+                let (louder, peak) = inner.mic_gain.apply(raw_pcm_16k_le);
+                inner.mic_frames += 1;
+                inner.mic_peak = inner.mic_peak.max(peak);
                 if let Some(tx) = &inner.mic_tx {
-                    let _ = tx.try_send(raw_pcm_16k_le.to_vec());
+                    let _ = tx.try_send(louder);
                 }
                 true
             }
@@ -443,6 +505,9 @@ impl CallManager {
         let (mic_tx, mic_rx) = mpsc::channel(MIC_CHANNEL_CAP);
         inner.ctrl_tx = Some(ctrl_tx);
         inner.mic_tx = Some(mic_tx);
+        inner.mic_gain = MicGain::default();
+        inner.mic_frames = 0;
+        inner.mic_peak = 0;
         Ok(ActiveSession {
             id,
             name,
@@ -699,6 +764,7 @@ where
     }
 
     let final_reason = end_reason.unwrap_or(EndReason::Hangup);
+    let (mic_frames, mic_peak) = state.call.mic_stats();
     state.call.finish(id, final_reason);
     if !state.call.is_active_or_ringing() {
         state.release_screen(None).await;
@@ -707,7 +773,10 @@ where
     state
         .log(
             "call",
-            format!("Call from {} ended ({:?})", name, final_reason),
+            format!(
+                "Call from {} ended ({:?}); robot mic to phone: {} frames, loudest {} of 32768",
+                name, final_reason, mic_frames, mic_peak
+            ),
         )
         .await;
 }
@@ -1220,5 +1289,46 @@ mod tests {
         assert!(saw_release && saw_clear);
         assert_eq!(*state.mode.read().await, AutonomyMode::CuriousRoam);
         assert_eq!(state.call.status().state, CallPhase::Idle);
+    }
+}
+
+#[cfg(test)]
+mod mic_gain_tests {
+    use super::MicGain;
+
+    fn frame(peak: i16) -> Vec<u8> {
+        (0..320)
+            .map(|i| if i % 2 == 0 { peak } else { -peak })
+            .flat_map(|v: i16| v.to_le_bytes())
+            .collect()
+    }
+
+    fn loudest(bytes: &[u8]) -> i32 {
+        bytes
+            .chunks_exact(2)
+            .map(|b| (i16::from_le_bytes([b[0], b[1]]) as i32).abs())
+            .max()
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn quiet_speech_is_raised_silence_is_left_and_loud_speech_never_clips() {
+        let mut g = MicGain::default();
+        // Near-silence passes through untouched
+        let (out, peak) = g.apply(&frame(40));
+        assert_eq!(peak, 40);
+        assert_eq!(out, frame(40));
+        // Quiet far-field speech climbs towards the target within a second
+        let mut last = 0;
+        for _ in 0..40 {
+            last = loudest(&g.apply(&frame(2500)).0);
+        }
+        assert!(last > 15000 && last <= 21000, "{}", last);
+        // A sudden loud word is turned down at once
+        let loud = loudest(&g.apply(&frame(30000)).0);
+        assert!(loud <= 32767 && loud >= 19000, "{}", loud);
+        // A pause does not pump the hiss up beyond the gain already reached
+        let hiss = loudest(&g.apply(&frame(60)).0);
+        assert!(hiss < 60 * 13, "{}", hiss);
     }
 }
