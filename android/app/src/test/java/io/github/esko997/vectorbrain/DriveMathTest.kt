@@ -1,10 +1,12 @@
 package io.github.esko997.vectorbrain
 
 import io.github.esko997.vectorbrain.data.DriveMath
+import io.github.esko997.vectorbrain.data.DriveSpeedMode
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlin.math.abs
 
 class DriveMathTest {
     @Test
@@ -45,6 +47,56 @@ class DriveMathTest {
         assertEquals("http://192.168.1.50:8765", DriveMath.normalizeServerUrl("192.168.1.50:8765/"))
         assertEquals("ws://192.168.1.50:8765/ws/cockpit", DriveMath.httpToWsUrl("http://192.168.1.50:8765/", "/ws/cockpit"))
         assertEquals("wss://vector.example.com/ws/cockpit", DriveMath.httpToWsUrl("https://vector.example.com", "/ws/cockpit"))
+    }
+
+    @Test
+    fun regularModeMatchesLegacyJoystickCurveAcrossInputGrid() {
+        val coords = listOf(-1.2f, -1.0f, -0.75f, -0.5f, -0.25f, -0.07f, -0.04f, 0f, 0.04f, 0.07f, 0.25f, 0.5f, 0.75f, 1.0f, 1.2f)
+        for (x in coords) {
+            for (y in coords) {
+                val legacy = DriveMath.joystickToWheels(x, y)
+                val regular = DriveMath.joystickToWheels(x, y, DriveSpeedMode.Regular)
+                assertEquals("left mismatch at ($x,$y)", legacy.left, regular.left, 1e-6f)
+                assertEquals("right mismatch at ($x,$y)", legacy.right, regular.right, 1e-6f)
+            }
+        }
+    }
+
+    @Test
+    fun sportModeReachesFullPowerNeverExceedsOneAndPreservesDeadzone() {
+        // Full forward and full reverse reach exact 1.0 / -1.0
+        val fwd = DriveMath.joystickToWheels(0f, 1f, DriveSpeedMode.Sport)
+        assertEquals(1.0f, fwd.left, 1e-5f)
+        assertEquals(1.0f, fwd.right, 1e-5f)
+
+        val rev = DriveMath.joystickToWheels(0f, -1f, DriveSpeedMode.Sport)
+        assertEquals(-1.0f, rev.left, 1e-5f)
+        assertEquals(-1.0f, rev.right, 1e-5f)
+
+        // Deadzone unchanged (< 0.08 returns zero)
+        val dead = DriveMath.joystickToWheels(0.05f, -0.05f, DriveSpeedMode.Sport)
+        assertEquals(0f, dead.left, 1e-6f)
+        assertEquals(0f, dead.right, 1e-6f)
+
+        // Full diagonal stays steerable (inner tread remains positive, outer reaches 1.0)
+        val diag = DriveMath.joystickToWheels(0.7071f, 0.7071f, DriveSpeedMode.Sport)
+        assertEquals(1.0f, diag.left, 1e-3f)
+        assertTrue("Inner tread should remain positive in Sport diagonal arc", diag.right > 0.2f && diag.right < 0.4f)
+
+        // Pure in-place pivot is capped by Sport turnScale (0.56) for controllability
+        val pivot = DriveMath.joystickToWheels(1f, 0f, DriveSpeedMode.Sport)
+        assertEquals(0.56f, pivot.left, 1e-3f)
+        assertEquals(-0.56f, pivot.right, 1e-3f)
+
+        // Dense grid never exceeds 1.0 in magnitude
+        val coords = listOf(-1.5f, -1.0f, -0.8f, -0.5f, -0.2f, -0.05f, 0f, 0.05f, 0.2f, 0.5f, 0.8f, 1.0f, 1.5f)
+        for (x in coords) {
+            for (y in coords) {
+                val cmd = DriveMath.joystickToWheels(x, y, DriveSpeedMode.Sport)
+                assertTrue("left exceeded 1.0 at ($x,$y): ${cmd.left}", abs(cmd.left) <= 1.0f + 1e-6f)
+                assertTrue("right exceeded 1.0 at ($x,$y): ${cmd.right}", abs(cmd.right) <= 1.0f + 1e-6f)
+            }
+        }
     }
 
     @Test

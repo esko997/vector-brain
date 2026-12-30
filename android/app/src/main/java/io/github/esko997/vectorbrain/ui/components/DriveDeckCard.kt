@@ -40,6 +40,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import io.github.esko997.vectorbrain.data.DriveSpeedMode
 import io.github.esko997.vectorbrain.ui.theme.CockpitColors
 import kotlin.math.hypot
 
@@ -48,6 +49,8 @@ fun DriveDeckCard(
     driveLeft: Float,
     driveRight: Float,
     drivingActive: Boolean,
+    driveSpeedMode: DriveSpeedMode = DriveSpeedMode.Regular,
+    onSelectDriveSpeedMode: (DriveSpeedMode) -> Unit = {},
     onJoystickChange: (x: Float, y: Float) -> Unit,
     onAuxHold: (lift: Float, head: Float) -> Unit,
     onStop: () -> Unit,
@@ -56,12 +59,13 @@ fun DriveDeckCard(
     modifier: Modifier = Modifier,
 ) {
     val haptics = LocalHapticFeedback.current
+    val isSport = driveSpeedMode == DriveSpeedMode.Sport
 
     Surface(
         modifier = modifier.fillMaxWidth(),
         shape = RoundedCornerShape(12.dp),
         color = CockpitColors.Panel,
-        border = BorderStroke(1.dp, CockpitColors.Border),
+        border = BorderStroke(if (isSport) 1.5.dp else 1.dp, if (isSport) CockpitColors.Warn else CockpitColors.Border),
     ) {
         Column(
             modifier = Modifier.padding(10.dp),
@@ -73,17 +77,21 @@ fun DriveDeckCard(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = "MANUAL DRIVE",
+                    text = if (isSport) "MANUAL DRIVE · SPORT (100%)" else "MANUAL DRIVE",
                     fontSize = 11.sp,
                     fontWeight = FontWeight.SemiBold,
                     letterSpacing = 0.8.sp,
-                    color = CockpitColors.Muted,
+                    color = if (isSport) CockpitColors.Warn else CockpitColors.Muted,
                 )
                 Text(
                     text = "L ${"%+.2f".format(driveLeft)}  R ${"%+.2f".format(driveRight)}",
                     fontSize = 11.sp,
                     fontFamily = FontFamily.Monospace,
-                    color = if (drivingActive) CockpitColors.Accent else CockpitColors.Muted,
+                    color = when {
+                        drivingActive && isSport -> CockpitColors.Warn
+                        drivingActive -> CockpitColors.Accent
+                        else -> CockpitColors.Muted
+                    },
                 )
             }
 
@@ -94,6 +102,7 @@ fun DriveDeckCard(
             ) {
                 VirtualJoystick(
                     size = joystickSize,
+                    isSport = isSport,
                     onMove = onJoystickChange,
                     onRelease = onStop,
                 )
@@ -104,6 +113,10 @@ fun DriveDeckCard(
                         .padding(start = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
+                    DriveSpeedModeSwitch(
+                        selected = driveSpeedMode,
+                        onSelect = onSelectDriveSpeedMode,
+                    )
                     AuxControlRow(
                         label = "HEAD",
                         onDownStart = { onAuxHold(0f, -0.45f) },
@@ -155,8 +168,63 @@ fun DriveDeckCard(
 }
 
 @Composable
+private fun DriveSpeedModeSwitch(
+    selected: DriveSpeedMode,
+    onSelect: (DriveSpeedMode) -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        val regularSelected = selected == DriveSpeedMode.Regular
+        val sportSelected = selected == DriveSpeedMode.Sport
+        Surface(
+            onClick = { onSelect(DriveSpeedMode.Regular) },
+            shape = RoundedCornerShape(7.dp),
+            color = if (regularSelected) CockpitColors.AccentContainer else CockpitColors.ButtonBg,
+            border = BorderStroke(1.dp, if (regularSelected) CockpitColors.AccentBorder else CockpitColors.ButtonBorder),
+            modifier = Modifier
+                .weight(1f)
+                .height(34.dp),
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Text(
+                    text = "Regular",
+                    color = if (regularSelected) Color(0xFFB7FFEA) else CockpitColors.Muted,
+                    fontSize = 11.sp,
+                    fontWeight = if (regularSelected) FontWeight.Bold else FontWeight.Medium,
+                    maxLines = 1,
+                )
+            }
+        }
+        Surface(
+            onClick = { onSelect(DriveSpeedMode.Sport) },
+            shape = RoundedCornerShape(7.dp),
+            color = if (sportSelected) CockpitColors.WarnContainer else CockpitColors.ButtonBg,
+            border = BorderStroke(if (sportSelected) 1.5.dp else 1.dp, if (sportSelected) CockpitColors.Warn else CockpitColors.ButtonBorder),
+            modifier = Modifier
+                .weight(1f)
+                .height(34.dp),
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Text(
+                    text = if (sportSelected) "SPORT" else "Sport",
+                    color = if (sportSelected) CockpitColors.Warn else CockpitColors.Muted,
+                    fontSize = 11.sp,
+                    fontWeight = if (sportSelected) FontWeight.Bold else FontWeight.Medium,
+                    letterSpacing = if (sportSelected) 0.7.sp else 0.sp,
+                    maxLines = 1,
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun VirtualJoystick(
     size: Dp,
+    isSport: Boolean,
     onMove: (x: Float, y: Float) -> Unit,
     onRelease: () -> Unit,
 ) {
@@ -207,6 +275,10 @@ private fun VirtualJoystick(
             val outerR = minOf(this.size.width, this.size.height) / 2f - 4.dp.toPx()
             val travelR = outerR * 0.72f
 
+            val activeAccent = if (isSport) CockpitColors.Warn else CockpitColors.Accent
+            val activeFill = if (isSport) CockpitColors.WarnContainer else CockpitColors.AccentContainer
+            val idleRing = if (isSport) CockpitColors.Warn.copy(alpha = 0.65f) else CockpitColors.Border
+
             // Outer housing
             drawCircle(
                 color = CockpitColors.PanelInner,
@@ -214,10 +286,10 @@ private fun VirtualJoystick(
                 center = center,
             )
             drawCircle(
-                color = if (active) CockpitColors.Accent else CockpitColors.Border,
+                color = if (active) activeAccent else idleRing,
                 radius = outerR,
                 center = center,
-                style = Stroke(width = 1.5.dp.toPx()),
+                style = Stroke(width = if (isSport) 2.dp.toPx() else 1.5.dp.toPx()),
             )
             // Crosshair
             drawLine(
@@ -246,7 +318,7 @@ private fun VirtualJoystick(
             )
             if (active) {
                 drawLine(
-                    color = CockpitColors.Accent.copy(alpha = 0.55f),
+                    color = activeAccent.copy(alpha = 0.55f),
                     start = center,
                     end = knobPos,
                     strokeWidth = 3.dp.toPx(),
@@ -255,18 +327,18 @@ private fun VirtualJoystick(
             // Thumb puck
             val knobR = outerR * 0.30f
             drawCircle(
-                color = if (active) CockpitColors.AccentContainer else CockpitColors.ButtonBg,
+                color = if (active) activeFill else CockpitColors.ButtonBg,
                 radius = knobR,
                 center = knobPos,
             )
             drawCircle(
-                color = if (active) CockpitColors.Accent else CockpitColors.Blue,
+                color = if (active) activeAccent else if (isSport) CockpitColors.Warn else CockpitColors.Blue,
                 radius = knobR,
                 center = knobPos,
                 style = Stroke(width = 2.dp.toPx()),
             )
             drawCircle(
-                color = if (active) CockpitColors.Accent else CockpitColors.Muted,
+                color = if (active) activeAccent else CockpitColors.Muted,
                 radius = 4.dp.toPx(),
                 center = knobPos,
             )

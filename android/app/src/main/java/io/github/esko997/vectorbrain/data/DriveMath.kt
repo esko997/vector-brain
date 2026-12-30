@@ -11,7 +11,27 @@ data class WheelCommand(
     val right: Float,
 )
 
+enum class DriveSpeedMode(
+    val label: String,
+    val maxSpeed: Float,
+    val turnScale: Float,
+) {
+    Regular(label = "Regular", maxSpeed = 0.65f, turnScale = 0.72f),
+    Sport(label = "Sport", maxSpeed = 1.0f, turnScale = 0.56f),
+}
+
 object DriveMath {
+    fun joystickToWheels(
+        x: Float,
+        y: Float,
+        mode: DriveSpeedMode,
+    ): WheelCommand = joystickToWheels(
+        x = x,
+        y = y,
+        maxSpeed = mode.maxSpeed,
+        turnScale = mode.turnScale,
+    )
+
     /**
      * Converts normalized joystick input (x in [-1, 1] right, y in [-1, 1] up)
      * into smooth differential tank-drive wheel commands clamped to [-maxSpeed, maxSpeed].

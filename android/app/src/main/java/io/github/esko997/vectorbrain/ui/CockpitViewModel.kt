@@ -18,6 +18,7 @@ import io.github.esko997.vectorbrain.data.CallProtocol
 import io.github.esko997.vectorbrain.data.CallSnapshot
 import io.github.esko997.vectorbrain.data.CallStateMachine
 import io.github.esko997.vectorbrain.data.DriveMath
+import io.github.esko997.vectorbrain.data.DriveSpeedMode
 import io.github.esko997.vectorbrain.data.IncomingAudioMeter
 import io.github.esko997.vectorbrain.data.ManualDriveGate
 import io.github.esko997.vectorbrain.data.MapRoutesLogic
@@ -74,6 +75,7 @@ data class CockpitUiState(
     val drivingActive: Boolean = false,
     val driveLeft: Float = 0f,
     val driveRight: Float = 0f,
+    val driveSpeedMode: DriveSpeedMode = DriveSpeedMode.Regular,
     // Map & Routes page state
     val journal: JournalResponse? = null,
     val journalWindow: String = "all",
@@ -491,9 +493,18 @@ class CockpitViewModel(application: Application) : AndroidViewModel(application)
         _ui.update { it.copy(drivingActive = false, driveLeft = 0f, driveRight = 0f) }
     }
 
+    /**
+     * Switches manual joystick speed profile (Regular vs Sport) without touching
+     * current motor commands or ManualDriveGate; the new cap takes effect on the
+     * next joystick input, and never persists across app restarts.
+     */
+    fun setDriveSpeedMode(mode: DriveSpeedMode) {
+        _ui.update { it.copy(driveSpeedMode = mode) }
+    }
+
     fun setJoystickDrive(x: Float, y: Float) {
         val url = _ui.value.serverUrl
-        val wheels = DriveMath.joystickToWheels(x, y)
+        val wheels = DriveMath.joystickToWheels(x, y, _ui.value.driveSpeedMode)
         if (url.isBlank()) {
             clearLocalDriveState()
             return
